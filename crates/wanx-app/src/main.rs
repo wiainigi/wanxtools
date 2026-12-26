@@ -65,6 +65,9 @@ fn main() {
         if tool_id == wanx_shot::TOOL_ID {
             wanx_shot::trigger_fast();
             true
+        } else if tool_id == wanx_shot::TRANSLATE_TOOL_ID {
+            wanx_shot::trigger_fast_translate();
+            true
         } else {
             false
         }
@@ -280,6 +283,8 @@ fn main() {
                                     host::toggle_launcher(&win_loop, cx);
                                 } else if tool_id == wanx_shot::TOOL_ID {
                                     host::trigger_shot(&win_loop);
+                                } else if tool_id == wanx_shot::TRANSLATE_TOOL_ID {
+                                    host::trigger_shot_translate(&win_loop);
                                 }
                             }
                             HostEvent::ClickOutside => host::hide_launcher(&win_loop),

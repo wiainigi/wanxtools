@@ -1,4 +1,4 @@
-//! WanxTools 截图工具：屏幕截图、标注编辑、长截图、钉图、GIF / 视频录制与二维码识别。
+//! WanxTools 截图工具：屏幕截图、标注编辑、长截图、钉图（含系统 OCR 文字层）、GIF / 视频录制与二维码识别。
 //!
 //! 运行模型：主进程挂载 [`ShotService`] 后启动独立线程，负责覆盖层窗口（选区、放大镜、工具栏、
 //! 弹窗）、钉图窗口、录制工具栏以及录制控制；主进程通过全局快捷键触发。
@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 
 mod annot;
 mod gdi;
+mod ocr;
 mod settings;
 mod stitch;
+pub mod translate;
 
 #[cfg(target_os = "windows")]
 mod audio;
@@ -28,6 +30,8 @@ pub use settings::{
 
 /// 工具注册表中的工具 ID。
 pub const TOOL_ID: &str = "screenshot_tool";
+/// 截图翻译快捷键路由项（隐藏的独立快捷键配置，设置页在截图工具内展示）。
+pub const TRANSLATE_TOOL_ID: &str = "screenshot_translate";
 
 /// 主进程 → 截图线程消息。
 pub(crate) const WM_APP_TRIGGER: u32 = 0x8000 + 0x310;
@@ -46,6 +50,15 @@ pub(crate) fn set_fast_ctrl(hwnd: isize) {
 
 /// 供全局键盘钩子回调直接调用：绕过主循环轮询，立即通知截图线程开始截图。
 pub fn trigger_fast() {
+    trigger_fast_mode(false);
+}
+
+/// 供全局键盘钩子回调直接调用：进入截图翻译模式。
+pub fn trigger_fast_translate() {
+    trigger_fast_mode(true);
+}
+
+fn trigger_fast_mode(translate: bool) {
     #[cfg(target_os = "windows")]
     {
         let hwnd = FAST_CTRL.load(Ordering::Acquire);
@@ -54,12 +67,14 @@ pub fn trigger_fast() {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     hwnd as *mut core::ffi::c_void,
                     WM_APP_TRIGGER,
-                    0,
+                    translate as usize,
                     0,
                 );
             }
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = translate;
 }
 
 /// 诊断日志：debug 构建输出到 stderr；若设置环境变量 `WANX_SHOT_LOG=<文件路径>` 则同时追加到文件（各构建通用）。
@@ -181,13 +196,24 @@ impl ShotService {
     /// 触发一次截图（全局快捷键命中时调用；正在截图或录制时忽略）。
     #[cfg(target_os = "windows")]
     pub fn trigger(&self) {
+        self.trigger_mode(false);
+    }
+
+    /// 触发一次截图翻译（进入截图界面，工具栏仅保留 保存 / 取消 / 确定）。
+    #[cfg(target_os = "windows")]
+    pub fn trigger_translate(&self) {
+        self.trigger_mode(true);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn trigger_mode(&self, translate: bool) {
         let hwnd = self.shared.ctrl_hwnd.load(Ordering::Acquire);
         if hwnd != 0 {
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     hwnd as *mut core::ffi::c_void,
                     WM_APP_TRIGGER,
-                    0,
+                    translate as usize,
                     0,
                 );
             }
@@ -195,7 +221,7 @@ impl ShotService {
     }
 
     #[cfg(not(target_os = "windows"))]
-    pub fn trigger(&self) {}
+    pub fn trigger_translate(&self) {}
 
     /// 托盘单击：若正在录制（且工具栏隐藏时）则停止录制，返回是否已处理。
     #[cfg(target_os = "windows")]

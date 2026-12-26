@@ -577,6 +577,15 @@ pub fn trigger_shot(windows: &HostWindows) {
     }
 }
 
+/// 全局快捷键触发截图翻译；未挂载时忽略。
+pub fn trigger_shot_translate(windows: &HostWindows) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.trigger_translate();
+        }
+    }
+}
+
 /// 托盘左键单击：若正在录制则停止录制，返回是否已处理。
 pub fn tray_click(windows: &HostWindows) -> bool {
     let Ok(guard) = windows.shot_service.lock() else {

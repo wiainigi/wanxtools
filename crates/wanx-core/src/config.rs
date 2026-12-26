@@ -126,6 +126,8 @@ pub struct ToolMeta {
     pub default_enabled: bool,
     /// 缓存子目录名：工具组件的英文名（如 `wanx-launcher`）。
     pub cache_dir: &'static str,
+    /// 是否在工具箱 / 侧边栏 / 缓存列表中隐藏（仅作为独立快捷键路由项，如需在截图工具设置页内配置）。
+    pub hidden: bool,
 }
 
 pub const TOOL_REGISTRY: &[ToolMeta] = &[
@@ -137,6 +139,7 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         default_shortcut: Some("alt-space"),
         default_enabled: true,
         cache_dir: "wanx-launcher",
+        hidden: false,
     },
     ToolMeta {
         id: "mouse_tool",
@@ -146,6 +149,7 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         default_shortcut: None,
         default_enabled: true,
         cache_dir: "wanx-mouse",
+        hidden: false,
     },
     ToolMeta {
         id: "stats_tool",
@@ -155,6 +159,7 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         default_shortcut: None,
         default_enabled: true,
         cache_dir: "wanx-stats",
+        hidden: false,
     },
     ToolMeta {
         id: "screenshot_tool",
@@ -164,6 +169,17 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         default_shortcut: Some("f1"),
         default_enabled: true,
         cache_dir: "wanx-shot",
+        hidden: false,
+    },
+    ToolMeta {
+        id: "screenshot_translate",
+        name: "截图翻译",
+        group: "工具设置",
+        description: "框选截图后自动贴图并原位显示英译中译文",
+        default_shortcut: Some("ctrl-f1"),
+        default_enabled: true,
+        cache_dir: "wanx-shot",
+        hidden: true,
     },
 ];
 
@@ -466,7 +482,7 @@ impl Config {
     pub fn enabled_tools(&self) -> Vec<&'static ToolMeta> {
         TOOL_REGISTRY
             .iter()
-            .filter(|meta| self.is_enabled(meta.id))
+            .filter(|meta| !meta.hidden && self.is_enabled(meta.id))
             .collect()
     }
 }
@@ -593,5 +609,32 @@ mod tests {
                 .unwrap();
         disabled.normalize();
         assert!(!disabled.is_enabled("mouse_tool"));
+    }
+
+    #[test]
+    fn translate_shortcut_defaults_to_ctrl_f1_and_stays_hidden() {
+        let cfg = Config::default();
+        assert!(cfg.is_enabled("screenshot_translate"));
+        assert_eq!(
+            cfg.tool("screenshot_translate").shortcut.as_deref(),
+            Some("ctrl-f1")
+        );
+        let routes = cfg.active_shortcuts();
+        assert!(routes
+            .iter()
+            .any(|(s, id)| s == "ctrl-f1" && id == "screenshot_translate"));
+        assert!(cfg.enabled_tools().iter().all(|m| !m.hidden));
+        assert!(cfg.enabled_tools().iter().all(|m| m.id != "screenshot_translate"));
+
+        // 旧配置升级时自动补齐截图翻译快捷键项。
+        let mut legacy: Config = serde_json::from_str(
+            r#"{"tools":{"screenshot_tool":{"enabled":true,"shortcut":"f1","settings":{}}}}"#,
+        )
+        .unwrap();
+        legacy.normalize();
+        assert_eq!(
+            legacy.tool("screenshot_translate").shortcut.as_deref(),
+            Some("ctrl-f1")
+        );
     }
 }

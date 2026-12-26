@@ -2,6 +2,7 @@
 
 use super::{
     Dialog, Edit, Mode, NumEdit, NumField, Session, TOOLBAR_ACTIONS, TbAction, ToolbarLayout,
+    toolbar_indices, toolbar_label,
 };
 use crate::annot::{AnnoKind, Tool, draw_icon, draw_style_sample};
 use crate::gdi::{
@@ -829,9 +830,15 @@ fn paint_edit_scene(s: &mut Session) {
     }
 
     // 工具栏
-    let layout = toolbar_layout(sw, sh, sel);
+    let layout = toolbar_layout(sw, sh, sel, s.translate);
     let hover = if layout.valid {
-        (0..TOOLBAR_ACTIONS.len()).find(|&i| layout.items[i].contains(cursor.0, cursor.1))
+        toolbar_indices(s.translate)
+            .iter()
+            .copied()
+            .find(|&i| {
+                let r = layout.items[i];
+                r.w > 0 && r.contains(cursor.0, cursor.1)
+            })
     } else {
         None
     };
@@ -847,7 +854,7 @@ fn paint_edit_scene(s: &mut Session) {
     };
     s.toolbar = layout;
     s.toolbar_hover = hover;
-    draw_toolbar(hdc, &layout, edit, accent, hover, sw, sh);
+    draw_toolbar(hdc, &layout, edit, accent, hover, sw, sh, s.translate);
     s.draw_bar = dl;
     s.draw_hover = dh.clone();
     if s.draw_bar.valid {
@@ -892,11 +899,12 @@ pub(crate) fn handle_points(ox: i32, oy: i32, bounds: Rect) -> [(i32, i32); 8] {
     ]
 }
 
-fn toolbar_layout(sw: i32, sh: i32, sel: Rect) -> ToolbarLayout {
+fn toolbar_layout(sw: i32, sh: i32, sel: Rect, translate: bool) -> ToolbarLayout {
     const BTN: i32 = 34;
     const GAP: i32 = 2;
     const PAD: i32 = 8;
-    let n = TOOLBAR_ACTIONS.len() as i32;
+    let indices = toolbar_indices(translate);
+    let n = indices.len() as i32;
     let bw = n * BTN + (n - 1) * GAP + PAD * 2;
     let bh = BTN + PAD * 2;
     let mut x = sel.x + (sel.w - bw) / 2;
@@ -911,8 +919,15 @@ fn toolbar_layout(sw: i32, sh: i32, sel: Rect) -> ToolbarLayout {
     }
     let bar = Rect::new(x, y, bw, bh);
     let mut items = [Rect::default(); 17];
-    for (i, slot) in items.iter_mut().enumerate().take(n as usize) {
-        *slot = Rect::new(x + PAD + i as i32 * (BTN + GAP), y + PAD, BTN, BTN);
+    for (slot_i, &idx) in indices.iter().enumerate() {
+        if idx < items.len() {
+            items[idx] = Rect::new(
+                x + PAD + slot_i as i32 * (BTN + GAP),
+                y + PAD,
+                BTN,
+                BTN,
+            );
+        }
     }
     ToolbarLayout {
         bar,
@@ -929,13 +944,17 @@ fn draw_toolbar(
     hover: Option<usize>,
     sw: i32,
     sh: i32,
+    translate: bool,
 ) {
     if !layout.valid {
         return;
     }
     round_rect(hdc, layout.bar.offset(0, 4), 12, Some(rgb(0x05070C)), None);
     round_rect(hdc, layout.bar, 10, Some(COL_PANEL), Some((COL_BORDER, 1)));
-    for (i, (action, icon, _)) in TOOLBAR_ACTIONS.iter().enumerate() {
+    for &i in toolbar_indices(translate) {
+        let (action, icon, _) = TOOLBAR_ACTIONS[i];
+        let icon = &icon;
+        let action = &action;
         let r = layout.items[i];
         let active = matches!(action, TbAction::Tool(t) if *t == edit.tool && *t != Tool::Pointer);
         let hov = hover == Some(i);
@@ -955,7 +974,7 @@ fn draw_toolbar(
         draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, fg);
     }
     if let Some(i) = hover {
-        let label = TOOLBAR_ACTIONS[i].2;
+        let label = toolbar_label(TOOLBAR_ACTIONS[i].0, translate, TOOLBAR_ACTIONS[i].2);
         let (tw, _) = measure_text(hdc, label, 15, 600);
         let w = tw + 22;
         let h = 32;

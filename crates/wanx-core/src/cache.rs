@@ -198,6 +198,9 @@ pub fn migrate_cache_root(from: &Path, to: &Path) -> Result<CacheMigration, Stri
         return Ok(stats);
     }
     for meta in TOOL_REGISTRY {
+        if meta.hidden {
+            continue;
+        }
         let src = from.join(meta.cache_dir);
         if !src.is_dir() {
             continue;

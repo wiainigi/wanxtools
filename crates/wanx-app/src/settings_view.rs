@@ -1112,6 +1112,32 @@ impl SettingsView {
         self.commit_shot(ss, cx);
     }
 
+    /// 开始下载截图翻译离线模型；后台轮询进度并刷新设置页面，下载失败可再次点击重试。
+    fn start_translate_download(&mut self, cx: &mut Context<Self>) {
+        if wanx_shot::translate::model_ready() {
+            cx.notify();
+            return;
+        }
+        wanx_shot::translate::start_download();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let st = wanx_shot::translate::model_status();
+                let busy = matches!(st, wanx_shot::translate::ModelStatus::Downloading { .. });
+                let _ = this.update(cx, |_this, cx| {
+                    cx.notify();
+                });
+                if !busy {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// 切换鼠标 / 键盘统计开关。
     fn toggle_stats_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
         let mut ss = stats_settings(&self.config);
@@ -2368,7 +2394,7 @@ impl SettingsView {
         let tag_bg = if is_default { p.panel_3 } else { p.accent_dim };
         let tag_fg = if is_default { p.muted } else { p.accent };
         let mut tool_lines = div().flex().flex_col().gap(px(4.));
-        for meta in TOOL_REGISTRY {
+        for meta in TOOL_REGISTRY.iter().filter(|m| !m.hidden) {
             let dir = root.join(meta.cache_dir).to_string_lossy().to_string();
             tool_lines = tool_lines.child(
                 div()
@@ -2631,7 +2657,7 @@ impl SettingsView {
         // 每行 4 个工具，宽度不足时自动换行。
         let mut grid = div().flex().flex_wrap().gap(px(10.));
 
-        for meta in TOOL_REGISTRY {
+        for meta in TOOL_REGISTRY.iter().filter(|m| !m.hidden) {
             let tool = self.config.tool(meta.id);
             let enabled = tool.enabled;
             let id = meta.id;
@@ -3805,7 +3831,7 @@ impl SettingsView {
                 .child(toggle_row(
                     "shot-backup-shot",
                     "备份截图",
-                    "每次截图、钉图图片额外保存一份到运行目录 data/screenshot 下（截图 → capture，贴图 → pin，按所选格式与质量）",
+                    "每次截图、钉图图片额外保存一份到运行目录 data/screenshot 下（截图 → capture，贴图 → pin，按所选格式与质量）；截图翻译贴图会成对保存原贴图（后缀 -s）与译文贴图（后缀 -t）",
                     ss.backup_shot,
                     &p,
                     cx,
@@ -3957,6 +3983,131 @@ impl SettingsView {
                 )),
         );
 
+        // ── 截图翻译 ──
+        let translate_shortcut = self
+            .config
+            .tool(wanx_shot::TRANSLATE_TOOL_ID)
+            .shortcut
+            .clone();
+        let translate_shortcut_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(render_keycaps(&p, translate_shortcut.as_deref()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(small_button(
+                        "shot-translate-shortcut-default",
+                        "默认快捷键",
+                        &p,
+                        cx,
+                        |this, _w, cx| {
+                            this.reset_default_shortcut(wanx_shot::TRANSLATE_TOOL_ID, cx)
+                        },
+                    ))
+                    .child(small_button(
+                        "shot-translate-shortcut-set",
+                        "设置快捷键",
+                        &p,
+                        cx,
+                        |this, window, cx| {
+                            this.begin_shortcut_capture(wanx_shot::TRANSLATE_TOOL_ID, window, cx)
+                        },
+                    )),
+            );
+
+        let model_status = wanx_shot::translate::model_status();
+        let (status_text, status_color, can_download, download_label) = match &model_status {
+            wanx_shot::translate::ModelStatus::Ready => (
+                format!("已下载：{}", wanx_shot::translate::MODEL_NAME),
+                p.text,
+                false,
+                "下载模型",
+            ),
+            wanx_shot::translate::ModelStatus::Missing => (
+                format!("未下载（约 {} MB）", wanx_shot::translate::MODEL_SIZE_MB),
+                p.text_dim,
+                true,
+                "下载模型",
+            ),
+            wanx_shot::translate::ModelStatus::Downloading { done, total } => {
+                let pct = model_status.percent();
+                (
+                    format!(
+                        "下载中 {}%（{:.1} / {:.1} MB）",
+                        pct,
+                        *done as f64 / 1_048_576.0,
+                        *total as f64 / 1_048_576.0
+                    ),
+                    p.accent,
+                    false,
+                    "下载模型",
+                )
+            }
+            wanx_shot::translate::ModelStatus::Failed(e) => (
+                format!("下载失败：{e}"),
+                0xF87171,
+                true,
+                "重试下载",
+            ),
+        };
+        let mut status_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(status_color))
+                    .child(status_text),
+            );
+        if matches!(model_status, wanx_shot::translate::ModelStatus::Downloading { .. }) {
+            status_col = status_col.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child("模型在后台下载，完成后即可使用截图翻译快捷键。"),
+            );
+        }
+        let mut model_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(div().flex_1().min_w(px(0.)).child(status_col));
+        if can_download {
+            model_row = model_row.child(div().flex_none().child(small_button(
+                "shot-translate-download",
+                download_label,
+                &p,
+                cx,
+                |this, _w, cx| this.start_translate_download(cx),
+            )));
+        }
+        let translate_card = card(
+            &p,
+            "截图翻译",
+            "按下截图翻译快捷键框选区域，松开鼠标（或单击高亮窗口）后立即转为贴图并原位显示英译中译文，无需确认",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(section_label_small("截图翻译快捷键", &p))
+                .child(translate_shortcut_bar)
+                .child(section_label_small("离线翻译模型（本机推理，不上传截图）", &p))
+                .child(model_row)
+                .child(note(
+                    "· 框选完成即自动贴图并原位翻译显示，无需点击确定或其他确认；若尚未下载离线翻译模型（约 56 MB），贴图中央仅显示「未下载翻译模型，请到设置中下载」，请在上方下载模型后再使用。模型由应用程序按需下载到缓存目录，exe 不打包模型文件。",
+                ))
+                .child(note(
+                    "· 推理复用 Windows 11 自带的 onnxruntime.dll 与系统 OCR，无需额外安装运行库；翻译完成后可在贴图右键菜单切换「显示译文」查看原文。贴图上的 OCR 文字选择跟随当前画面：显示译文时识别译文，切回原文时识别原图文字。",
+                )),
+        );
+
         div()
             .flex()
             .flex_col()
@@ -3968,6 +4119,7 @@ impl SettingsView {
                     .child("截图工具"),
             )
             .child(capture_card)
+            .child(translate_card)
             .child(gif_card)
             .child(video_card)
     }
@@ -4735,6 +4887,8 @@ fn toggle_row(
     let mut text = div()
         .flex()
         .flex_col()
+        .flex_1()
+        .min_w(px(0.))
         .gap(px(2.))
         .child(div().text_size(px(12.)).child(label.to_string()));
     if !desc.is_empty() {
@@ -4755,6 +4909,7 @@ fn toggle_row(
         .child(
             div()
                 .id(SharedString::from(format!("toggle-{field}")))
+                .flex_none()
                 .w(px(40.))
                 .h(px(22.))
                 .rounded(px(RADIUS))

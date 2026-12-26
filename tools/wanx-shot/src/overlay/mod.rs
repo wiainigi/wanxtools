@@ -29,7 +29,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
-    InvalidateRect, MapWindowPoints, PAINTSTRUCT, RGN_DIFF, RGN_OR, SetWindowRgn,
+    InvalidateRect, MapWindowPoints, PAINTSTRUCT, RGN_DIFF, RGN_OR, ScreenToClient, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -72,6 +72,8 @@ pub(crate) const CTRL_CLASS: &str = "WanxShotEngine";
 pub(crate) const RECBAR_CLASS: &str = "WanxShotRecBar";
 pub(crate) const RECBORDER_CLASS: &str = "WanxShotRecBorder";
 pub(crate) const PIN_CLASS: &str = "WanxShotPin";
+/// 独立悬浮的贴图工具栏窗口类（显示在贴图正下方）。
+pub(crate) const PINTOOL_CLASS: &str = "WanxShotPinTool";
 pub(crate) const PINMENU_CLASS: &str = "WanxShotPinMenu";
 
 /// 备份根目录：`<运行目录>/data/screenshot`。
@@ -93,6 +95,10 @@ const PIN_MENU_PAD: i32 = 6;
 const PIN_MENU_SEP_H: i32 = 9;
 
 const WM_APP_CANCEL_REC: u32 = WM_APP + 0x320;
+/// 后台 OCR 完成：`wparam` = 钉图窗口句柄，`lparam` = `Box<Result<OcrDoc, String>>`。
+const WM_APP_OCR_DONE: u32 = WM_APP + 0x322;
+/// 后台贴图翻译完成：`wparam` = 钉图窗口句柄，`lparam` = `Box<PinTranslateDone>`。
+const WM_APP_PIN_TRANSLATE_DONE: u32 = WM_APP + 0x323;
 
 const T_LONG_POLL: usize = 1;
 /// 长截图滚动检测间隔（毫秒）：约 100Hz，配合低层滚轮钩子逐格转发，避免漏帧。
@@ -154,6 +160,28 @@ pub(crate) struct ToolbarLayout {
     pub bar: Rect,
     pub items: [Rect; 17],
     pub valid: bool,
+}
+
+/// 普通模式工具栏显示全部 17 个动作。
+pub(crate) const TB_ALL: [usize; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+/// 截图翻译模式工具栏仅显示：保存（原下载按钮）、取消（关闭）、确定。
+pub(crate) const TB_TRANSLATE: [usize; 3] = [14, 15, 16];
+
+pub(crate) fn toolbar_indices(translate: bool) -> &'static [usize] {
+    if translate { &TB_TRANSLATE } else { &TB_ALL }
+}
+
+/// 工具栏动作标签；翻译模式下「下载」显示为「保存」、「关闭」显示为「取消」。
+pub(crate) fn toolbar_label<'a>(action: TbAction, translate: bool, default: &'a str) -> &'a str {
+    if translate {
+        match action {
+            TbAction::Download => return "保存",
+            TbAction::Close => return "取消",
+            TbAction::Confirm => return "确定",
+            _ => {}
+        }
+    }
+    default
 }
 
 // ───────────────────────────── 弹窗 ─────────────────────────────
@@ -299,7 +327,7 @@ pub(crate) struct Edit {
     pub long: Option<LongState>,
     /// 正在拖拽选区手柄调整大小。
     pub frame_resize: Option<FrameResize>,
-    /// 刚完成框选且尚未进行任何操作：允许直接拖动截图区域改变位置。
+    /// 刚完成框选且未进行绘制/切换工具等其他操作（用手柄调整截图大小不计入）：允许直接拖动截图区域改变位置。
     pub movable: bool,
     /// 正在整体拖动截图区域调整位置。
     pub frame_move: Option<FrameMove>,
@@ -357,6 +385,8 @@ pub(crate) struct Session {
     pub long_cancel: Rect,
     pub picking: bool,
     pub surrogate: Option<u16>,
+    /// 截图翻译模式：工具栏仅显示 保存 / 取消 / 确定，确定后贴图并原位显示译文。
+    pub translate: bool,
 }
 
 impl Session {
@@ -510,8 +540,9 @@ impl Session {
         if !self.toolbar.valid {
             return None;
         }
-        for (i, r) in self.toolbar.items.iter().enumerate() {
-            if r.contains(x, y) {
+        for &i in toolbar_indices(self.translate) {
+            let r = self.toolbar.items[i];
+            if r.w > 0 && r.contains(x, y) {
                 return Some((i, TOOLBAR_ACTIONS[i].0));
             }
         }
@@ -767,7 +798,7 @@ impl Session {
                 });
                 edit.selected = None;
                 edit.drag = None;
-                edit.movable = false;
+                // 手柄调整截图大小不计入「其他操作」：释放后仍可直接拖动截图区域
                 edit.frame_move = None;
             }
             return None;
@@ -797,7 +828,7 @@ impl Session {
         if is_long {
             return None;
         }
-        // 刚完成框选且尚未进行任何操作：按住截图区域内部可直接整体拖动改变位置
+        // 刚完成框选且未进行其他操作（手柄调整截图大小不计入）：按住截图区域内部可直接整体拖动改变位置
         if let Mode::Editing(edit) = &mut self.mode {
             if edit.movable && edit.tool == Tool::Pointer && edit.drag.is_none() {
                 let (ix, iy) = (x - edit.origin.0, y - edit.origin.1);
@@ -994,6 +1025,10 @@ impl Session {
                         self.dialog_bg = None;
                         unsafe {
                             ReleaseCapture();
+                        }
+                        // 截图翻译：框选 / 单击窗口完成即刻转为贴图并开始原位翻译，无需任何确认
+                        if self.translate {
+                            return Some(Action::Pin);
                         }
                         return None;
                     }
@@ -2127,6 +2162,8 @@ enum PinCmd {
     Copy,
     SaveAs,
     ResetSize,
+    Ocr,
+    Translate,
     Toolbar,
     Border,
     Topmost,
@@ -2146,6 +2183,8 @@ struct PinMenuState {
     toolbar_on: bool,
     border_on: bool,
     topmost_on: bool,
+    ocr_on: bool,
+    translate_on: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2155,8 +2194,25 @@ enum PinDrag {
     Erase,
 }
 
+/// OCR 文本层中的位置：行、词及词内字符边界（0..=字符数）。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct TextPos {
+    line: usize,
+    word: usize,
+    ch: usize,
+}
+
+/// OCR 文本选择：锚点与焦点（无序，比较时归一化）。
+#[derive(Clone, Copy, Debug)]
+struct OcrSelect {
+    anchor: TextPos,
+    focus: TextPos,
+}
+
 struct Pin {
     hwnd: HWND,
+    /// 独立悬浮工具栏窗口（默认隐藏，按空格切换显示，位于贴图下方）。
+    tb_hwnd: HWND,
     image: ImageBuf,
     accent: u32,
     drag: Option<(i32, i32)>,
@@ -2178,6 +2234,24 @@ struct Pin {
     text_edit: Option<usize>,
     next_number: u32,
     hover_tb: Option<usize>,
+    /// 系统 OCR 识别结果（贴图创建后后台自动执行）。
+    ocr: Option<crate::ocr::OcrDoc>,
+    /// 是否启用 OCR 文字选择（右键菜单可切换；不改动图像显示）。
+    ocr_visible: bool,
+    /// 当前 OCR 文本选区。
+    ocr_sel: Option<OcrSelect>,
+    /// 正在拖拽选择 OCR 文字。
+    ocr_dragging: bool,
+    /// 截图翻译结果（原位覆盖显示，坐标为原图像素）。
+    translated: Option<Vec<TranslatedLine>>,
+    /// 是否显示原位译文（右键菜单可切换原文 / 译文）。
+    show_translate: bool,
+    /// 译文文本层：由原位译文行合成的 OCR 结构，使翻译后画面上的 OCR 识别的是译文而非原图。
+    translate_ocr: Option<crate::ocr::OcrDoc>,
+    /// 截图翻译时离线模型尚未下载：贴图中央仅显示「未下载翻译模型，请到设置中下载」提示。
+    translate_hint: bool,
+    /// 截图翻译贴图的备份文件名主干：原贴图已保存为 `<stem>-s`，翻译完成后另存 `<stem>-t`。
+    backup_stem: Option<String>,
 }
 
 impl Pin {
@@ -2198,6 +2272,546 @@ impl Pin {
     }
 }
 
+/// 原位显示的一行译文：原图中该行文字的包围盒、译文以及采样得到的背景/前景色。
+#[derive(Clone, Debug)]
+struct TranslatedLine {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: String,
+    bg: u32,
+    fg: u32,
+}
+
+/// 贴图翻译后台任务结果：同时携带 OCR 结果与译文行。
+struct PinTranslateDone {
+    ocr: crate::ocr::OcrDoc,
+    lines: Vec<TranslatedLine>,
+}
+
+/// 把 OCR 行内各词按 `space_before` 拼成整行文本。
+fn ocr_line_text(line: &crate::ocr::OcrLine) -> String {
+    let mut buf = String::new();
+    for (wi, w) in line.words.iter().enumerate() {
+        if !buf.is_empty() && line.space_before.get(wi).copied().unwrap_or(false) {
+            buf.push(' ');
+        }
+        buf.push_str(&w.text);
+    }
+    buf
+}
+
+/// 在原行包围盒外侧采样背景色，并按亮度选择对比度足够的前景色。
+fn sample_line_colors(img: &ImageBuf, x0: i32, y0: i32, x1: i32, y1: i32) -> (u32, u32) {
+    let mut sum = (0u64, 0u64, 0u64);
+    let mut count = 0u64;
+    let mut push = |x: i32, y: i32| {
+        if x < 0 || y < 0 || x >= img.w || y >= img.h {
+            return;
+        }
+        let c = img.get(x, y);
+        let (r, g, b) = crate::gdi::channels(c);
+        sum.0 += r as u64;
+        sum.1 += g as u64;
+        sum.2 += b as u64;
+        count += 1;
+    };
+    for d in 2..=5 {
+        let ya = y0 - d;
+        let yb = y1 + d;
+        let mut x = (x0 - d).max(0);
+        let xend = (x1 + d).min(img.w - 1);
+        while x <= xend {
+            push(x, ya);
+            push(x, yb);
+            x += 1;
+        }
+        let xa = x0 - d;
+        let xb = x1 + d;
+        let mut y = y0.max(0);
+        let yend = (y1.min(img.h - 1)).max(-1);
+        while y <= yend {
+            push(xa, y);
+            push(xb, y);
+            y += 1;
+        }
+    }
+    if count == 0 {
+        return (rgb(0x1E2430), rgb(0xF5F8FC));
+    }
+    let r = (sum.0 / count) as u8;
+    let g = (sum.1 / count) as u8;
+    let b = (sum.2 / count) as u8;
+    let bg = rgb(((r as u32) << 16) | ((g as u32) << 8) | b as u32);
+    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    let fg = if lum > 140.0 {
+        rgb(0x1D2129)
+    } else {
+        rgb(0xF5F8FC)
+    };
+    (bg, fg)
+}
+
+/// 将译文行绘制到 DC：`scale` 为贴图缩放比，`(img_x, img_y)` 为图像在 DC 中的左上角。
+/// 覆盖原文字区域并按自适应字号居中绘制中文。
+fn paint_translated_lines(
+    hdc: *mut c_void,
+    lines: &[TranslatedLine],
+    scale: f32,
+    img_x: i32,
+    img_y: i32,
+) {
+    let sc = scale;
+    for l in lines {
+        let x = img_x + (l.x as f32 * sc).round() as i32;
+        let y = img_y + (l.y as f32 * sc).round() as i32;
+        let w = ((l.w as f32 * sc).round() as i32).max(1);
+        let h = ((l.h as f32 * sc).round() as i32).max(1);
+        // 稍向外扩 2px，盖住原文字的抗锯齿边缘
+        crate::gdi::fill_rect(
+            hdc,
+            Rect::new(x - 2, y - 1, w + 4, h + 2),
+            l.bg,
+        );
+        let mut fs = ((h as f32) * 0.78).round().clamp(10.0, 96.0) as i32;
+        loop {
+            let (tw, th) = crate::gdi::measure_text(hdc, &l.text, fs, 600);
+            if (tw <= w && th <= h + 2) || fs <= 9 {
+                break;
+            }
+            fs -= 1;
+        }
+        let (tw, th) = crate::gdi::measure_text(hdc, &l.text, fs, 600);
+        let tx = x + ((w - tw) / 2).max(0);
+        let ty = y + ((h - th) / 2).max(0);
+        crate::gdi::text_at(hdc, tx, ty, &l.text, fs, l.fg, 600);
+    }
+}
+
+/// 在原文字位置绘制译文：覆盖原文区域并居中绘制自适应字号的中文。
+fn paint_pin_translation(hdc: *mut c_void, pin: &Pin, g: &PinGeom) {
+    if !pin.show_translate {
+        return;
+    }
+    let Some(lines) = pin.translated.as_ref() else {
+        return;
+    };
+    paint_translated_lines(hdc, lines, pin.scale, g.img_x, g.img_y);
+}
+
+/// 离屏渲染翻译后的贴图（原图像素 + 原位译文覆盖，1:1 比例，无边框/选区），
+/// 用于截图翻译备份 `<stem>-t` 文件。
+fn render_translated_pin_image(pin: &Pin) -> Option<ImageBuf> {
+    let base = pin.comp.as_ref().unwrap_or(&pin.image);
+    if base.w <= 0 || base.h <= 0 {
+        return None;
+    }
+    let dib = Dib::from_image(base)?;
+    if let Some(lines) = pin.translated.as_ref() {
+        if !lines.is_empty() {
+            paint_translated_lines(dib.hdc, lines, 1.0, 0, 0);
+        }
+    }
+    Some(dib.to_image())
+}
+
+/// 截图翻译贴图未下载模型时：仅在被贴图中央居中显示下载提示。
+fn paint_pin_translate_hint(hdc: *mut c_void, pin: &Pin, g: &PinGeom) {
+    if !pin.translate_hint || g.disp_w <= 0 || g.disp_h <= 0 {
+        return;
+    }
+    let msg = "未下载翻译模型，请到设置中下载";
+    let mut fs = ((g.disp_h as f32 * 0.1).round() as i32).clamp(12, 20);
+    let (tw, th) = loop {
+        let (tw, th) = crate::gdi::measure_text(hdc, msg, fs, 600);
+        if (tw <= g.disp_w - 16 && th <= g.disp_h - 10) || fs <= 10 {
+            break (tw, th);
+        }
+        fs -= 1;
+    };
+    let pw = (tw + 24).min(g.disp_w);
+    let ph = (th + 16).min(g.disp_h);
+    let px = g.img_x + (g.disp_w - pw) / 2;
+    let py = g.img_y + (g.disp_h - ph) / 2;
+    crate::gdi::round_rect(
+        hdc,
+        Rect::new(px, py, pw, ph),
+        6,
+        Some(rgb(0x161C28)),
+        Some((rgb(0x3A4A66), 1)),
+    );
+    crate::gdi::text_at(
+        hdc,
+        px + ((pw - tw) / 2).max(0),
+        py + ((ph - th) / 2).max(0),
+        msg,
+        fs,
+        rgb(0xF5F8FC),
+        600,
+    );
+}
+
+/// 把单行原位译文转成 OCR 行：整行译文作为一个词，按估算的字形宽度在行框内居中定位，
+/// 使其位置与绘制出的译文一致。
+fn translated_ocr_line(l: &TranslatedLine) -> Option<crate::ocr::OcrLine> {
+    let text = l.text.trim();
+    if text.is_empty() || l.w <= 0 || l.h <= 0 {
+        return None;
+    }
+    // 中日韩全角字符按 1 字宽、ASCII 按约 0.56 字宽估算；与绘制时的自适应字号保持一致
+    let units: f32 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 0.56 } else { 1.0 })
+        .sum();
+    if units <= 0.0 {
+        return None;
+    }
+    let mut fs = ((l.h as f32) * 0.78).round().clamp(10.0, 96.0);
+    fs = (fs.min(l.w as f32 / units)).max(1.0);
+    let tw = ((units * fs).round() as i32).clamp(1, l.w);
+    let x = l.x + (l.w - tw) / 2;
+    Some(crate::ocr::OcrLine {
+        words: vec![crate::ocr::OcrWord {
+            text: text.to_string(),
+            x,
+            y: l.y,
+            w: tw,
+            h: l.h,
+        }],
+        space_before: vec![false],
+    })
+}
+
+/// 合成「翻译后画面」的 OCR 文本层：与原图 OCR 行一一对应，已翻译的行替换为译文框，
+/// 未被翻译（保持原样显示）的行沿用原 OCR 词语与位置，等价于识别翻译后渲染出的图片。
+fn build_translate_ocr(
+    orig: &crate::ocr::OcrDoc,
+    lines: &[TranslatedLine],
+) -> crate::ocr::OcrDoc {
+    let mut doc = crate::ocr::OcrDoc::default();
+    let mut used = vec![false; lines.len()];
+    for line in &orig.lines {
+        let (x0, y0, x1, y1) = line.bounds();
+        let (lw, lh) = (x1 - x0, y1 - y0);
+        let mut replaced = None;
+        for (i, t) in lines.iter().enumerate() {
+            if !used[i] && t.x == x0 && t.y == y0 && t.w == lw && t.h == lh {
+                used[i] = true;
+                replaced = translated_ocr_line(t);
+                break;
+            }
+        }
+        if let Some(ocr_line) = replaced {
+            doc.lines.push(ocr_line);
+        } else if !line.words.is_empty() {
+            doc.lines.push(line.clone());
+        }
+    }
+    // 理论上译文行都来自原 OCR 行；若有未匹配到的译文行仍追加，避免丢失可选中文本
+    for (i, t) in lines.iter().enumerate() {
+        if !used[i] {
+            if let Some(ocr_line) = translated_ocr_line(t) {
+                doc.lines.push(ocr_line);
+            }
+        }
+    }
+    doc
+}
+
+/// 当前显示画面状态对应的 OCR 文本层：显示译文时使用译文文本层（识别翻译后的画面），
+/// 显示原图时使用原图 OCR 结果。
+fn active_ocr_doc<'a>(
+    ocr: &'a Option<crate::ocr::OcrDoc>,
+    translate_ocr: &'a Option<crate::ocr::OcrDoc>,
+    show_translate: bool,
+) -> Option<&'a crate::ocr::OcrDoc> {
+    if show_translate {
+        if let Some(doc) = translate_ocr.as_ref() {
+            if !doc.is_empty() {
+                return Some(doc);
+            }
+        }
+    }
+    ocr.as_ref()
+}
+
+fn pin_active_ocr(pin: &Pin) -> Option<&crate::ocr::OcrDoc> {
+    active_ocr_doc(&pin.ocr, &pin.translate_ocr, pin.show_translate)
+}
+
+/// OCR 文字选择可用：指针工具、未叠加标注、菜单开启且当前画面有非空识别结果。
+/// 标注与文字选择互斥，避免选区高亮盖住用户刚画的标注。
+fn pin_ocr_active(pin: &Pin) -> bool {
+    pin.tool == Tool::Pointer
+        && pin.objects.is_empty()
+        && pin.ocr_visible
+        && pin_active_ocr(pin).is_some_and(|d| !d.is_empty())
+}
+
+fn ocr_sel_ordered(sel: OcrSelect) -> (TextPos, TextPos) {
+    if sel.anchor <= sel.focus {
+        (sel.anchor, sel.focus)
+    } else {
+        (sel.focus, sel.anchor)
+    }
+}
+
+fn ocr_line_bounds_f(line: &crate::ocr::OcrLine) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1) = line.bounds();
+    (x0 as f32, y0 as f32, x1 as f32, y1 as f32)
+}
+
+/// 行内按横坐标定位字符边界（词间取最近词边界，词内按字符等分）。
+fn ocr_line_pos(li: usize, line: &crate::ocr::OcrLine, x: f32) -> TextPos {
+    let mut best = TextPos {
+        line: li,
+        word: 0,
+        ch: 0,
+    };
+    let mut best_dist = f32::INFINITY;
+    for (wi, w) in line.words.iter().enumerate() {
+        let n = w.text.chars().count();
+        if n == 0 {
+            continue;
+        }
+        let wx0 = w.x as f32;
+        let wx1 = wx0 + w.w.max(1) as f32;
+        if x >= wx0 && x <= wx1 {
+            let frac = (x - wx0) / (wx1 - wx0);
+            let ch = ((frac * n as f32).round() as usize).min(n);
+            return TextPos {
+                line: li,
+                word: wi,
+                ch,
+            };
+        }
+        let (d, pos) = if x < wx0 {
+            (
+                wx0 - x,
+                TextPos {
+                    line: li,
+                    word: wi,
+                    ch: 0,
+                },
+            )
+        } else {
+            (
+                x - wx1,
+                TextPos {
+                    line: li,
+                    word: wi,
+                    ch: n,
+                },
+            )
+        };
+        if d < best_dist {
+            best_dist = d;
+            best = pos;
+        }
+    }
+    best
+}
+
+/// 严格命中：光标落在某行文字附近才命中（用于开始选择与 I 型光标）。
+fn ocr_hit_strict(doc: &crate::ocr::OcrDoc, ix: f32, iy: f32) -> Option<TextPos> {
+    let mut best: Option<(f32, usize)> = None;
+    for (li, line) in doc.lines.iter().enumerate() {
+        if line.words.is_empty() {
+            continue;
+        }
+        let (x0, y0, x1, y1) = ocr_line_bounds_f(line);
+        let lh = (y1 - y0).max(1.0);
+        if iy < y0 - lh * 0.40 || iy > y1 + lh * 0.40 {
+            continue;
+        }
+        if ix < x0 - lh * 0.70 || ix > x1 + lh * 0.70 {
+            continue;
+        }
+        let dy = if iy < y0 {
+            y0 - iy
+        } else if iy > y1 {
+            iy - y1
+        } else {
+            0.0
+        };
+        if best.is_none_or(|(d, _)| dy < d) {
+            best = Some((dy, li));
+        }
+    }
+    let (_, li) = best?;
+    Some(ocr_line_pos(li, &doc.lines[li], ix))
+}
+
+/// 拖拽选择中的就近定位：不要求落在文字上，按最近行与最近字符边界钳制。
+fn ocr_hit_nearest(doc: &crate::ocr::OcrDoc, ix: f32, iy: f32) -> Option<TextPos> {
+    let mut best: Option<(f32, usize)> = None;
+    for (li, line) in doc.lines.iter().enumerate() {
+        if line.words.is_empty() {
+            continue;
+        }
+        let (x0, y0, x1, y1) = ocr_line_bounds_f(line);
+        let dy = if iy < y0 {
+            y0 - iy
+        } else if iy > y1 {
+            iy - y1
+        } else {
+            0.0
+        };
+        let dx = if ix < x0 {
+            x0 - ix
+        } else if ix > x1 {
+            ix - x1
+        } else {
+            0.0
+        };
+        let score = dy + dx * 0.05;
+        if best.is_none_or(|(s, _)| score < s) {
+            best = Some((score, li));
+        }
+    }
+    let (_, li) = best?;
+    Some(ocr_line_pos(li, &doc.lines[li], ix))
+}
+
+/// 某词在选区内的字符区间 `[lo, hi)`；未选中返回 `(0, 0)`。
+fn ocr_word_sel_range(
+    li: usize,
+    wi: usize,
+    n: usize,
+    sel: Option<(TextPos, TextPos)>,
+) -> (usize, usize) {
+    let Some((a, b)) = sel else {
+        return (0, 0);
+    };
+    let w_start = TextPos {
+        line: li,
+        word: wi,
+        ch: 0,
+    };
+    let w_end = TextPos {
+        line: li,
+        word: wi,
+        ch: n,
+    };
+    if b <= w_start || a >= w_end {
+        return (0, 0);
+    }
+    let lo = if a.line == li && a.word == wi {
+        a.ch.min(n)
+    } else {
+        0
+    };
+    let hi = if b.line == li && b.word == wi {
+        b.ch.min(n)
+    } else {
+        n
+    };
+    if hi > lo { (lo, hi) } else { (0, 0) }
+}
+
+/// 提取选区文本：跨行以换行连接，词间按间隙启发式补空格。
+fn ocr_selected_text(doc: &crate::ocr::OcrDoc, sel: OcrSelect) -> String {
+    let (a, b) = ocr_sel_ordered(sel);
+    if a == b || doc.lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let last_line = b.line.min(doc.lines.len() - 1);
+    for li in a.line..=last_line {
+        let Some(line) = doc.lines.get(li) else {
+            continue;
+        };
+        let mut buf = String::new();
+        for (wi, word) in line.words.iter().enumerate() {
+            let chars: Vec<char> = word.text.chars().collect();
+            let n = chars.len();
+            if n == 0 {
+                continue;
+            }
+            let w_start = TextPos {
+                line: li,
+                word: wi,
+                ch: 0,
+            };
+            let w_end = TextPos {
+                line: li,
+                word: wi,
+                ch: n,
+            };
+            if b <= w_start || a >= w_end {
+                continue;
+            }
+            let lo = if a.line == li && a.word == wi {
+                a.ch.min(n)
+            } else {
+                0
+            };
+            let hi = if b.line == li && b.word == wi {
+                b.ch.min(n)
+            } else {
+                n
+            };
+            if lo >= hi {
+                continue;
+            }
+            if !buf.is_empty() && line.space_before.get(wi).copied().unwrap_or(false) {
+                buf.push(' ');
+            }
+            for c in &chars[lo..hi] {
+                buf.push(*c);
+            }
+        }
+        if !buf.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&buf);
+        }
+    }
+    out
+}
+
+/// OCR 选区高亮：不重绘也不修改原图像素，仅在选中字符范围上叠加半透明主题色；
+/// 高亮裁剪到图像显示区域内，不越出图像覆盖边框或工具栏。
+fn paint_ocr_selection(buf: &mut Dib, pin: &Pin, g: &PinGeom) {
+    if !pin_ocr_active(pin) {
+        return;
+    }
+    let (Some(doc), Some(sel)) = (pin_active_ocr(pin), pin.ocr_sel) else {
+        return;
+    };
+    let (a, b) = ocr_sel_ordered(sel);
+    let sc = pin.scale.max(0.01);
+    let clip = Rect::new(g.img_x, g.img_y, g.disp_w, g.disp_h);
+    // 先等待上方 GDI 贴图落盘，再在像素上做半透明混合
+    buf.flush();
+    let (w, h) = (buf.w, buf.h);
+    let px = buf.px_mut();
+    for (li, line) in doc.lines.iter().enumerate() {
+        for (wi, word) in line.words.iter().enumerate() {
+            let n = word.text.chars().count();
+            if n == 0 {
+                continue;
+            }
+            let (lo, hi) = ocr_word_sel_range(li, wi, n, Some((a, b)));
+            if hi <= lo {
+                continue;
+            }
+            let wx = g.img_x + (word.x as f32 * sc).round() as i32;
+            let wy = g.img_y + (word.y as f32 * sc).round() as i32;
+            let ww = ((word.w as f32) * sc).round().max(1.0) as i32;
+            let wh = ((word.h as f32) * sc).round().max(1.0) as i32;
+            let hx0 = wx + ((lo as f32 / n as f32) * ww as f32).round() as i32;
+            let hx1 = wx + ((hi as f32 / n as f32) * ww as f32).round() as i32;
+            let r = Rect::new(hx0, wy, (hx1 - hx0).max(1), wh).intersect(&clip);
+            if r.w > 0 && r.h > 0 {
+                crate::gdi::blend_rect(px, w, h, r, pin.accent, 0.38);
+            }
+        }
+    }
+}
+
 struct PinGeom {
     win: Rect,
     img_x: i32,
@@ -2205,9 +2819,6 @@ struct PinGeom {
     disp_w: i32,
     disp_h: i32,
     bw: i32,
-    tb_x: i32,
-    tb_y: i32,
-    tb_w: i32,
 }
 
 fn pin_disp(pin: &Pin) -> (i32, i32) {
@@ -2224,24 +2835,10 @@ fn pin_geometry(pin: &Pin) -> PinGeom {
         0
     };
     let (dw, dh) = pin_disp(pin);
-    let bar_w = PIN_TOOLBAR_BAR_W;
-    let need_w = dw + 2 * bw;
-    let win_w = if pin.show_toolbar {
-        need_w.max(bar_w + 2 * bw)
-    } else {
-        need_w
-    }
-    .max(20);
+    let win_w = (dw + 2 * bw).max(20);
     let img_x = (win_w - dw) / 2;
     let img_y = bw;
-    let mut win_h = 2 * bw + dh;
-    let mut tb_x = 0;
-    let mut tb_y = 0;
-    if pin.show_toolbar {
-        tb_x = (win_w - bar_w) / 2;
-        tb_y = bw + dh + 8;
-        win_h += 8 + PIN_TOOLBAR_H + 4;
-    }
+    let win_h = 2 * bw + dh;
     PinGeom {
         win: Rect::new(pin.img_pos.0 - bw, pin.img_pos.1 - bw, win_w, win_h),
         img_x,
@@ -2249,10 +2846,22 @@ fn pin_geometry(pin: &Pin) -> PinGeom {
         disp_w: dw,
         disp_h: dh,
         bw,
-        tb_x,
-        tb_y,
-        tb_w: bar_w,
     }
+}
+
+/// 贴图工具栏窗口的屏幕位置：优先显示在贴图下方 6px，贴底时翻到贴图上方并夹在显示器范围内。
+fn pin_toolbar_geom(g: &PinGeom) -> Rect {
+    let bar_w = PIN_TOOLBAR_BAR_W;
+    let monitor = crate::gdi::monitor_rect_at(g.win.x + g.win.w / 2, g.win.y + g.win.h / 2);
+    let max_x = (monitor.right() - bar_w - 6).max(monitor.x + 6);
+    let x = (g.win.x + (g.win.w - bar_w) / 2).clamp(monitor.x + 6, max_x);
+    let max_y = (monitor.bottom() - PIN_TOOLBAR_H - 6).max(monitor.y + 6);
+    let mut y = g.win.y + g.win.h + 6;
+    if y > max_y {
+        y = g.win.y - PIN_TOOLBAR_H - 6;
+    }
+    let y = y.clamp(monitor.y + 6, max_y);
+    Rect::new(x, y, bar_w, PIN_TOOLBAR_H)
 }
 
 /// 仅同步大小/位置（不改变 Z 序，避免缩放/拖动时因重排层级产生闪烁）。
@@ -2267,6 +2876,32 @@ fn pin_sync_window(pin: &Pin) {
             g.win.w,
             g.win.h,
             SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+    pin_toolbar_sync_window(pin, &g);
+}
+
+/// 同步独立工具栏窗口的显示/隐藏与位置。
+fn pin_toolbar_sync_window(pin: &Pin, g: &PinGeom) {
+    if pin.tb_hwnd.is_null() {
+        return;
+    }
+    if !pin.show_toolbar {
+        unsafe {
+            ShowWindow(pin.tb_hwnd, SW_HIDE);
+        }
+        return;
+    }
+    let tb = pin_toolbar_geom(g);
+    unsafe {
+        SetWindowPos(
+            pin.tb_hwnd,
+            if pin.topmost { HWND_TOPMOST } else { ptr::null_mut() },
+            tb.x,
+            tb.y,
+            tb.w,
+            tb.h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 }
@@ -2289,6 +2924,7 @@ fn pin_apply_zorder(pin: &Pin) {
             SWP_NOACTIVATE,
         );
     }
+    pin_toolbar_sync_window(pin, &g);
 }
 
 fn pin_toolbar_actions() -> Vec<(TbAction, Icon, &'static str)> {
@@ -2304,19 +2940,14 @@ fn pin_toolbar_actions() -> Vec<(TbAction, Icon, &'static str)> {
         .collect()
 }
 
-fn pin_toolbar_layout(pin: &Pin, g: &PinGeom) -> Option<(Rect, Vec<Rect>)> {
-    if !pin.show_toolbar {
-        return None;
-    }
-    let bar = Rect::new(g.tb_x, g.tb_y, g.tb_w, PIN_TOOLBAR_H);
-    let actions = pin_toolbar_actions();
-    let n = actions.len() as i32;
+/// 工具栏窗口内各按钮的本地坐标。
+fn pin_toolbar_items(bar: Rect) -> Vec<Rect> {
+    let n = pin_toolbar_actions().len() as i32;
     let inner_w = n * 34 + (n - 1) * 2;
     let start = bar.x + (bar.w - inner_w) / 2;
-    let items = (0..n)
-        .map(|i| Rect::new(start + i * 36, bar.y + (PIN_TOOLBAR_H - 34) / 2, 34, 34))
-        .collect();
-    Some((bar, items))
+    (0..n)
+        .map(|i| Rect::new(start + i * 36, bar.y + (bar.h - 34) / 2, 34, 34))
+        .collect()
 }
 
 fn pin_cmd_meta(cmd: PinCmd, m: &PinMenuState) -> (&'static str, &'static str, Option<bool>) {
@@ -2324,6 +2955,8 @@ fn pin_cmd_meta(cmd: PinCmd, m: &PinMenuState) -> (&'static str, &'static str, O
         PinCmd::Copy => ("复制", "Ctrl+C", None),
         PinCmd::SaveAs => ("另存为", "", None),
         PinCmd::ResetSize => ("重置大小", "", None),
+        PinCmd::Ocr => ("OCR 文字选择", "", Some(m.ocr_on)),
+        PinCmd::Translate => ("显示译文", "", Some(m.translate_on)),
         PinCmd::Toolbar => ("工具栏", "Space", Some(m.toolbar_on)),
         PinCmd::Border => ("边框", "", Some(m.border_on)),
         PinCmd::Topmost => ("置顶显示", "", Some(m.topmost_on)),
@@ -2402,7 +3035,7 @@ impl Engine {
 
     // ── 抓取生命周期 ──
 
-    fn start_capture(&mut self) {
+    fn start_capture(&mut self, translate: bool) {
         if self.shutting_down
             || self.session.is_some()
             || self.rec.is_some()
@@ -2463,6 +3096,7 @@ impl Engine {
             long_cancel: Rect::default(),
             picking: false,
             surrogate: None,
+            translate,
         };
         let hwnd = unsafe {
             let class = wide(OVERLAY_CLASS);
@@ -2589,6 +3223,9 @@ impl Engine {
                 pin_sync_window(pin);
             }
             invalidate(pin.hwnd);
+            if !pin.tb_hwnd.is_null() {
+                invalidate(pin.tb_hwnd);
+            }
         }
     }
 
@@ -2597,7 +3234,7 @@ impl Engine {
     fn on_ctrl_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_APP_TRIGGER => {
-                self.start_capture();
+                self.start_capture(wp != 0);
                 0
             }
             WM_APP_STOP_REC => {
@@ -2643,6 +3280,76 @@ impl Engine {
                                 Err(e) => crate::engine_log(format!("pin save failed: {e}")),
                             }
                         }
+                    }
+                }
+                0
+            }
+            WM_APP_OCR_DONE => {
+                let pin_hwnd = wp as HWND;
+                let boxed = lp as *mut Result<crate::ocr::OcrDoc, String>;
+                if !boxed.is_null() {
+                    let res = unsafe { *Box::from_raw(boxed) };
+                    match res {
+                        Ok(doc) => {
+                            let lines = doc.lines.len();
+                            let chars: usize = doc
+                                .lines
+                                .iter()
+                                .flat_map(|l| l.words.iter())
+                                .map(|w| w.text.chars().count())
+                                .sum();
+                            if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                                crate::engine_log(format!(
+                                    "pin ocr done: {lines} lines {chars} chars"
+                                ));
+                                pin.ocr = Some(doc);
+                                pin.ocr_sel = None;
+                                pin.ocr_dragging = false;
+                                let h = pin.hwnd;
+                                invalidate(h);
+                            }
+                        }
+                        Err(e) => crate::engine_log(format!("pin ocr failed: {e}")),
+                    }
+                }
+                0
+            }
+            WM_APP_PIN_TRANSLATE_DONE => {
+                let pin_hwnd = wp as HWND;
+                let boxed = lp as *mut PinTranslateDone;
+                if !boxed.is_null() {
+                    let res = unsafe { *Box::from_raw(boxed) };
+                    if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                        crate::engine_log(format!(
+                            "pin translate done: {} lines / {} translated",
+                            res.ocr.lines.len(),
+                            res.lines.len()
+                        ));
+                        let tr_doc = build_translate_ocr(&res.ocr, &res.lines);
+                        pin.ocr = Some(res.ocr);
+                        pin.ocr_sel = None;
+                        pin.ocr_dragging = false;
+                        pin.translate_ocr = Some(tr_doc);
+                        pin.translated = Some(res.lines);
+                        pin.show_translate = true;
+                        // 备份翻译贴图：与既有的原贴图备份（`-s`）同主干，保存为 `<stem>-t`
+                        if let Some(stem) = pin.backup_stem.clone() {
+                            let settings = self.shared.settings();
+                            if settings.backup_shot {
+                                if let Some(timg) = render_translated_pin_image(pin) {
+                                    backup_image_named(
+                                        BACKUP_PIN_DIR,
+                                        &stem,
+                                        "-t",
+                                        &timg,
+                                        settings.save_format,
+                                        settings.save_quality,
+                                    );
+                                }
+                            }
+                        }
+                        let h = pin.hwnd;
+                        invalidate(h);
                     }
                 }
                 0
@@ -2964,10 +3671,20 @@ impl Engine {
     fn handle_action(&mut self, action: Action) {
         match action {
             Action::Close => self.close_overlay(),
-            Action::Confirm => self.confirm_copy(),
+            Action::Confirm => {
+                if self.session.as_ref().is_some_and(|s| s.translate) {
+                    // 截图翻译：点击「确定」立即转为贴图并开始原位翻译，不再二次确认。
+                    self.do_pin(true);
+                } else {
+                    self.confirm_copy();
+                }
+            }
             Action::StartGif => self.start_gif_recording(),
             Action::StartVideo => self.start_video_recording(),
-            Action::Pin => self.do_pin(),
+            Action::Pin => {
+                let translate = self.session.as_ref().is_some_and(|s| s.translate);
+                self.do_pin(translate);
+            }
             Action::Download => self.do_download(),
             Action::Qr => self.do_qr(),
             Action::ToggleColorMode => self.toggle_color_mode(),
@@ -3061,7 +3778,7 @@ impl Engine {
         self.show_message("复制失败", "无法将截图写入系统剪贴板。");
     }
 
-    fn do_pin(&mut self) {
+    fn do_pin(&mut self, translate: bool) {
         let Some(img) = self.current_image() else {
             return;
         };
@@ -3074,26 +3791,51 @@ impl Engine {
         let sx = screen.x + origin_x;
         let sy = screen.y + origin_y;
         let settings = self.shared.settings();
+        let mut backup_stem: Option<String> = None;
         if settings.backup_shot {
-            backup_image(
-                BACKUP_PIN_DIR,
-                &img,
-                settings.save_format,
-                settings.save_quality,
-            );
+            if translate {
+                // 截图翻译贴图：原贴图保存为 `<stem>-s`，翻译完成后另存译文贴图 `<stem>-t`
+                let dir = backup_dir(BACKUP_PIN_DIR);
+                let stem = reserve_backup_stem(&dir, settings.save_format.ext());
+                backup_image_named(
+                    BACKUP_PIN_DIR,
+                    &stem,
+                    "-s",
+                    &img,
+                    settings.save_format,
+                    settings.save_quality,
+                );
+                backup_stem = Some(stem);
+            } else {
+                backup_image(
+                    BACKUP_PIN_DIR,
+                    &img,
+                    settings.save_format,
+                    settings.save_quality,
+                );
+            }
         }
-        self.create_pin(image_or(&img), sx, sy);
+        self.create_pin(image_or(&img), sx, sy, translate, backup_stem);
         self.close_overlay();
     }
 
-    fn create_pin(&mut self, image: ImageBuf, x: i32, y: i32) -> bool {
+    fn create_pin(
+        &mut self,
+        image: ImageBuf,
+        x: i32,
+        y: i32,
+        translate: bool,
+        backup_stem: Option<String>,
+    ) -> bool {
         if image.w <= 0 || image.h <= 0 || image.w > 12000 || image.h > 12000 {
             return false;
         }
         let settings = self.shared.settings();
         let border_w = settings.border_width.clamp(1, 8) as i32;
+        let ocr_image = image.clone();
         let mut pin = Pin {
             hwnd: ptr::null_mut(),
+            tb_hwnd: ptr::null_mut(),
             image,
             accent: self.accent,
             drag: None,
@@ -3114,6 +3856,15 @@ impl Engine {
             text_edit: None,
             next_number: 1,
             hover_tb: None,
+            ocr: None,
+            ocr_visible: !translate || crate::translate::model_ready(),
+            ocr_sel: None,
+            ocr_dragging: false,
+            translated: None,
+            show_translate: translate && crate::translate::model_ready(),
+            translate_ocr: None,
+            translate_hint: translate && !crate::translate::model_ready(),
+            backup_stem,
         };
         let g = pin_geometry(&pin);
         let class = wide(PIN_CLASS);
@@ -3138,6 +3889,33 @@ impl Engine {
             return false;
         }
         pin.hwnd = hwnd;
+        // 独立悬浮工具栏窗口：初始隐藏，按空格切换显示在贴图下方
+        let tb_class = wide(PINTOOL_CLASS);
+        let tb_title = wide("WanxTools Pin Toolbar");
+        let tb_hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                tb_class.as_ptr(),
+                tb_title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                PIN_TOOLBAR_BAR_W,
+                PIN_TOOLBAR_H,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        };
+        if !tb_hwnd.is_null() {
+            pin.tb_hwnd = tb_hwnd;
+            unsafe {
+                SetWindowLongPtrW(tb_hwnd, GWLP_USERDATA, self.self_ptr());
+                SetLayeredWindowAttributes(tb_hwnd, KEY_COLOR, 255, LWA_COLORKEY);
+                let _ = SetWindowDisplayAffinity(tb_hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.self_ptr());
             SetLayeredWindowAttributes(hwnd, 0, pin.opacity, LWA_ALPHA);
@@ -3153,7 +3931,102 @@ impl Engine {
             );
         }
         self.pins.push(pin);
+        if translate {
+            if crate::translate::model_ready() {
+                self.spawn_pin_translate(hwnd, ocr_image);
+            }
+        } else {
+            self.spawn_pin_ocr(hwnd, ocr_image);
+        }
         true
+    }
+
+    /// 贴图后后台识别文字，结果通过 WM_APP_OCR_DONE 回到 UI 线程写入对应钉图。
+    fn spawn_pin_ocr(&self, pin_hwnd: HWND, image: ImageBuf) {
+        let ctrl = self.ctrl as isize;
+        let target = pin_hwnd as isize;
+        let spawned = std::thread::Builder::new()
+            .name("wanx-ocr".into())
+            .spawn(move || {
+                let res = crate::ocr::recognize(&image);
+                let boxed = Box::into_raw(Box::new(res));
+                unsafe {
+                    PostMessageW(
+                        ctrl as HWND,
+                        WM_APP_OCR_DONE,
+                        target as WPARAM,
+                        boxed as isize,
+                    );
+                }
+            });
+        if let Err(e) = spawned {
+            crate::engine_log(format!("pin ocr thread spawn failed: {e}"));
+        }
+    }
+
+    /// 截图翻译贴图：后台 OCR 并逐行英译中，完成后通过 WM_APP_PIN_TRANSLATE_DONE 回写原位译文。
+    fn spawn_pin_translate(&self, pin_hwnd: HWND, image: ImageBuf) {
+        let ctrl = self.ctrl as isize;
+        let target = pin_hwnd as isize;
+        let spawned = std::thread::Builder::new()
+            .name("wanx-pin-translate".into())
+            .spawn(move || {
+                let ocr = match crate::ocr::recognize(&image) {
+                    Ok(doc) => doc,
+                    Err(e) => {
+                        crate::engine_log(format!("pin translate ocr failed: {e}"));
+                        crate::ocr::OcrDoc::default()
+                    }
+                };
+                let texts: Vec<String> = ocr.lines.iter().map(ocr_line_text).collect();
+                let lines = if texts.is_empty() {
+                    Vec::new()
+                } else {
+                    match crate::translate::translate_lines(&texts) {
+                        Ok(out) => texts
+                            .iter()
+                            .zip(out.into_iter())
+                            .zip(ocr.lines.iter())
+                            .filter_map(|((orig, tr), line)| {
+                                let tr = tr.trim().to_string();
+                                if tr.is_empty() || tr == orig.trim() {
+                                    return None;
+                                }
+                                let (x0, y0, x1, y1) = line.bounds();
+                                if x1 <= x0 || y1 <= y0 {
+                                    return None;
+                                }
+                                let (bg, fg) = sample_line_colors(&image, x0, y0, x1, y1);
+                                Some(TranslatedLine {
+                                    x: x0,
+                                    y: y0,
+                                    w: x1 - x0,
+                                    h: y1 - y0,
+                                    text: tr,
+                                    bg,
+                                    fg,
+                                })
+                            })
+                            .collect(),
+                        Err(e) => {
+                            crate::engine_log(format!("pin translate failed: {e}"));
+                            Vec::new()
+                        }
+                    }
+                };
+                let done = Box::into_raw(Box::new(PinTranslateDone { ocr, lines }));
+                unsafe {
+                    PostMessageW(
+                        ctrl as HWND,
+                        WM_APP_PIN_TRANSLATE_DONE,
+                        target as WPARAM,
+                        done as isize,
+                    );
+                }
+            });
+        if let Err(e) = spawned {
+            crate::engine_log(format!("pin translate thread spawn failed: {e}"));
+        }
     }
 
     fn pin_index(&self, hwnd: HWND) -> Option<usize> {
@@ -3172,20 +4045,33 @@ impl Engine {
 
     fn open_pin_menu(&mut self, pin_hwnd: HWND, screen_pt: (i32, i32)) {
         self.close_pin_menu();
-        let (toolbar_on, border_on, topmost_on) =
+        let (toolbar_on, border_on, topmost_on, ocr_on, translate_on, has_translate) =
             match self.pins.iter().find(|p| p.hwnd == pin_hwnd) {
-                Some(p) => (p.show_toolbar, p.show_border, p.topmost),
+                Some(p) => (
+                    p.show_toolbar,
+                    p.show_border,
+                    p.topmost,
+                    p.ocr_visible,
+                    p.show_translate,
+                    p.translated.is_some(),
+                ),
                 None => return,
             };
-        let defs = [
+        let mut defs = vec![
             PinCmd::Copy,
             PinCmd::SaveAs,
             PinCmd::ResetSize,
+            PinCmd::Ocr,
+        ];
+        if has_translate {
+            defs.push(PinCmd::Translate);
+        }
+        defs.extend([
             PinCmd::Toolbar,
             PinCmd::Border,
             PinCmd::Topmost,
             PinCmd::Close,
-        ];
+        ]);
         let mut items: Vec<PinMenuItem> = Vec::new();
         let mut y = PIN_MENU_PAD;
         for (i, cmd) in defs.iter().enumerate() {
@@ -3265,6 +4151,8 @@ impl Engine {
             toolbar_on,
             border_on,
             topmost_on,
+            ocr_on,
+            translate_on,
         });
     }
 
@@ -3306,6 +4194,22 @@ impl Engine {
                     invalidate(pin.hwnd);
                 }
             }
+            PinCmd::Ocr => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.ocr_visible = !pin.ocr_visible;
+                    pin.ocr_sel = None;
+                    pin.ocr_dragging = false;
+                    invalidate(pin.hwnd);
+                }
+            }
+            PinCmd::Translate => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.show_translate = !pin.show_translate;
+                    pin.ocr_sel = None;
+                    pin.ocr_dragging = false;
+                    invalidate(pin.hwnd);
+                }
+            }
             PinCmd::Toolbar => self.pin_toggle_toolbar(pin_hwnd),
             PinCmd::Border => {
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
@@ -3329,8 +4233,12 @@ impl Engine {
     fn pin_toggle_toolbar(&mut self, pin_hwnd: HWND) {
         if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
             pin.show_toolbar = !pin.show_toolbar;
-            pin_sync_window(pin);
-            invalidate(pin.hwnd);
+            pin.hover_tb = None;
+            let g = pin_geometry(pin);
+            pin_toolbar_sync_window(pin, &g);
+            if !pin.tb_hwnd.is_null() {
+                invalidate(pin.tb_hwnd);
+            }
         }
     }
 
@@ -3359,25 +4267,7 @@ impl Engine {
     }
 
     fn pin_lbutton_down(&mut self, hwnd: HWND, x: i32, y: i32) {
-        let Some(idx) = self.pin_index(hwnd) else {
-            return;
-        };
-        // 1) 工具栏命中
-        let tb_action = {
-            let pin = &self.pins[idx];
-            let g = pin_geometry(pin);
-            if let Some((_, items)) = pin_toolbar_layout(pin, &g) {
-                let actions = pin_toolbar_actions();
-                items
-                    .iter()
-                    .position(|r| r.contains(x, y))
-                    .map(|i| actions[i].0)
-            } else {
-                None
-            }
-        };
-        if let Some(act) = tb_action {
-            self.pin_toolbar_click(hwnd, act);
+        if self.pin_index(hwnd).is_none() {
             return;
         }
         self.pin_commit_text(hwnd, true);
@@ -3389,6 +4279,29 @@ impl Engine {
         let iy = y - g.img_y;
         let in_img = ix >= 0 && iy >= 0 && ix < g.disp_w && iy < g.disp_h;
         let tool = self.pins[idx].tool;
+        // OCR 文字层：按住文字开始拖选（优先于拖动窗口）；点击图像空白则清除旧选区并照常拖动
+        if in_img && tool == Tool::Pointer && pin_ocr_active(&self.pins[idx]) {
+            let sc = self.pins[idx].scale.max(0.01);
+            let hit = pin_active_ocr(&self.pins[idx])
+                .and_then(|doc| ocr_hit_strict(doc, ix as f32 / sc, iy as f32 / sc));
+            if let Some(pos) = hit {
+                let pin = &mut self.pins[idx];
+                pin.ocr_sel = Some(OcrSelect {
+                    anchor: pos,
+                    focus: pos,
+                });
+                pin.ocr_dragging = true;
+                pin.selected = None;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                invalidate(hwnd);
+                return;
+            }
+            if self.pins[idx].ocr_sel.take().is_some() {
+                invalidate(hwnd);
+            }
+        }
         if !in_img || tool == Tool::Pointer {
             let mut pt = POINT { x: 0, y: 0 };
             unsafe {
@@ -3517,6 +4430,27 @@ impl Engine {
         let Some(idx) = self.pin_index(hwnd) else {
             return;
         };
+        if self.pins[idx].ocr_dragging {
+            let pin = &mut self.pins[idx];
+            let g = pin_geometry(pin);
+            let sc = pin.scale.max(0.01);
+            let ix = (x - g.img_x) as f32 / sc;
+            let iy = (y - g.img_y) as f32 / sc;
+            let mut changed = false;
+            let doc = active_ocr_doc(&pin.ocr, &pin.translate_ocr, pin.show_translate);
+            if let (Some(sel), Some(doc)) = (pin.ocr_sel.as_mut(), doc) {
+                if let Some(pos) = ocr_hit_nearest(doc, ix, iy) {
+                    if sel.focus != pos {
+                        sel.focus = pos;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                invalidate(hwnd);
+            }
+            return;
+        }
         if let Some((ox, oy)) = self.pins[idx].drag {
             let mut pt = POINT { x: 0, y: 0 };
             unsafe {
@@ -3529,12 +4463,6 @@ impl Engine {
         }
         let pin = &mut self.pins[idx];
         let g = pin_geometry(pin);
-        let hov = pin_toolbar_layout(pin, &g)
-            .and_then(|(_, items)| items.iter().position(|r| r.contains(x, y)));
-        if hov != pin.hover_tb {
-            pin.hover_tb = hov;
-            invalidate(hwnd);
-        }
         let Some(drag) = pin.drag_obj else {
             return;
         };
@@ -3689,6 +4617,8 @@ impl Engine {
                     pin.tool = if pin.tool == t { Tool::Pointer } else { t };
                     pin.selected = None;
                     pin.drag_obj = None;
+                    pin.ocr_sel = None;
+                    pin.ocr_dragging = false;
                     invalidate(hwnd);
                 }
             }
@@ -3883,6 +4813,7 @@ impl Engine {
                         pin.focused = false;
                         pin.drag = None;
                         pin.drag_obj = None;
+                        pin.ocr_dragging = false;
                         invalidate(hwnd);
                     }
                 }
@@ -3901,16 +4832,43 @@ impl Engine {
                 0
             }
             WM_LBUTTONUP => {
+                let mut copy_text: Option<String> = None;
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
-                    pin.drag = None;
-                    if pin.drag_obj.take().is_some() {
-                        pin.comp_dirty = true;
+                    if pin.ocr_dragging {
+                        // 结束拖选：非空选区直接复制到剪贴板
+                        pin.ocr_dragging = false;
+                        let doc = active_ocr_doc(&pin.ocr, &pin.translate_ocr, pin.show_translate);
+                        if let (Some(sel), Some(doc)) = (pin.ocr_sel, doc) {
+                            let text = ocr_selected_text(doc, sel);
+                            if !text.is_empty() {
+                                copy_text = Some(text);
+                            }
+                        }
+                    } else {
+                        pin.drag = None;
+                        if pin.drag_obj.take().is_some() {
+                            pin.comp_dirty = true;
+                        }
+                    }
+                }
+                if let Some(text) = copy_text {
+                    let n = text.chars().count();
+                    if copy_text_to_clipboard(&text) {
+                        crate::engine_log(format!("pin ocr copied {n} chars"));
                     }
                 }
                 unsafe {
                     ReleaseCapture();
                 }
                 invalidate(hwnd);
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    pin.drag = None;
+                    pin.drag_obj = None;
+                    pin.ocr_dragging = false;
+                }
                 0
             }
             WM_MOUSEWHEEL => {
@@ -3933,11 +4891,42 @@ impl Engine {
                 }
                 let ctrl = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
                 match vk {
-                    0x1B => unsafe {
-                        DestroyWindow(hwnd);
-                    },
+                    0x1B => {
+                        let mut cleared = false;
+                        if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                            if pin.ocr_dragging || pin.ocr_sel.is_some() {
+                                pin.ocr_dragging = false;
+                                pin.ocr_sel = None;
+                                cleared = true;
+                                invalidate(hwnd);
+                            }
+                        }
+                        if !cleared {
+                            unsafe {
+                                DestroyWindow(hwnd);
+                            }
+                        }
+                    }
                     0x20 => self.pin_toggle_toolbar(hwnd),
-                    0x43 if ctrl => self.pin_command(hwnd, PinCmd::Copy),
+                    0x43 if ctrl => {
+                        let selected = self.pins.iter().find(|p| p.hwnd == hwnd).and_then(|p| {
+                            if !pin_ocr_active(p) {
+                                return None;
+                            }
+                            let sel = p.ocr_sel?;
+                            let doc = pin_active_ocr(p)?;
+                            let text = ocr_selected_text(doc, sel);
+                            if text.is_empty() { None } else { Some(text) }
+                        });
+                        if let Some(text) = selected {
+                            let n = text.chars().count();
+                            if copy_text_to_clipboard(&text) {
+                                crate::engine_log(format!("pin ocr copied {n} chars"));
+                            }
+                        } else {
+                            self.pin_command(hwnd, PinCmd::Copy);
+                        }
+                    }
                     _ => {}
                 }
                 0
@@ -3967,21 +4956,48 @@ impl Engine {
                 if self.pin_menu.as_ref().is_some_and(|m| m.owner == hwnd) {
                     self.close_pin_menu();
                 }
+                if let Some(p) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    if !p.tb_hwnd.is_null() {
+                        let tb = p.tb_hwnd;
+                        p.tb_hwnd = ptr::null_mut();
+                        unsafe {
+                            DestroyWindow(tb);
+                        }
+                    }
+                }
                 if !self.shutting_down {
                     self.pins.retain(|p| p.hwnd != hwnd);
                 }
                 0
             }
             WM_SETCURSOR => {
-                let cross = self
-                    .pins
-                    .iter()
-                    .find(|p| p.hwnd == hwnd)
-                    .map(|p| p.tool != Tool::Pointer)
-                    .unwrap_or(false);
+                let Some(pin) = self.pins.iter().find(|p| p.hwnd == hwnd) else {
+                    return 1;
+                };
+                let cross = pin.tool != Tool::Pointer;
+                let mut over_ocr = pin.ocr_dragging;
+                if !over_ocr && !cross && pin_ocr_active(pin) {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    unsafe {
+                        GetCursorPos(&mut pt);
+                        ScreenToClient(hwnd, &mut pt);
+                    }
+                    let g = pin_geometry(pin);
+                    let sc = pin.scale.max(0.01);
+                    let ix = (pt.x - g.img_x) as f32 / sc;
+                    let iy = (pt.y - g.img_y) as f32 / sc;
+                    over_ocr = pin_active_ocr(pin)
+                        .is_some_and(|doc| ocr_hit_strict(doc, ix, iy).is_some());
+                }
+                let cursor = if over_ocr {
+                    IDC_IBEAM
+                } else if cross {
+                    IDC_CROSS
+                } else {
+                    IDC_HAND
+                };
                 unsafe {
-                    let cur =
-                        LoadCursorW(ptr::null_mut(), if cross { IDC_CROSS } else { IDC_HAND });
+                    let cur = LoadCursorW(ptr::null_mut(), cursor);
                     if !cur.is_null() {
                         SetCursor(cur);
                     }
@@ -4003,7 +5019,7 @@ impl Engine {
             return;
         }
         // 双缓冲离屏绘制后一次性 BitBlt 到窗口，避免缩放/重绘时逐块刷新造成闪烁
-        let Some(buf) = Dib::new(g.win.w, g.win.h) else {
+        let Some(mut buf) = Dib::new(g.win.w, g.win.h) else {
             return;
         };
         let hdc = buf.hdc;
@@ -4013,6 +5029,12 @@ impl Engine {
         crate::gdi::stretch_dib(
             hdc, g.img_x, g.img_y, g.disp_w, g.disp_h, img, 0, 0, img.w, img.h,
         );
+        // 截图翻译贴图：在原文位置原位绘制译文（可在右键菜单切换回原文）
+        paint_pin_translation(hdc, pin, &g);
+        // 未下载翻译模型：贴图中央仅显示下载提示
+        paint_pin_translate_hint(hdc, pin, &g);
+        // OCR 选区高亮：原图像素保持不变，仅在拖选时叠加半透明主题色
+        paint_ocr_selection(&mut buf, pin, &g);
         // 边框：聚焦时主题色，未聚焦时灰色；显示与否及粗细由右键菜单与设置控制
         if g.bw > 0 {
             let b = g.bw;
@@ -4043,11 +5065,35 @@ impl Engine {
                 }
             }
         }
-        // 钉图工具栏
-        if let Some((bar, items)) = pin_toolbar_layout(pin, &g) {
-            crate::gdi::round_rect(hdc, bar.offset(0, 3), 11, Some(rgb(0x05070C)), None);
-            crate::gdi::round_rect(hdc, bar, 9, Some(rgb(0x161C28)), Some((rgb(0x2F3C54), 1)));
-            let actions = pin_toolbar_actions();
+        // 钉图工具栏由独立悬浮窗口绘制（贴图下方），贴图窗口内不再绘制
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let real = BeginPaint(hwnd, &mut ps);
+            crate::gdi::blit_dib(real, 0, 0, g.win.w, g.win.h, &buf, 0, 0);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    /// 绘制独立悬浮的贴图工具栏窗口（本地坐标 0,0 为窗口左上角）。
+    fn paint_pin_toolbar(&mut self, hwnd: HWND) {
+        let Some(pin) = self.pins.iter().find(|p| p.tb_hwnd == hwnd) else {
+            return;
+        };
+        let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+        let items = pin_toolbar_items(bar);
+        let actions = pin_toolbar_actions();
+        let accent = pin.accent | 0xFF00_0000;
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            crate::gdi::fill_rect(hdc, bar, rgb(0xFF00FF));
+            crate::gdi::round_rect(
+                hdc,
+                Rect::new(0, 0, bar.w, bar.h),
+                9,
+                Some(rgb(0x161C28)),
+                Some((rgb(0x2F3C54), 1)),
+            );
             for (i, (act, icon, _)) in actions.iter().enumerate() {
                 let r = items[i];
                 let active =
@@ -4063,12 +5109,83 @@ impl Engine {
                     draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xD5DBE7));
                 }
             }
-        }
-        unsafe {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let real = BeginPaint(hwnd, &mut ps);
-            crate::gdi::blit_dib(real, 0, 0, g.win.w, g.win.h, &buf, 0, 0);
             EndPaint(hwnd, &ps);
+        }
+    }
+
+    fn pin_toolbar_hover(&mut self, hwnd: HWND, x: i32, y: i32) {
+        let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+        let items = pin_toolbar_items(bar);
+        let hov = items.iter().position(|r| r.contains(x, y));
+        let Some(pin) = self.pins.iter_mut().find(|p| p.tb_hwnd == hwnd) else {
+            return;
+        };
+        if pin.hover_tb != hov {
+            pin.hover_tb = hov;
+            invalidate(hwnd);
+        }
+    }
+
+    fn pin_toolbar_click_at(&mut self, hwnd: HWND, x: i32, y: i32) {
+        let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+        let items = pin_toolbar_items(bar);
+        let actions = pin_toolbar_actions();
+        let Some(pin_hwnd) = self
+            .pins
+            .iter()
+            .find(|p| p.tb_hwnd == hwnd)
+            .map(|p| p.hwnd)
+        else {
+            return;
+        };
+        if let Some(i) = items.iter().position(|r| r.contains(x, y)) {
+            self.pin_toolbar_click(pin_hwnd, actions[i].0);
+        }
+    }
+
+    fn on_pintool_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let _ = wp;
+        match msg {
+            WM_MOUSEACTIVATE => 3,
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                self.paint_pin_toolbar(hwnd);
+                0
+            }
+            WM_MOUSEMOVE => {
+                self.pin_toolbar_hover(hwnd, lxor(lp), lyor(lp));
+                0
+            }
+            WM_LBUTTONDOWN => {
+                self.pin_toolbar_click_at(hwnd, lxor(lp), lyor(lp));
+                0
+            }
+            WM_RBUTTONUP => {
+                let owner = self
+                    .pins
+                    .iter()
+                    .find(|p| p.tb_hwnd == hwnd)
+                    .map(|p| p.hwnd);
+                if let Some(pin_hwnd) = owner {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    unsafe {
+                        GetCursorPos(&mut pt);
+                    }
+                    self.close_pin_menu();
+                    self.open_pin_menu(pin_hwnd, (pt.x, pt.y));
+                }
+                0
+            }
+            WM_SETCURSOR => {
+                unsafe {
+                    let cur = LoadCursorW(ptr::null_mut(), IDC_HAND);
+                    if !cur.is_null() {
+                        SetCursor(cur);
+                    }
+                }
+                1
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
         }
     }
 
@@ -4971,6 +6088,41 @@ fn backup_image(category: &str, img: &ImageBuf, format: SaveFormat, quality: u32
     }
 }
 
+/// 为成对备份（`<stem>-s` 原贴图 / `<stem>-t` 译文贴图）预留一个不与已有文件冲突的主干名。
+fn reserve_backup_stem(dir: &std::path::Path, ext: &str) -> String {
+    let base = timestamp_name();
+    let mut stem = base.clone();
+    let mut n = 1;
+    while dir.join(format!("{stem}-s.{ext}")).exists()
+        || dir.join(format!("{stem}-t.{ext}")).exists()
+    {
+        stem = format!("{base}_{n}");
+        n += 1;
+    }
+    stem
+}
+
+/// 以固定主干 + 后缀保存备份图像：`<stem><suffix>.<ext>`。
+fn backup_image_named(
+    category: &str,
+    stem: &str,
+    suffix: &str,
+    img: &ImageBuf,
+    format: SaveFormat,
+    quality: u32,
+) {
+    let dir = backup_dir(category);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        crate::engine_log(format!("backup dir failed {}: {e}", dir.display()));
+        return;
+    }
+    let path = dir.join(format!("{stem}{suffix}.{}", format.ext()));
+    match img.save_image(&path, format, quality) {
+        Ok(()) => crate::engine_log(format!("backup image saved {}", path.display())),
+        Err(e) => crate::engine_log(format!("backup image failed: {e}")),
+    }
+}
+
 fn backup_gif(bytes: &[u8]) {
     let dir = backup_dir(BACKUP_GIF_DIR);
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -5066,6 +6218,17 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
+unsafe extern "system" fn pintool_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Engine;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let eng = &mut *ptr;
+        eng.on_pintool_msg(hwnd, msg, wp, lp)
+    }
+}
+
 unsafe extern "system" fn pinmenu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Engine;
@@ -5113,6 +6276,7 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
             register_class(RECBAR_CLASS, recbar_proc, CS_DBLCLKS);
             register_class(RECBORDER_CLASS, recborder_proc, CS_DBLCLKS);
             register_class(PIN_CLASS, pin_proc, CS_DBLCLKS);
+            register_class(PINTOOL_CLASS, pintool_proc, 0);
             register_class(PINMENU_CLASS, pinmenu_proc, 0);
             let class = wide(CTRL_CLASS);
             let title = wide("WanxTools Shot Engine");
@@ -5282,5 +6446,298 @@ mod tests {
                 Rect::new(4, 0, 2, 6),
             ]
         );
+    }
+
+    fn ocr_sample_line(
+        words: &[(&str, i32, i32, i32, i32)],
+        spaces: &[bool],
+    ) -> crate::ocr::OcrLine {
+        crate::ocr::OcrLine {
+            words: words
+                .iter()
+                .map(|&(text, x, y, w, h)| crate::ocr::OcrWord {
+                    text: text.to_string(),
+                    x,
+                    y,
+                    w,
+                    h,
+                })
+                .collect(),
+            space_before: spaces.to_vec(),
+        }
+    }
+
+    fn ocr_sample_doc() -> crate::ocr::OcrDoc {
+        crate::ocr::OcrDoc {
+            lines: vec![
+                ocr_sample_line(
+                    &[("Hello", 0, 0, 50, 20), ("World", 62, 0, 50, 20)],
+                    &[false, true],
+                ),
+                ocr_sample_line(
+                    &[("中文", 0, 40, 40, 20), ("测试", 42, 40, 40, 20)],
+                    &[false, false],
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn translated_pin_backup_renders_text_and_reserves_paired_stem() {
+        // 离屏渲染的译文贴图：原图区域保持，译文行框内被背景色覆盖并绘制中文
+        let mut pin = ocr_pin_for_paint(crate::ocr::OcrDoc::default(), None);
+        pin.image = ImageBuf {
+            w: 240,
+            h: 100,
+            px: vec![rgb(0xFFFFFF); 240 * 100],
+        };
+        pin.translated = Some(vec![TranslatedLine {
+            x: 20,
+            y: 30,
+            w: 180,
+            h: 28,
+            text: "你好世界".into(),
+            bg: rgb(0x202020),
+            fg: rgb(0xFFFFFF),
+        }]);
+        let out = render_translated_pin_image(&pin).unwrap();
+        assert_eq!((out.w, out.h), (240, 100));
+        // 行框外保持原图白色，行框内被译文背景色覆盖
+        assert_eq!(out.px[0] & 0x00FF_FFFF, 0x00FF_FFFF);
+        assert_eq!(out.px[32 * 240 + 22] & 0x00FF_FFFF, 0x0020_2020);
+
+        // 成对备份命名：-s / -t 同主干，已有文件时自动递增避开冲突
+        let dir = std::env::temp_dir().join(format!("wanx_shot_backup_test_{}", crate::gdi::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = crate::gdi::timestamp_name();
+        std::fs::write(dir.join(format!("{base}-s.png")), b"x").unwrap();
+        let stem = reserve_backup_stem(&dir, "png");
+        assert_ne!(stem, base);
+        std::fs::write(dir.join(format!("{stem}-t.png")), b"x").unwrap();
+        let stem2 = reserve_backup_stem(&dir, "png");
+        assert_ne!(stem2, stem);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translate_ocr_follows_displayed_translation_layer() {
+        let orig = crate::ocr::OcrDoc {
+            lines: vec![
+                ocr_sample_line(&[("Hello", 10, 20, 190, 24)], &[false]),
+                ocr_sample_line(&[("100", 10, 60, 30, 24)], &[false]),
+            ],
+        };
+        let lines = vec![TranslatedLine {
+            x: 10,
+            y: 20,
+            w: 190,
+            h: 24,
+            text: "你好世界".into(),
+            bg: 0,
+            fg: 0,
+        }];
+        let tr = build_translate_ocr(&orig, &lines);
+        // 已翻译行替换为译文，未翻译行（如纯数字）沿用原 OCR 内容
+        assert_eq!(tr.lines.len(), 2);
+        let w = &tr.lines[0].words[0];
+        assert_eq!(w.text, "你好世界");
+        // 译文框在行框内居中，宽度按字形估算不超过行框
+        assert!(w.x >= 10 && w.x + w.w <= 200);
+        assert_eq!((w.y, w.h), (20, 24));
+        assert_eq!(tr.lines[1].words[0].text, "100");
+        // 显示译文时使用译文文本层，切回原图时使用原图 OCR
+        let orig_opt = Some(orig);
+        let tr_opt = Some(tr);
+        let show_tr = active_ocr_doc(&orig_opt, &tr_opt, true).unwrap();
+        assert_eq!(show_tr.lines[0].words[0].text, "你好世界");
+        let show_orig = active_ocr_doc(&orig_opt, &tr_opt, false).unwrap();
+        assert_eq!(show_orig.lines[0].words[0].text, "Hello");
+        // 缺少译文文本层时回退原图 OCR
+        assert_eq!(
+            active_ocr_doc(&orig_opt, &None, true)
+                .unwrap()
+                .lines[0]
+                .words[0]
+                .text,
+            "Hello"
+        );
+    }
+
+    #[test]
+    fn ocr_selection_text_handles_words_lines_and_reverse() {
+        let doc = ocr_sample_doc();
+        let pos = |line, word, ch| TextPos { line, word, ch };
+        let sel = |anchor, focus| OcrSelect { anchor, focus };
+        assert_eq!(
+            ocr_selected_text(&doc, sel(pos(0, 0, 0), pos(0, 0, 5))),
+            "Hello"
+        );
+        assert_eq!(
+            ocr_selected_text(&doc, sel(pos(0, 0, 2), pos(0, 1, 3))),
+            "llo Wor"
+        );
+        assert_eq!(
+            ocr_selected_text(&doc, sel(pos(0, 0, 5), pos(0, 1, 2))),
+            "Wo"
+        );
+        assert_eq!(
+            ocr_selected_text(&doc, sel(pos(0, 0, 0), pos(1, 1, 2))),
+            "Hello World\n中文测试"
+        );
+        // 反向拖选与空选区
+        assert_eq!(
+            ocr_selected_text(&doc, sel(pos(1, 1, 2), pos(0, 0, 0))),
+            "Hello World\n中文测试"
+        );
+        assert_eq!(ocr_selected_text(&doc, sel(pos(0, 0, 2), pos(0, 0, 2))), "");
+        // 跨行且从词中间开始
+        assert_eq!(
+            ocr_selected_text(&doc, sel(pos(0, 0, 3), pos(1, 0, 1))),
+            "lo World\n中"
+        );
+    }
+
+    #[test]
+    fn ocr_hit_and_word_ranges_map_to_character_boundaries() {
+        let doc = ocr_sample_doc();
+        assert_eq!(
+            ocr_hit_strict(&doc, 45.0, 10.0),
+            Some(TextPos {
+                line: 0,
+                word: 0,
+                ch: 5
+            })
+        );
+        // 词间空隙取最近词边界（词 0 的末尾）
+        assert_eq!(
+            ocr_hit_strict(&doc, 55.0, 10.0),
+            Some(TextPos {
+                line: 0,
+                word: 0,
+                ch: 5
+            })
+        );
+        // 远离所有行不命中（继续拖动窗口）
+        assert_eq!(ocr_hit_strict(&doc, 45.0, 200.0), None);
+        // 拖选越界时就近钳制到最后一行末尾
+        assert_eq!(
+            ocr_hit_nearest(&doc, 500.0, 100.0),
+            Some(TextPos {
+                line: 1,
+                word: 1,
+                ch: 2
+            })
+        );
+        let sel = ocr_sel_ordered(OcrSelect {
+            anchor: TextPos {
+                line: 0,
+                word: 0,
+                ch: 2,
+            },
+            focus: TextPos {
+                line: 0,
+                word: 1,
+                ch: 3,
+            },
+        });
+        assert_eq!(ocr_word_sel_range(0, 0, 5, Some(sel)), (2, 5));
+        assert_eq!(ocr_word_sel_range(0, 1, 5, Some(sel)), (0, 3));
+        assert_eq!(ocr_word_sel_range(1, 0, 2, Some(sel)), (0, 0));
+    }
+
+    fn ocr_pin_for_paint(doc: crate::ocr::OcrDoc, sel: Option<OcrSelect>) -> Pin {
+        Pin {
+            hwnd: std::ptr::null_mut(),
+            image: ImageBuf {
+                w: 240,
+                h: 120,
+                px: vec![rgb(0xFFFFFF); 240 * 120],
+            },
+            tb_hwnd: std::ptr::null_mut(),
+            accent: rgb(0x3B82F6),
+            drag: None,
+            img_pos: (0, 0),
+            scale: 1.0,
+            opacity: 255,
+            focused: false,
+            topmost: false,
+            border_w: 1,
+            show_border: true,
+            show_toolbar: false,
+            tool: Tool::Pointer,
+            objects: Vec::new(),
+            comp: None,
+            comp_dirty: false,
+            drag_obj: None,
+            selected: None,
+            text_edit: None,
+            next_number: 1,
+            hover_tb: None,
+            ocr: Some(doc),
+            ocr_visible: true,
+            ocr_sel: sel,
+            ocr_dragging: false,
+            translated: None,
+            show_translate: false,
+            translate_ocr: None,
+            translate_hint: false,
+            backup_stem: None,
+        }
+    }
+
+    #[test]
+    fn paint_ocr_selection_keeps_image_and_blends_only_selected_chars() {
+        let doc = crate::ocr::OcrDoc {
+            lines: vec![ocr_sample_line(&[("Hello", 20, 30, 100, 30)], &[false])],
+        };
+        let magenta = rgb(0xFF00FF);
+        let accent = rgb(0x3B82F6);
+        let mut dib = Dib::new(240, 120).unwrap();
+        crate::gdi::fill_rect(dib.hdc, Rect::new(0, 0, 240, 120), magenta);
+        // 词框内放一块模拟原文字笔画，验证高亮不会把它覆盖掉
+        crate::gdi::fill_rect(dib.hdc, Rect::new(24, 34, 6, 6), rgb(0x111111));
+        dib.flush();
+        // 图像显示区域只有左侧 80px 宽：选区高亮必须裁剪到该区域内
+        let g = PinGeom {
+            win: Rect::new(0, 0, 240, 120),
+            img_x: 0,
+            img_y: 0,
+            disp_w: 80,
+            disp_h: 120,
+            bw: 0,
+        };
+        let before = dib.px().to_vec();
+        // 未拖选时贴图像素完全不变
+        let pin = ocr_pin_for_paint(doc.clone(), None);
+        paint_ocr_selection(&mut dib, &pin, &g);
+        assert_eq!(dib.px(), before.as_slice(), "pin image must stay unchanged");
+
+        // 选中整个词（5 个字符）：字符 0..5 映射到 x 20..120，被裁剪到 80
+        let sel = Some(OcrSelect {
+            anchor: TextPos {
+                line: 0,
+                word: 0,
+                ch: 0,
+            },
+            focus: TextPos {
+                line: 0,
+                word: 0,
+                ch: 5,
+            },
+        });
+        let pin_sel = ocr_pin_for_paint(doc, sel);
+        paint_ocr_selection(&mut dib, &pin_sel, &g);
+        let out = dib.to_image();
+        let hl = crate::gdi::mix(magenta, accent, 0.38);
+        let hl_ink = crate::gdi::mix(rgb(0x111111), accent, 0.38);
+        assert_eq!(out.get(50, 40), hl, "selected empty area should be tinted");
+        assert_eq!(
+            out.get(26, 36),
+            hl_ink,
+            "original glyph must remain visible"
+        );
+        assert_eq!(out.get(10, 40), magenta, "outside selection untouched");
+        assert_eq!(out.get(90, 40), magenta, "outside image clip untouched");
+        assert_eq!(out.get(50, 70), magenta, "below word untouched");
     }
 }
