@@ -2,8 +2,10 @@
 
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::LazyLock;
 use windows_sys::Win32::Foundation::{
     COLORREF, HWND, LPARAM, POINT, RECT, SIZE, SYSTEMTIME, WPARAM,
 };
@@ -260,6 +262,17 @@ impl ImageBuf {
     pub fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Self {
         let w = w.max(1);
         let h = h.max(1);
+        // 常见情况：整个裁剪区域都在源图内，直接按行拷贝，避免先整幅清零。
+        if x >= 0 && y >= 0 && x + w <= self.w && y + h <= self.h {
+            let run = w as usize;
+            let mut px = Vec::with_capacity(run * h as usize);
+            let sw = self.w as usize;
+            for row in y..y + h {
+                let start = (row as usize) * sw + x as usize;
+                px.extend_from_slice(&self.px[start..start + run]);
+            }
+            return Self { w, h, px };
+        }
         let mut out = Self::new(w, h);
         out.copy_from(self, x, y, w, h, 0, 0);
         out
@@ -293,23 +306,23 @@ impl ImageBuf {
 
     /// 转为 RGBA 字节流（导出 PNG / GIF / 剪贴板预览使用，alpha 恒为 255）。
     pub fn to_rgba(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.px.len() * 4);
-        for &p in &self.px {
-            out.push(((p >> 16) & 0xff) as u8);
-            out.push(((p >> 8) & 0xff) as u8);
-            out.push((p & 0xff) as u8);
-            out.push(0xff);
+        let mut out = vec![0u8; self.px.len() * 4];
+        for (dst, &p) in out.chunks_exact_mut(4).zip(self.px.iter()) {
+            dst[0] = ((p >> 16) & 0xff) as u8;
+            dst[1] = ((p >> 8) & 0xff) as u8;
+            dst[2] = (p & 0xff) as u8;
+            dst[3] = 0xff;
         }
         out
     }
 
     /// 转为 RGB 字节流（3 字节/像素，截图内容不含透明通道）。
     pub fn to_rgb(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.px.len() * 3);
-        for &p in &self.px {
-            out.push(((p >> 16) & 0xff) as u8);
-            out.push(((p >> 8) & 0xff) as u8);
-            out.push((p & 0xff) as u8);
+        let mut out = vec![0u8; self.px.len() * 3];
+        for (dst, &p) in out.chunks_exact_mut(3).zip(self.px.iter()) {
+            dst[0] = ((p >> 16) & 0xff) as u8;
+            dst[1] = ((p >> 8) & 0xff) as u8;
+            dst[2] = (p & 0xff) as u8;
         }
         out
     }
@@ -477,13 +490,17 @@ impl ImageBuf {
                 biClrImportant: 0,
             };
             let data = ptr.add(40);
+            let row_px = w as usize;
             for row in 0..h {
                 let src_row = (h - 1 - row) as usize;
-                let src = &self.px[src_row * (w as usize)..src_row * (w as usize) + w as usize];
-                let dst = data.add(row as usize * row_bytes) as *mut u32;
-                for (i, &p) in src.iter().enumerate() {
+                let src = &self.px[src_row * row_px..src_row * row_px + row_px];
+                let dst = std::slice::from_raw_parts_mut(
+                    data.add(row as usize * row_bytes) as *mut u32,
+                    row_px,
+                );
+                for (d, &p) in dst.iter_mut().zip(src.iter()) {
                     // BGRA 字节序，alpha 固定 255。
-                    *dst.add(i) = (p & 0x00FF_FFFF) | 0xFF00_0000;
+                    *d = (p & 0x00FF_FFFF) | 0xFF00_0000;
                 }
             }
             GlobalUnlock(hmem);
@@ -735,11 +752,29 @@ impl Dib {
     /// 拷贝到独立图像缓冲，并强制 alpha 不透明。
     pub fn to_image(&self) -> ImageBuf {
         self.flush();
-        let px = self.px().iter().map(|&p| p | 0xFF00_0000).collect();
+        let src = self.px();
+        let mut px = Vec::with_capacity(src.len());
+        for &p in src {
+            px.push(p | 0xFF00_0000);
+        }
         ImageBuf {
             w: self.w,
             h: self.h,
             px,
+        }
+    }
+
+    /// 将 DIB 像素复制到已有 ImageBuf（尺寸不同时重建），alpha 强制不透明。
+    pub fn copy_to_image(&self, out: &mut ImageBuf) {
+        self.flush();
+        let n = (self.w as usize) * (self.h as usize);
+        out.w = self.w;
+        out.h = self.h;
+        if out.px.len() != n {
+            out.px.resize(n, 0);
+        }
+        for (d, &p) in out.px.iter_mut().zip(self.px().iter()) {
+            *d = p | 0xFF00_0000;
         }
     }
 
@@ -783,6 +818,17 @@ pub fn capture_region_dib(x: i32, y: i32, w: i32, h: i32) -> Option<Dib> {
         return None;
     }
     let dib = Dib::new_uninit(w, h)?;
+    if !capture_region_dib_into(&dib, x, y, w, h) {
+        return None;
+    }
+    Some(dib)
+}
+
+/// 将屏幕矩形重新抓取到已分配的 DIB（尺寸须与 DIB 一致），避免每帧重建位图。
+pub fn capture_region_dib_into(dib: &Dib, x: i32, y: i32, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 || dib.w != w || dib.h != h {
+        return false;
+    }
     unsafe {
         let screen = GetDC(ptr::null_mut());
         let ok = BitBlt(
@@ -798,26 +844,64 @@ pub fn capture_region_dib(x: i32, y: i32, w: i32, h: i32) -> Option<Dib> {
         );
         ReleaseDC(ptr::null_mut(), screen);
         if ok == 0 {
-            return None;
+            return false;
         }
     }
     dib.flush();
-    Some(dib)
+    true
+}
+
+/// 把 DIB 像素以 BGRA 字节流写入复用缓冲（顶向下，alpha 填充 255）。
+pub fn dib_to_bgra_into(dib: &Dib, out: &mut Vec<u8>) {
+    let px = dib.px();
+    let bytes = px.len() * 4;
+    out.clear();
+    out.reserve(bytes);
+    // u32 小端内存布局即 B、G、R、A，整块拷贝后仅补齐 alpha。
+    out.resize(bytes, 0);
+    unsafe {
+        ptr::copy_nonoverlapping(px.as_ptr() as *const u8, out.as_mut_ptr(), bytes);
+    }
+    for c in out.chunks_exact_mut(4) {
+        c[3] = 0xff;
+    }
 }
 
 /// 抓取屏幕区域为 BGRA 原始字节（顶向下，供 ffmpeg / GIF 编码使用）。
 pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
     let dib = capture_region_dib(x, y, w, h)?;
-    dib.flush();
-    let px = dib.px();
-    let mut out = vec![0u8; px.len() * 4];
-    for (i, &p) in px.iter().enumerate() {
-        out[i * 4] = (p & 0xff) as u8;
-        out[i * 4 + 1] = ((p >> 8) & 0xff) as u8;
-        out[i * 4 + 2] = ((p >> 16) & 0xff) as u8;
-        out[i * 4 + 3] = 0xff;
-    }
+    let mut out = Vec::new();
+    dib_to_bgra_into(&dib, &mut out);
     Some(out)
+}
+
+/// 复用已有 DIB 抓取屏幕区域并输出 BGRA 字节流（缺 DIB 或尺寸变化时自动重建）。
+pub fn capture_region_bgra_reuse(
+    dib: &mut Option<Dib>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    out: &mut Vec<u8>,
+) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let need_new = !matches!(dib.as_ref(), Some(d) if d.w == w && d.h == h);
+    if need_new {
+        let Some(d) = Dib::new_uninit(w, h) else {
+            return false;
+        };
+        *dib = Some(d);
+    }
+    let Some(d) = dib.as_ref() else {
+        return false;
+    };
+    if !capture_region_dib_into(d, x, y, w, h) {
+        return false;
+    }
+    dib_to_bgra_into(d, out);
+    true
 }
 
 // ───────────────────────────── GDI 绘制辅助 ─────────────────────────────
@@ -828,7 +912,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// 创建 GDI 字体（像素高度，含中文字体回退）。
 pub fn make_font(size_px: i32, weight: i32) -> *mut c_void {
-    let face = wide("Microsoft YaHei UI");
+    static FACE: LazyLock<Vec<u16>> = LazyLock::new(|| wide("Microsoft YaHei UI"));
     unsafe {
         CreateFontW(
             -size_px.max(1),
@@ -844,20 +928,112 @@ pub fn make_font(size_px: i32, weight: i32) -> *mut c_void {
             CLIP_DEFAULT_PRECIS as u32,
             CLEARTYPE_QUALITY as u32,
             DEFAULT_PITCH as u32,
-            face.as_ptr(),
+            FACE.as_ptr(),
         )
     }
+}
+
+/// GDI 对象缓存上限：覆盖层绘制每帧会反复使用相同颜色 / 线宽 / 字号的画笔、画刷与字体，
+/// 复用 GDI 句柄可显著减少 Create*/DeleteObject 系统调用。
+const MAX_GDI_CACHE: usize = 64;
+
+struct GdiCache {
+    fonts: Vec<((i32, i32), *mut c_void)>,
+    brushes: Vec<(u32, *mut c_void)>,
+    pens: Vec<((i32, u32), *mut c_void)>,
+}
+
+impl Drop for GdiCache {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, h) in self.fonts.drain(..) {
+                DeleteObject(h);
+            }
+            for (_, h) in self.brushes.drain(..) {
+                DeleteObject(h);
+            }
+            for (_, h) in self.pens.drain(..) {
+                DeleteObject(h);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static GDI_CACHE: RefCell<GdiCache> = const {
+        RefCell::new(GdiCache {
+            fonts: Vec::new(),
+            brushes: Vec::new(),
+            pens: Vec::new(),
+        })
+    };
+}
+
+fn cached_font(size_px: i32, weight: i32) -> *mut c_void {
+    GDI_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((_, h)) = cache.fonts.iter().find(|((s, w), _)| *s == size_px && *w == weight) {
+            return *h;
+        }
+        let h = make_font(size_px, weight);
+        if cache.fonts.len() >= MAX_GDI_CACHE {
+            let (_, old) = cache.fonts.remove(0);
+            unsafe {
+                DeleteObject(old);
+            }
+        }
+        cache.fonts.push(((size_px, weight), h));
+        h
+    })
+}
+
+fn cached_brush(color: u32) -> *mut c_void {
+    let key = colorref(color);
+    GDI_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((_, h)) = cache.brushes.iter().find(|(c, _)| *c == key) {
+            return *h;
+        }
+        let h = unsafe { CreateSolidBrush(key) };
+        if cache.brushes.len() >= MAX_GDI_CACHE {
+            let (_, old) = cache.brushes.remove(0);
+            unsafe {
+                DeleteObject(old);
+            }
+        }
+        cache.brushes.push((key, h));
+        h
+    })
+}
+
+fn cached_pen(width: i32, color: u32) -> *mut c_void {
+    let w = width.max(1);
+    let key = colorref(color);
+    GDI_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((_, h)) = cache.pens.iter().find(|((pw, pc), _)| *pw == w && *pc == key) {
+            return *h;
+        }
+        let h = unsafe { CreatePen(PS_SOLID, w, key) };
+        if cache.pens.len() >= MAX_GDI_CACHE {
+            let (_, old) = cache.pens.remove(0);
+            unsafe {
+                DeleteObject(old);
+            }
+        }
+        cache.pens.push(((w, key), h));
+        h
+    })
 }
 
 pub fn fill_rect(hdc: *mut c_void, r: Rect, color: u32) {
     if r.w <= 0 || r.h <= 0 {
         return;
     }
+    let br = cached_brush(color);
+    let rc = r.to_rect();
     unsafe {
-        let br = CreateSolidBrush(colorref(color));
-        let rc = r.to_rect();
         FillRect(hdc, &rc, br);
-        DeleteObject(br);
     }
 }
 
@@ -885,58 +1061,49 @@ pub fn round_rect(
     }
     unsafe {
         let br = fill
-            .map(|c| CreateSolidBrush(colorref(c)))
+            .map(cached_brush)
             .unwrap_or_else(|| GetStockObject(5)); // NULL_BRUSH
-        let (pen, own_pen) = match stroke {
-            Some((c, t)) => (CreatePen(PS_SOLID, t.max(1), colorref(c)), true),
-            None => (GetStockObject(8) as *mut c_void, false), // NULL_PEN
+        let pen = match stroke {
+            Some((c, t)) => cached_pen(t, c),
+            None => GetStockObject(8) as *mut c_void, // NULL_PEN
         };
         let old_br = SelectObject(hdc, br);
         let old_pen = SelectObject(hdc, pen);
         RoundRect(hdc, r.x, r.y, r.right(), r.bottom(), radius * 2, radius * 2);
         SelectObject(hdc, old_br);
         SelectObject(hdc, old_pen);
-        if fill.is_some() {
-            DeleteObject(br);
-        }
-        if own_pen {
-            DeleteObject(pen);
-        }
     }
 }
 
 pub fn draw_line(hdc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: u32) {
+    let pen = cached_pen(width, color);
     unsafe {
-        let pen = CreatePen(PS_SOLID, width.max(1), colorref(color));
         let old = SelectObject(hdc, pen);
         MoveToEx(hdc, x0, y0, ptr::null_mut());
         LineTo(hdc, x1, y1);
         SelectObject(hdc, old);
-        DeleteObject(pen);
     }
 }
 
 pub fn stroke_ellipse(hdc: *mut c_void, r: Rect, width: i32, color: u32) {
+    let pen = cached_pen(width, color);
     unsafe {
-        let pen = CreatePen(PS_SOLID, width.max(1), colorref(color));
         let old_pen = SelectObject(hdc, pen);
         let old_br = SelectObject(hdc, GetStockObject(5));
         Ellipse(hdc, r.x, r.y, r.right(), r.bottom());
         SelectObject(hdc, old_br);
         SelectObject(hdc, old_pen);
-        DeleteObject(pen);
     }
 }
 
 pub fn fill_ellipse(hdc: *mut c_void, r: Rect, color: u32) {
+    let br = cached_brush(color);
     unsafe {
-        let br = CreateSolidBrush(colorref(color));
         let old_pen = SelectObject(hdc, GetStockObject(8));
         let old_br = SelectObject(hdc, br);
         Ellipse(hdc, r.x, r.y, r.right(), r.bottom());
         SelectObject(hdc, old_br);
         SelectObject(hdc, old_pen);
-        DeleteObject(br);
     }
 }
 
@@ -948,16 +1115,14 @@ pub fn fill_polygon(hdc: *mut c_void, pts: &[POINT], color: u32) {
     if pts.len() < 3 {
         return;
     }
+    let br = cached_brush(color);
+    let pen = cached_pen(1, color);
     unsafe {
-        let br = CreateSolidBrush(colorref(color));
-        let pen = CreatePen(PS_SOLID, 1, colorref(color));
         let old_br = SelectObject(hdc, br);
         let old_pen = SelectObject(hdc, pen);
         Polygon(hdc, pts.as_ptr(), pts.len() as i32);
         SelectObject(hdc, old_br);
         SelectObject(hdc, old_pen);
-        DeleteObject(br);
-        DeleteObject(pen);
     }
 }
 
@@ -973,7 +1138,7 @@ pub fn text_at(
 ) -> i32 {
     let w = wide(text);
     unsafe {
-        let font = make_font(size, weight);
+        let font = cached_font(size, weight);
         let old_font = SelectObject(hdc, font);
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, colorref(color));
@@ -981,7 +1146,6 @@ pub fn text_at(
         GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
         TextOutW(hdc, x, y, w.as_ptr(), (w.len() - 1) as i32);
         SelectObject(hdc, old_font);
-        DeleteObject(font);
         sz.cx
     }
 }
@@ -990,12 +1154,11 @@ pub fn text_at(
 pub fn measure_text(hdc: *mut c_void, text: &str, size: i32, weight: i32) -> (i32, i32) {
     let w = wide(text);
     unsafe {
-        let font = make_font(size, weight);
+        let font = cached_font(size, weight);
         let old_font = SelectObject(hdc, font);
         let mut sz: SIZE = std::mem::zeroed();
         GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
         SelectObject(hdc, old_font);
-        DeleteObject(font);
         (sz.cx, sz.cy)
     }
 }
@@ -1026,7 +1189,7 @@ pub fn text_in_rect(
         _ => r.y + 3,
     };
     unsafe {
-        let font = make_font(size, weight);
+        let font = cached_font(size, weight);
         let old_font = SelectObject(hdc, font);
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, colorref(color));
@@ -1041,14 +1204,12 @@ pub fn text_in_rect(
                     let pw_wide = wide(&probe);
                     TextOutW(hdc, x, y, pw_wide.as_ptr(), (pw_wide.len() - 1) as i32);
                     SelectObject(hdc, old_font);
-                    DeleteObject(font);
                     return;
                 }
             }
         }
         TextOutW(hdc, x, y, w.as_ptr(), (w.len() - 1) as i32);
         SelectObject(hdc, old_font);
-        DeleteObject(font);
     }
 }
 
@@ -1064,7 +1225,7 @@ pub fn text_block(
     let w = wide(text);
     let mut rc = r.to_rect();
     unsafe {
-        let font = make_font(size, weight);
+        let font = cached_font(size, weight);
         let old_font = SelectObject(hdc, font);
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, colorref(color));
@@ -1076,7 +1237,6 @@ pub fn text_block(
             0x4000 | 0x0010, // DT_EDITCONTROL? 使用 DT_WORDBREAK(0x10) | DT_NOPREFIX(0x800)
         );
         SelectObject(hdc, old_font);
-        DeleteObject(font);
         rc.bottom - r.y
     }
 }
@@ -1095,14 +1255,46 @@ pub fn stretch_dib(
     sw: i32,
     sh: i32,
 ) {
-    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+    stretch_dib_pixels(
+        hdc,
+        x,
+        y,
+        dw,
+        dh,
+        buf.px.as_ptr() as *const c_void,
+        buf.w,
+        buf.h,
+        sx,
+        sy,
+        sw,
+        sh,
+    );
+}
+
+/// 从原始 32 位 BGRA 像素指针（例如离屏 DIB 像素）拉伸绘制到目标 DC。
+#[allow(clippy::too_many_arguments)]
+pub fn stretch_dib_pixels(
+    hdc: *mut c_void,
+    x: i32,
+    y: i32,
+    dw: i32,
+    dh: i32,
+    pixels: *const c_void,
+    src_w: i32,
+    src_h: i32,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+) {
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || src_w <= 0 || src_h <= 0 {
         return;
     }
     let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
     bmi.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: buf.w,
-        biHeight: -buf.h,
+        biWidth: src_w,
+        biHeight: -src_h,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB,
@@ -1124,7 +1316,7 @@ pub fn stretch_dib(
             sy,
             sw,
             sh,
-            buf.px.as_ptr() as *const c_void,
+            pixels,
             &bmi,
             DIB_RGB_COLORS,
             windows_sys::Win32::Graphics::Gdi::SRCCOPY,

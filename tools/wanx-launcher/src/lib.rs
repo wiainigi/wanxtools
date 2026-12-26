@@ -9,9 +9,9 @@ pub mod settings;
 pub mod view;
 
 pub use index::{
-    BuiltinCommand, LauncherAction, LauncherItem, StartMenuApp, build_index, filter_items,
-    history_items, icon_for_render, icons_dirty_pending, mark_icons_dirty, quick_matches_target,
-    search_files, start_menu_apps, take_icons_dirty,
+    BuiltinCommand, LauncherAction, LauncherItem, StartMenuApp, build_index,
+    contains_ignore_ascii_case, filter_items, history_items, icon_for_render, icons_dirty_pending,
+    mark_icons_dirty, quick_matches_target, search_files, start_menu_apps, take_icons_dirty,
 };
 pub use pinyin::{
     full_pinyin as pinyin_full, initials as pinyin_initials, matches_pinyin as pinyin_matches,

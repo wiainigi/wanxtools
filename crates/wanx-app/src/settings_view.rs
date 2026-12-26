@@ -4269,8 +4269,8 @@ impl SettingsView {
             let mut shown = 0usize;
             for app in &self.start_menu_apps {
                 if !filter.is_empty()
-                    && !app.name.to_ascii_lowercase().contains(&filter)
-                    && !app.path.to_ascii_lowercase().contains(&filter)
+                    && !wanx_launcher::contains_ignore_ascii_case(&app.name, &filter)
+                    && !wanx_launcher::contains_ignore_ascii_case(&app.path, &filter)
                     && !wanx_launcher::pinyin_matches(&app.name, &filter)
                 {
                     continue;

@@ -491,6 +491,8 @@ pub(crate) struct Session {
     pub draw_hover: Option<paint::DrawHit>,
     pub num_edit: Option<NumEdit>,
     pub dialog_bg: Option<Dib>,
+    /// 放大镜离屏位图缓存（整个截图会话内复用，避免每次鼠标移动都分配/销毁 DIB）。
+    pub mag_dib: Option<Dib>,
     pub pending_action: Option<Action>,
     pub long_finish: Rect,
     pub long_cancel: Rect,
@@ -615,26 +617,20 @@ impl Session {
         p & 0x00ff_ffff
     }
 
-    /// 取走贴图转场所需的编辑内容：合成图（备份/OCR）、底图、标注对象、序号与历史记录。
-    fn take_pin_edit(&mut self) -> Option<(ImageBuf, ImageBuf, Vec<Anno>, u32, EditHistory)> {
+    /// 取走贴图转场所需的编辑内容：底图、标注对象、序号与历史记录（直接移出避免大图复制）。
+    fn take_pin_state(&mut self) -> Option<(ImageBuf, Vec<Anno>, u32, EditHistory)> {
         let edit = self.editing_mut()?;
-        if let Some(long) = &edit.long {
-            let img = long.stitched.clone();
-            return Some((img.clone(), img, Vec::new(), 1, EditHistory::default()));
+        if let Some(long) = &mut edit.long {
+            let img = std::mem::take(&mut long.stitched);
+            return Some((img, Vec::new(), 1, EditHistory::default()));
         }
-        let img = if edit.objects.is_empty() {
-            edit.base.clone()
-        } else {
-            compose(&edit.base, &edit.objects)
-                .map(|d| d.to_image())
-                .unwrap_or_else(|| edit.base.clone())
-        };
+        let base = std::mem::take(&mut edit.base);
         let objects = std::mem::take(&mut edit.objects);
         let next_number = edit.next_number;
         let history = std::mem::take(&mut edit.history);
         edit.comp = None;
         edit.comp_dirty = true;
-        Some((img, edit.base.clone(), objects, next_number, history))
+        Some((base, objects, next_number, history))
     }
 
     /// 撤销上一次绘图编辑（文字编辑中先提交当前文字）。
@@ -760,7 +756,7 @@ impl Session {
                 if edit.text_edit.is_some() {
                     return need_repaint;
                 }
-                if let Some(drag) = edit.drag.clone() {
+                if let Some(drag) = edit.drag.take() {
                     let (ix, iy) = (x - edit.origin.0, y - edit.origin.1);
                     match drag {
                         ObjDrag::Creating { index } => {
@@ -775,6 +771,7 @@ impl Session {
                                     _ => {}
                                 }
                             }
+                            edit.drag = Some(ObjDrag::Creating { index });
                             edit.comp_dirty = true;
                             need_repaint = true;
                         }
@@ -795,6 +792,7 @@ impl Session {
                                     }
                                 }
                             }
+                            edit.drag = Some(ObjDrag::Freehand { index });
                             edit.comp_dirty = true;
                             need_repaint = true;
                         }
@@ -805,14 +803,14 @@ impl Session {
                                 if let Some(obj) = edit.objects.get_mut(index) {
                                     obj.translate(dx, dy);
                                 }
-                                if let Some(d) = &mut edit.drag {
-                                    *d = ObjDrag::Move {
-                                        index,
-                                        last: (ix, iy),
-                                    };
-                                }
+                                edit.drag = Some(ObjDrag::Move {
+                                    index,
+                                    last: (ix, iy),
+                                });
                                 edit.comp_dirty = true;
                                 need_repaint = true;
+                            } else {
+                                edit.drag = Some(ObjDrag::Move { index, last });
                             }
                         }
                         ObjDrag::Resize {
@@ -871,6 +869,12 @@ impl Session {
                             if let Some(obj) = edit.objects.get_mut(index) {
                                 *obj = next;
                             }
+                            edit.drag = Some(ObjDrag::Resize {
+                                index,
+                                handle,
+                                old_bounds,
+                                orig,
+                            });
                             edit.comp_dirty = true;
                             need_repaint = true;
                         }
@@ -880,6 +884,7 @@ impl Session {
                                 edit.comp_dirty = true;
                                 need_repaint = true;
                             }
+                            edit.drag = Some(ObjDrag::Erase);
                         }
                     }
                 } else if edit.tool == Tool::Eraser {
@@ -2421,7 +2426,8 @@ struct Pin {
     hwnd: HWND,
     /// 独立悬浮工具栏窗口（默认隐藏，按空格切换显示，位于贴图下方）。
     tb_hwnd: HWND,
-    image: ImageBuf,
+    /// 底图（创建后只读；以 Arc 承载便于 OCR / 翻译后台线程零拷贝共享）。
+    image: Arc<ImageBuf>,
     accent: u32,
     drag: Option<(i32, i32)>,
     /// 图像在屏幕上的左上角坐标。
@@ -2435,7 +2441,8 @@ struct Pin {
     show_toolbar: bool,
     tool: Tool,
     objects: Vec<Anno>,
-    comp: Option<ImageBuf>,
+    /// 标注合成缓存（复用同一离屏 DIB，编辑文字 / 拖动时仅重绘不重建内存）。
+    comp: Option<Dib>,
     comp_dirty: bool,
     drag_obj: Option<PinDrag>,
     selected: Option<usize>,
@@ -2485,18 +2492,62 @@ impl Pin {
 
     fn ensure_comp(&mut self) {
         if self.comp_dirty {
-            self.comp = if self.objects.is_empty() {
-                None
+            if self.objects.is_empty() {
+                self.comp = None;
             } else {
-                compose(&self.image, &self.objects).map(|d| d.to_image())
-            };
+                let reused = match self.comp.as_mut() {
+                    Some(dib)
+                        if dib.w == self.image.w && dib.h == self.image.h && !self.objects.is_empty() =>
+                    {
+                        crate::annot::compose_into(dib, &self.image, &self.objects);
+                        true
+                    }
+                    _ => false,
+                };
+                if !reused {
+                    self.comp = compose(&self.image, &self.objects);
+                }
+            }
             self.comp_dirty = false;
         }
     }
 
-    fn current(&mut self) -> ImageBuf {
+    fn save_current(
+        &mut self,
+        path: &std::path::Path,
+        format: SaveFormat,
+        quality: u32,
+    ) -> Result<(), String> {
         self.ensure_comp();
-        self.comp.clone().unwrap_or_else(|| self.image.clone())
+        if let Some(c) = &self.comp {
+            let img = c.to_image();
+            img.save_image(path, format, quality)
+        } else {
+            self.image.save_image(path, format, quality)
+        }
+    }
+
+    fn copy_current_to_clipboard(&mut self) -> Option<(i32, i32)> {
+        self.ensure_comp();
+        let ok = match &self.comp {
+            Some(c) => {
+                let img = c.to_image();
+                img.copy_to_clipboard()
+            }
+            None => self.image.copy_to_clipboard(),
+        };
+        ok.then(|| (self.image.w, self.image.h))
+    }
+
+    fn qr_current(&mut self) -> Option<String> {
+        self.ensure_comp();
+        match &self.comp {
+            Some(c) => {
+                let img = c.to_image();
+                crate::qr::decode(&img)
+            }
+            None => crate::qr::decode(&self.image),
+        }
     }
 }
 
@@ -3110,11 +3161,17 @@ fn paint_pin_translation(hdc: *mut c_void, pin: &Pin, g: &PinGeom) {
 /// 离屏渲染翻译后的贴图（原图像素 + 原位译文覆盖，1:1 比例，无边框/选区），
 /// 用于截图翻译备份 `<stem>-t` 文件。
 fn render_translated_pin_image(pin: &Pin) -> Option<ImageBuf> {
-    let base = pin.comp.as_ref().unwrap_or(&pin.image);
-    if base.w <= 0 || base.h <= 0 {
+    if pin.image.w <= 0 || pin.image.h <= 0 {
         return None;
     }
-    let dib = Dib::from_image(base)?;
+    let dib = match &pin.comp {
+        Some(comp) => {
+            let out = Dib::new_uninit(comp.w, comp.h)?;
+            crate::gdi::blit_between(&out, 0, 0, comp, 0, 0, comp.w, comp.h);
+            out
+        }
+        None => Dib::from_image(&pin.image)?,
+    };
     if let Some(blocks) = pin.translated.as_ref() {
         if !blocks.is_empty() {
             paint_translated_blocks(dib.hdc, blocks, 1.0, 0, 0);
@@ -3787,6 +3844,7 @@ impl Engine {
             draw_hover: None,
             num_edit: None,
             dialog_bg: None,
+            mag_dib: None,
             pending_action: None,
             long_finish: Rect::default(),
             long_cancel: Rect::default(),
@@ -3972,10 +4030,9 @@ impl Engine {
                         let mut dir = PathBuf::from(dir);
                         let _ = std::fs::create_dir_all(&dir);
                         if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
-                            let img = pin.current();
                             let ext = settings.save_format.ext();
                             dir.push(format!("{}.{ext}", timestamp_name()));
-                            match img.save_image(&dir, settings.save_format, settings.save_quality)
+                            match pin.save_current(&dir, settings.save_format, settings.save_quality)
                             {
                                 Ok(()) => crate::engine_log(format!("pin saved {}", dir.display())),
                                 Err(e) => crate::engine_log(format!("pin save failed: {e}")),
@@ -4486,20 +4543,33 @@ impl Engine {
         }) else {
             return;
         };
-        // 取走当前编辑画面与标注对象、序号及历史记录：贴图窗口接手历史，
+        // 取走当前编辑底图与标注对象、序号及历史记录：贴图窗口接手历史，
         // 之后在贴图上仍可撤销 / 重做截图编辑阶段的绘图，关闭贴图时统一释放。
-        let Some((img, base, objects, next_number, history)) = self
+        let Some((base, objects, next_number, history)) = self
             .session
             .as_mut()
-            .and_then(|s| s.take_pin_edit())
+            .and_then(|s| s.take_pin_state())
         else {
             return;
         };
         let sx = screen.x + origin_x;
         let sy = screen.y + origin_y;
         let settings = self.shared.settings();
+        // 一次合成同时供贴图缓存、备份与 OCR 使用，避免重复整图绘制与复制映射。
+        let composed = if objects.is_empty() {
+            None
+        } else {
+            compose(&base, &objects)
+        };
         let mut backup_stem: Option<String> = None;
         if settings.backup_shot {
+            let backup_owned;
+            let img: &ImageBuf = if let Some(c) = &composed {
+                backup_owned = c.to_image();
+                &backup_owned
+            } else {
+                &base
+            };
             if translate {
                 // 截图翻译贴图：原贴图保存为 `<stem>-s`，翻译完成后另存译文贴图 `<stem>-t`
                 let dir = backup_dir(BACKUP_PIN_DIR);
@@ -4508,7 +4578,7 @@ impl Engine {
                     BACKUP_PIN_DIR,
                     &stem,
                     "-s",
-                    &img,
+                    img,
                     settings.save_format,
                     settings.save_quality,
                 );
@@ -4516,7 +4586,7 @@ impl Engine {
             } else {
                 backup_image(
                     BACKUP_PIN_DIR,
-                    &img,
+                    img,
                     settings.save_format,
                     settings.save_quality,
                 );
@@ -4524,6 +4594,7 @@ impl Engine {
         }
         self.create_pin(
             base,
+            composed,
             sx,
             sy,
             translate,
@@ -4539,6 +4610,7 @@ impl Engine {
     fn create_pin(
         &mut self,
         image: ImageBuf,
+        composed: Option<Dib>,
         x: i32,
         y: i32,
         translate: bool,
@@ -4552,15 +4624,21 @@ impl Engine {
         }
         let settings = self.shared.settings();
         let border_w = settings.border_width.clamp(1, 8) as i32;
-        // 贴图显示沿用原截图叠加标注后的画面；OCR 对所见画面识别
-        let ocr_image = if objects.is_empty() {
-            image.clone()
-        } else {
-            compose(&image, &objects)
-                .map(|d| d.to_image())
-                .unwrap_or_else(|| image.clone())
-        };
+        let ready = crate::translate::model_ready();
         let has_objects = !objects.is_empty();
+        let image = Arc::new(image);
+        // 贴图显示沿用原截图叠加标注后的画面；OCR 仅对实际需要识别的贴图准备画面，
+        // 无标注时直接共享底图 Arc，避免额外整图复制。
+        let need_ocr = !translate || ready;
+        let ocr_image = if need_ocr {
+            Some(match &composed {
+                Some(c) => Arc::new(c.to_image()),
+                None => image.clone(),
+            })
+        } else {
+            None
+        };
+        let comp_dirty = has_objects && composed.is_none();
         let mut pin = Pin {
             hwnd: ptr::null_mut(),
             tb_hwnd: ptr::null_mut(),
@@ -4577,21 +4655,21 @@ impl Engine {
             show_toolbar: false,
             tool: Tool::Pointer,
             objects,
-            comp: None,
-            comp_dirty: has_objects,
+            comp: composed,
+            comp_dirty,
             drag_obj: None,
             selected: None,
             text_edit: None,
             next_number,
             hover_tb: None,
             ocr: None,
-            ocr_visible: !translate || crate::translate::model_ready(),
+            ocr_visible: !translate || ready,
             ocr_sel: None,
             ocr_dragging: false,
             translated: None,
-            show_translate: translate && crate::translate::model_ready(),
+            show_translate: translate && ready,
             translate_ocr: None,
-            translate_hint: translate && !crate::translate::model_ready(),
+            translate_hint: translate && !ready,
             backup_stem,
             history,
         };
@@ -4660,18 +4738,18 @@ impl Engine {
             );
         }
         self.pins.push(pin);
-        if translate {
-            if crate::translate::model_ready() {
+        if let Some(ocr_image) = ocr_image {
+            if translate {
                 self.spawn_pin_translate(hwnd, ocr_image);
+            } else {
+                self.spawn_pin_ocr(hwnd, ocr_image);
             }
-        } else {
-            self.spawn_pin_ocr(hwnd, ocr_image);
         }
         true
     }
 
     /// 贴图后后台识别文字，结果通过 WM_APP_OCR_DONE 回到 UI 线程写入对应钉图。
-    fn spawn_pin_ocr(&self, pin_hwnd: HWND, image: ImageBuf) {
+    fn spawn_pin_ocr(&self, pin_hwnd: HWND, image: Arc<ImageBuf>) {
         let ctrl = self.ctrl as isize;
         let target = pin_hwnd as isize;
         let spawned = std::thread::Builder::new()
@@ -4694,7 +4772,7 @@ impl Engine {
     }
 
     /// 截图翻译贴图：后台 OCR 并逐行英译中，完成后通过 WM_APP_PIN_TRANSLATE_DONE 回写原位译文。
-    fn spawn_pin_translate(&self, pin_hwnd: HWND, image: ImageBuf) {
+    fn spawn_pin_translate(&self, pin_hwnd: HWND, image: Arc<ImageBuf>) {
         let ctrl = self.ctrl as isize;
         let target = pin_hwnd as isize;
         let spawned = std::thread::Builder::new()
@@ -4740,7 +4818,7 @@ impl Engine {
                                         continue;
                                     }
                                     if let Some(b) =
-                                        layout_translated_block(hdc, &image, &ocr, para, tr)
+                                        layout_translated_block(hdc, image.as_ref(), &ocr, para, tr)
                                     {
                                         blocks.push(b);
                                     }
@@ -4901,9 +4979,8 @@ impl Engine {
         match cmd {
             PinCmd::Copy => {
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
-                    let img = pin.current();
-                    if img.copy_to_clipboard() {
-                        crate::engine_log(format!("pin copied {}x{} to clipboard", img.w, img.h));
+                    if let Some((w, h)) = pin.copy_current_to_clipboard() {
+                        crate::engine_log(format!("pin copied {w}x{h} to clipboard"));
                     }
                 }
             }
@@ -5396,11 +5473,10 @@ impl Engine {
                 DestroyWindow(hwnd);
             },
             TbAction::Qr => {
-                let img = match self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
-                    Some(p) => p.current(),
-                    None => return,
+                let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) else {
+                    return;
                 };
-                if let Some(text) = crate::qr::decode(&img) {
+                if let Some(text) = pin.qr_current() {
                     if copy_text_to_clipboard(&text) {
                         crate::engine_log("pin qr text copied".to_string());
                     }
@@ -5819,10 +5895,34 @@ impl Engine {
         let hdc = buf.hdc;
         let accent = pin.accent | 0xFF00_0000;
         crate::gdi::fill_rect(hdc, Rect::new(0, 0, g.win.w, g.win.h), rgb(0x0B0E14));
-        let img = pin.comp.as_ref().unwrap_or(&pin.image);
-        crate::gdi::stretch_dib(
-            hdc, g.img_x, g.img_y, g.disp_w, g.disp_h, img, 0, 0, img.w, img.h,
-        );
+        match &pin.comp {
+            Some(c) => crate::gdi::stretch_dib_pixels(
+                hdc,
+                g.img_x,
+                g.img_y,
+                g.disp_w,
+                g.disp_h,
+                c.px().as_ptr() as *const std::ffi::c_void,
+                c.w,
+                c.h,
+                0,
+                0,
+                c.w,
+                c.h,
+            ),
+            None => crate::gdi::stretch_dib(
+                hdc,
+                g.img_x,
+                g.img_y,
+                g.disp_w,
+                g.disp_h,
+                &pin.image,
+                0,
+                0,
+                pin.image.w,
+                pin.image.h,
+            ),
+        }
         // 截图翻译贴图：在原文位置原位绘制译文（可在右键菜单切换回原文）
         paint_pin_translation(hdc, pin, &g);
         // 未下载翻译模型：贴图中央仅显示下载提示
@@ -7395,11 +7495,11 @@ mod tests {
     fn translated_pin_backup_renders_text_and_reserves_paired_stem() {
         // 离屏渲染的译文贴图：原图区域保持，译文行框内被背景色覆盖并绘制中文
         let mut pin = ocr_pin_for_paint(crate::ocr::OcrDoc::default(), None);
-        pin.image = ImageBuf {
+        pin.image = std::sync::Arc::new(ImageBuf {
             w: 240,
             h: 100,
             px: vec![rgb(0xFFFFFF); 240 * 100],
-        };
+        });
         pin.translated = Some(vec![TranslatedBlock {
             cover_x: 18,
             cover_y: 29,
@@ -7694,11 +7794,11 @@ mod tests {
     fn ocr_pin_for_paint(doc: crate::ocr::OcrDoc, sel: Option<OcrSelect>) -> Pin {
         Pin {
             hwnd: std::ptr::null_mut(),
-            image: ImageBuf {
+            image: std::sync::Arc::new(ImageBuf {
                 w: 240,
                 h: 120,
                 px: vec![rgb(0xFFFFFF); 240 * 120],
-            },
+            }),
             tb_hwnd: std::ptr::null_mut(),
             accent: rgb(0x3B82F6),
             drag: None,

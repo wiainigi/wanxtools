@@ -210,11 +210,29 @@ pub fn full_pinyin_matches(variants: &[String], q: &str) -> bool {
 }
 
 /// 综合拼音匹配（首字母或全拼）：供未预生成索引键的临时列表过滤使用。
+/// 同一个名称会在每次重绘 / 输入时反复过滤，此处缓存其检索键，避免逐字重算拼音与多音字组合。
 pub fn matches_pinyin(text: &str, q: &str) -> bool {
     if q.is_empty() {
         return false;
     }
-    initials(text).contains(q) || full_pinyin_matches(&full_pinyin(text), q)
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, Vec<String>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((ini, full)) = g.get(text) {
+            return ini.contains(q) || full_pinyin_matches(full, q);
+        }
+    }
+    let key = (initials(text), full_pinyin(text));
+    let hit = key.0.contains(q) || full_pinyin_matches(&key.1, q);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 4096 {
+            g.clear();
+        }
+        g.insert(text.to_string(), key);
+    }
+    hit
 }
 
 #[cfg(test)]

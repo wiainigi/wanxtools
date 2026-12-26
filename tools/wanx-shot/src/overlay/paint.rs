@@ -6,7 +6,7 @@ use super::{
 };
 use crate::annot::{AnnoKind, Tool, draw_icon, draw_style_sample};
 use crate::gdi::{
-    Dib, ImageBuf, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_rect, measure_text,
+    Dib, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_rect, measure_text,
     now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block, text_in_rect,
 };
 use crate::settings::{DrawStyle, LineStyle, PRESET_COLORS, Quality};
@@ -426,7 +426,13 @@ pub(crate) fn paint_session(s: &mut Session) {
 
 // ───────────────────────────── 选区阶段 ─────────────────────────────
 
-fn paint_selection(s: &Session) {
+fn paint_selection(s: &mut Session) {
+    paint_selection_scene(s);
+    let hdc = s.back.hdc;
+    paint_magnifier(s, hdc);
+}
+
+fn paint_selection_scene(s: &Session) {
     let sw = s.screen.w;
     let sh = s.screen.h;
     if sw <= 0 || sh <= 0 {
@@ -457,7 +463,6 @@ fn paint_selection(s: &Session) {
         }
         Mode::Editing(_) => {}
     }
-    paint_magnifier(s, hdc);
 }
 
 fn truncate_title(s: &str, max_chars: usize) -> String {
@@ -554,7 +559,7 @@ fn draw_corner_marks(hdc: HDC, r: Rect, accent: u32) {
     }
 }
 
-fn paint_magnifier(s: &Session, hdc: HDC) {
+fn paint_magnifier(s: &mut Session, hdc: HDC) {
     let sw = s.screen.w;
     let sh = s.screen.h;
     let (cx, cy) = s.cursor;
@@ -594,22 +599,26 @@ fn paint_magnifier(s: &Session, hdc: HDC) {
         let sx0 = (cx - MAG_SRC_W / 2).clamp(0, s.shot.w - MAG_SRC_W);
         let sy0 = (cy - MAG_SRC_H / 2).clamp(0, s.shot.h - MAG_SRC_H);
         // 手动最近邻放大：每个源像素严格对应 8×8 像素块，避免 GDI 缩放取整造成的错位
-        let mut mag = ImageBuf::new(MAG_VW, MAG_VH);
-        for gy in 0..MAG_SRC_H {
-            for gx in 0..MAG_SRC_W {
-                let c = s.shot.get(sx0 + gx, sy0 + gy);
-                let bx = gx * MAG_ZOOM;
-                let by = gy * MAG_ZOOM;
-                for yy in 0..MAG_ZOOM {
-                    let row = ((by + yy) * MAG_VW + bx) as usize;
-                    for xx in 0..MAG_ZOOM {
-                        mag.px[row + xx as usize] = c;
+        if s.mag_dib.is_none() {
+            s.mag_dib = Dib::new_uninit(MAG_VW, MAG_VH);
+        }
+        if let Some(d) = s.mag_dib.as_mut() {
+            let shot = &s.shot;
+            let px = d.px_mut();
+            for gy in 0..MAG_SRC_H {
+                for gx in 0..MAG_SRC_W {
+                    let c = shot.get(sx0 + gx, sy0 + gy);
+                    let bx = (gx * MAG_ZOOM) as usize;
+                    let by = (gy * MAG_ZOOM) as usize;
+                    for yy in 0..MAG_ZOOM as usize {
+                        let row = (by + yy) * MAG_VW as usize + bx;
+                        for xx in 0..MAG_ZOOM as usize {
+                            px[row + xx] = c;
+                        }
                     }
                 }
             }
-        }
-        if let Some(d) = Dib::from_image(&mag) {
-            blit_dib(hdc, vx, vy, MAG_VW, MAG_VH, &d, 0, 0);
+            blit_dib(hdc, vx, vy, MAG_VW, MAG_VH, d, 0, 0);
         }
 
         let cell_x = vx + (cx - sx0) * MAG_ZOOM;

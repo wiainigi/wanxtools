@@ -1,8 +1,8 @@
 //! GIF 与视频录制：GIF 使用 gif 编码器逐帧追加；视频帧经管道送入 ffmpeg 编码为 H.264 MP4，
 //! 音频（系统回放 / 麦克风）由 WASAPI 采集后与视频合流。
 
-use crate::audio::{AudioRecorder, encode_wav};
-use crate::gdi::{capture_region_bgra, timestamp_name};
+use crate::audio::{AudioRecorder, write_wav};
+use crate::gdi::{Dib, capture_region_bgra_reuse, timestamp_name};
 use crate::settings::Quality;
 use std::borrow::Cow;
 use std::io::Write;
@@ -56,6 +56,10 @@ pub struct GifRecorder {
     prev: Option<Vec<u8>>,
     /// 延迟写入的当前帧：后续帧与它完全相同时只累加延迟，避免写入重复静态帧。
     pending: Option<gif::Frame<'static>>,
+    /// 复用抓屏 DIB（整段录制只创建一次，避免逐帧重建位图）。
+    grab: Option<Dib>,
+    /// 复用抓帧缓冲（与 `prev` 互换复用，避免逐帧分配整帧内存）。
+    scratch: Option<Vec<u8>>,
 }
 
 impl GifRecorder {
@@ -85,6 +89,8 @@ impl GifRecorder {
             frames: 0,
             prev: None,
             pending: None,
+            grab: None,
+            scratch: None,
         })
     }
 
@@ -94,8 +100,10 @@ impl GifRecorder {
 
     /// 抓取一帧：仅编码与上一帧不同的区域（透明像素复用上一帧），完全静止时合并延迟。
     pub fn capture(&mut self) -> Result<(), String> {
-        let bgra = capture_region_bgra(self.x, self.y, self.w, self.h)
-            .ok_or_else(|| "抓取屏幕失败".to_string())?;
+        let mut bgra = self.scratch.take().unwrap_or_default();
+        if !capture_region_bgra_reuse(&mut self.grab, self.x, self.y, self.w, self.h, &mut bgra) {
+            return Err("抓取屏幕失败".to_string());
+        }
         let delay = ((100 + self.fps / 2) / self.fps.max(1)).clamp(2, 100) as u16;
         self.push_frame(bgra, delay)
     }
@@ -106,6 +114,7 @@ impl GifRecorder {
         if let (Some(pending), Some(prev)) = (self.pending.as_mut(), self.prev.as_deref()) {
             if prev == bgra.as_slice() {
                 pending.delay = pending.delay.saturating_add(delay);
+                self.scratch = Some(bgra);
                 return Ok(());
             }
         }
@@ -122,7 +131,8 @@ impl GifRecorder {
             self.levels,
             delay,
         );
-        self.prev = Some(bgra);
+        // 上一帧缓冲回收为下次抓帧的复用缓冲。
+        self.scratch = self.prev.replace(bgra);
         self.pending = Some(frame);
         Ok(())
     }
@@ -229,7 +239,8 @@ fn build_gif_frame(
             }
         }
         None => {
-            let mut samples: Vec<u8> = Vec::new();
+            // 最坏情况为整块变化区域全部写入样本，预留容量避免反复扩容拷贝。
+            let mut samples: Vec<u8> = Vec::with_capacity(rw.saturating_mul(rh).saturating_mul(4));
             for yy in 0..rh {
                 let sy = by as usize + yy;
                 let row = sy * row_bytes;
@@ -392,8 +403,7 @@ impl VideoRecorder {
                 .map_err(|e| format!("保存视频失败：{e}"))?;
             return Ok(self.output);
         }
-        let wav = encode_wav(&pcm);
-        std::fs::write(&self.temp_wav, &wav).map_err(|e| format!("写入临时音频失败：{e}"))?;
+        write_wav(&self.temp_wav, &pcm).map_err(|e| format!("写入临时音频失败：{e}"))?;
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-hide_banner",
@@ -494,6 +504,8 @@ fn video_worker(
     let mut idx: u64 = 0u64;
     let mut write_err: Option<String> = None;
     let interval_ns = 1_000_000_000u64 / fps.max(1) as u64;
+    let mut grab: Option<Dib> = None;
+    let mut frame_buf: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         // 下一帧的目标时间。
         let next_due = start + Duration::from_nanos(idx * interval_ns);
@@ -504,8 +516,8 @@ fn video_worker(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if let Some(buf) = capture_region_bgra(x, y, w, h) {
-            if let Err(e) = stdin.write_all(&buf) {
+        if capture_region_bgra_reuse(&mut grab, x, y, w, h, &mut frame_buf) {
+            if let Err(e) = stdin.write_all(&frame_buf) {
                 write_err = Some(format!("写入视频帧失败：{e}"));
                 break;
             }

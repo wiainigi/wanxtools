@@ -50,21 +50,20 @@ impl AudioRecorder {
                 let _ = h.join();
             }
         }
+        // 直接从各声源取走原始采样并累加到混音缓冲，避免整段克隆与中间 PCM 副本。
         let mut mixed: Vec<i16> = Vec::new();
         for s in &self.sources {
-            let raw = s.raw.lock().map(|g| g.clone()).unwrap_or_default();
+            let raw = s
+                .raw
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
             if raw.is_empty() {
                 continue;
             }
-            let pcm = resample_to_stereo_48k(&raw, s.channels, s.rate);
-            if mixed.len() < pcm.len() {
-                mixed.resize(pcm.len(), 0);
-            }
-            for (dst, src) in mixed.iter_mut().zip(pcm.iter()) {
-                let v = *dst as i32 + *src as i32;
-                *dst = v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            }
+            mix_resampled_into(&raw, s.channels, s.rate, &mut mixed);
         }
+        mixed.shrink_to_fit();
         mixed
     }
 }
@@ -175,44 +174,39 @@ unsafe fn capture_loop(
                 }
                 if frames > 0 {
                     let silent = pflags as i32 & (AUDCLNT_BUFFERFLAGS_SILENT.0) != 0;
-                    if silent || data.is_null() {
-                        let mut buf = raw.lock().map(|g| g).ok();
-                        if let Some(v) = buf.as_mut() {
-                            let extra = frames as usize * channels;
-                            let len = v.len();
-                            v.resize(len + extra, 0.0);
-                        }
-                    } else {
-                        let count = frames as usize * channels;
-                        let mut samples: Vec<f32> = Vec::with_capacity(count);
-                        match (is_float, bits) {
-                            (true, 32) => {
-                                let s = std::slice::from_raw_parts(data as *const f32, count);
-                                samples.extend_from_slice(s);
-                            }
-                            (false, 16) => {
-                                let s = std::slice::from_raw_parts(data as *const i16, count);
-                                samples.extend(s.iter().map(|&v| v as f32 / 32768.0));
-                            }
-                            (false, 32) => {
-                                let s = std::slice::from_raw_parts(data as *const i32, count);
-                                samples.extend(s.iter().map(|&v| v as f32 / 2147483648.0));
-                            }
-                            (false, 24) => {
-                                let bytes = std::slice::from_raw_parts(data, count * 3);
-                                for c in bytes.chunks_exact(3) {
-                                    let v = ((c[0] as i32) << 8)
-                                        | ((c[1] as i32) << 16)
-                                        | ((c[2] as i32) << 24);
-                                    samples.push(v as f32 / 2147483648.0);
+                    let count = frames as usize * channels;
+                    if let Ok(mut g) = raw.lock() {
+                        let start = g.len();
+                        if silent || data.is_null() {
+                            g.resize(start + count, 0.0);
+                        } else {
+                            match (is_float, bits) {
+                                (true, 32) => {
+                                    let s = std::slice::from_raw_parts(data as *const f32, count);
+                                    g.extend_from_slice(s);
+                                }
+                                (false, 16) => {
+                                    let s = std::slice::from_raw_parts(data as *const i16, count);
+                                    g.extend(s.iter().map(|&v| v as f32 / 32768.0));
+                                }
+                                (false, 32) => {
+                                    let s = std::slice::from_raw_parts(data as *const i32, count);
+                                    g.extend(s.iter().map(|&v| v as f32 / 2147483648.0));
+                                }
+                                (false, 24) => {
+                                    let bytes = std::slice::from_raw_parts(data, count * 3);
+                                    g.reserve(count);
+                                    for c in bytes.chunks_exact(3) {
+                                        let v = ((c[0] as i32) << 8)
+                                            | ((c[1] as i32) << 16)
+                                            | ((c[2] as i32) << 24);
+                                        g.push(v as f32 / 2147483648.0);
+                                    }
+                                }
+                                _ => {
+                                    g.resize(start + count, 0.0);
                                 }
                             }
-                            _ => {
-                                samples.resize(count, 0.0);
-                            }
-                        }
-                        if let Ok(mut g) = raw.lock() {
-                            g.extend_from_slice(&samples);
                         }
                     }
                     let _ = capture.ReleaseBuffer(frames);
@@ -232,6 +226,7 @@ unsafe fn capture_loop(
 }
 
 /// 任意采样率 / 声道数的 f32 交错采样 → 48kHz 立体声 i16。
+#[cfg(test)]
 fn resample_to_stereo_48k(raw: &[f32], channels: usize, rate: u32) -> Vec<i16> {
     let ch = channels.max(1);
     let frames = raw.len() / ch;
@@ -263,7 +258,46 @@ fn resample_to_stereo_48k(raw: &[f32], channels: usize, rate: u32) -> Vec<i16> {
     out
 }
 
+/// 将任意采样率 / 声道数的 f32 采样重采样后直接累加进 48kHz 立体声 i16 混音缓冲，
+/// 避免生成整段中间 PCM 再混合的额外内存与拷贝。
+fn mix_resampled_into(raw: &[f32], channels: usize, rate: u32, mixed: &mut Vec<i16>) {
+    let ch = channels.max(1);
+    let frames = raw.len() / ch;
+    if frames == 0 || rate == 0 {
+        return;
+    }
+    let out_frames = ((frames as u64 * TARGET_RATE as u64) / rate as u64) as usize;
+    let need = out_frames * 2;
+    if mixed.len() < need {
+        mixed.resize(need, 0);
+    }
+    let frame_at = |i: usize| -> (f32, f32) {
+        let base = i * ch;
+        if ch == 1 {
+            let v = raw[base];
+            (v, v)
+        } else {
+            (raw[base], raw[base + 1])
+        }
+    };
+    let step = rate as f64 / TARGET_RATE as f64;
+    for i in 0..out_frames {
+        let pos = i as f64 * step;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        let a = frame_at(idx.min(frames - 1));
+        let b = frame_at((idx + 1).min(frames - 1));
+        let l = ((a.0 + (b.0 - a.0) * frac).clamp(-1.0, 1.0) * 32767.0) as i32;
+        let r = ((a.1 + (b.1 - a.1) * frac).clamp(-1.0, 1.0) * 32767.0) as i32;
+        let dl = mixed[i * 2] as i32 + l;
+        let dr = mixed[i * 2 + 1] as i32 + r;
+        mixed[i * 2] = dl.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        mixed[i * 2 + 1] = dr.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+}
+
 /// 将 48kHz 立体声 i16 采样编码为 WAV 文件字节。
+#[cfg(test)]
 pub fn encode_wav(samples: &[i16]) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;
     let mut out = Vec::with_capacity(44 + data_len as usize);
@@ -283,6 +317,45 @@ pub fn encode_wav(samples: &[i16]) -> Vec<u8> {
         out.extend_from_slice(&s.to_le_bytes());
     }
     out
+}
+
+/// 将 48kHz 立体声 i16 采样直接写入 WAV 文件（分块写出，避免整段 WAV 内存副本）。
+pub fn write_wav(path: &std::path::Path, samples: &[i16]) -> Result<(), String> {
+    use std::io::Write;
+    let data_len = (samples.len() * 2) as u32;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36 + data_len).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVEfmt ");
+    header[12..16].copy_from_slice(&16u32.to_le_bytes());
+    header[16..18].copy_from_slice(&1u16.to_le_bytes());
+    header[18..20].copy_from_slice(&2u16.to_le_bytes());
+    header[20..24].copy_from_slice(&TARGET_RATE.to_le_bytes());
+    header[24..28].copy_from_slice(&(TARGET_RATE * 4).to_le_bytes());
+    header[28..30].copy_from_slice(&4u16.to_le_bytes());
+    header[30..32].copy_from_slice(&16u16.to_le_bytes());
+    header[32..36].copy_from_slice(b"data");
+    header[36..40].copy_from_slice(&data_len.to_le_bytes());
+    let mut writer = std::io::BufWriter::new(file);
+    writer.write_all(&header).map_err(|e| e.to_string())?;
+    // i16 小端字节序：按平台字节序批量写出，大端平台回退逐个转换。
+    #[cfg(target_endian = "little")]
+    {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(samples.as_ptr() as *const u8, samples.len() * 2) };
+        writer.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for s in samples {
+            writer
+                .write_all(&s.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

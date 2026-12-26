@@ -121,11 +121,18 @@ pub fn stitch_append(stitched: &mut ImageBuf, prev: &ImageBuf, next: &ImageBuf) 
     if add_h <= 0 {
         return Some(0);
     }
-    let mut grown = ImageBuf::new(stitched.w, stitched.h + add_h);
-    grown.copy_from(stitched, 0, 0, stitched.w, stitched.h, 0, 0);
-    let src_y = next.h - add_h;
-    grown.copy_from(next, 0, src_y, next.w, add_h, 0, stitched.h);
-    *stitched = grown;
+    // 原地追加新行：仅拷贝新增的底部区域，保留已有像素缓冲并按需扩容，
+    // 避免每追加一次都重新分配并整幅复制整张长图。
+    let w = stitched.w as usize;
+    let add = add_h as usize;
+    stitched.px.reserve(add * w);
+    let src_y = (next.h - add_h) as usize;
+    let nw = next.w as usize;
+    for row in 0..add {
+        let start = (src_y + row) * nw;
+        stitched.px.extend_from_slice(&next.px[start..start + w]);
+    }
+    stitched.h += add_h;
     Some(dy)
 }
 

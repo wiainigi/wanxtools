@@ -404,7 +404,8 @@ impl Anno {
             return;
         }
         let key = 0x00ff00ffu32;
-        let Some(mut tmp) = Dib::new(clip.w, clip.h) else {
+        // 随后会整幅填充色键，使用未初始化位图省去一次清零写内存。
+        let Some(mut tmp) = Dib::new_uninit(clip.w, clip.h) else {
             return;
         };
         fill_rect(tmp.hdc, Rect::new(0, 0, clip.w, clip.h), key);
@@ -973,7 +974,8 @@ fn render_mosaic(dib: &mut Dib, pts: &[(i32, i32)], width: f32, opacity: f32) {
 
 /// 合成图像：基底图像 + 全部标注对象。
 pub fn compose(base: &ImageBuf, objects: &[Anno]) -> Option<Dib> {
-    let mut dib = Dib::new(base.w, base.h)?;
+    // 合成会先整幅覆盖底图，使用未初始化位图避免额外清零。
+    let mut dib = Dib::new_uninit(base.w, base.h)?;
     compose_into(&mut dib, base, objects);
     Some(dib)
 }

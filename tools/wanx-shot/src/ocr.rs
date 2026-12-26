@@ -132,29 +132,36 @@ pub(crate) fn recognize(img: &ImageBuf) -> Result<OcrDoc, String> {
     );
 
     // SoftwareBitmap 使用 BGRA8 字节序；ImageBuf 的 u32 按小端展开即 B,G,R,A。
-    let mut bytes = Vec::with_capacity((dw as usize) * (dh as usize) * 4);
+    let px_count = (dw as usize) * (dh as usize);
+    let byte_len = px_count * 4;
+    let mut bytes = vec![0u8; byte_len];
     if dw == ow && dh == oh {
-        for &p in img.px.iter().take((ow as usize) * (oh as usize)) {
-            bytes.extend_from_slice(&[
-                ((p >> 16) & 0xff) as u8,
-                ((p >> 8) & 0xff) as u8,
-                (p & 0xff) as u8,
-                0xff,
-            ]);
+        // 与源图同尺寸：整块拷贝 BGRA 像素后统一写 alpha 通道，避免逐像素逐字节拼接。
+        let src = &img.px[..px_count];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr() as *const u8,
+                bytes.as_mut_ptr(),
+                byte_len,
+            );
+        }
+        for c in bytes.chunks_exact_mut(4) {
+            c[3] = 0xff;
         }
     } else {
+        // 缩小到 OCR 最大边以内：逐目标像素采样并直接写入预分配缓冲区。
+        let mut dst_off = 0usize;
         for dy in 0..dh {
             let sy = (((dy as f32 + 0.5) * oh as f32 / dh as f32) as i32).min(oh - 1);
             let row = (sy as usize) * (ow as usize);
             for dx in 0..dw {
                 let sx = (((dx as f32 + 0.5) * ow as f32 / dw as f32) as i32).min(ow - 1);
                 let p = img.px[row + sx as usize];
-                bytes.extend_from_slice(&[
-                    ((p >> 16) & 0xff) as u8,
-                    ((p >> 8) & 0xff) as u8,
-                    (p & 0xff) as u8,
-                    0xff,
-                ]);
+                bytes[dst_off] = (p & 0xff) as u8;
+                bytes[dst_off + 1] = ((p >> 8) & 0xff) as u8;
+                bytes[dst_off + 2] = ((p >> 16) & 0xff) as u8;
+                bytes[dst_off + 3] = 0xff;
+                dst_off += 4;
             }
         }
     }

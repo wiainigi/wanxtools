@@ -1054,21 +1054,28 @@ fn ascii_letters_only(q: &str) -> bool {
     !q.is_empty() && q.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-/// 取启动目标（路径 / shell:AppsFolder 目标）的文件名主干（小写，去除常见扩展名），
+/// 取启动目标（路径 / shell:AppsFolder 目标）的文件名主干（去除常见扩展名，借用原串，无堆分配），
 /// 用于跨 `.lnk` 与 AppsFolder 目标比较是否指向同一应用。
-fn target_stem(target: &str) -> String {
+fn target_stem(target: &str) -> &str {
     let t = target.trim().trim_matches('"');
-    let seg = t
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(t)
-        .to_ascii_lowercase();
+    let seg = t.rsplit(['\\', '/']).next().unwrap_or(t);
     for ext in [".lnk", ".url", ".exe", ".bat", ".cmd", ".msc"] {
-        if let Some(stripped) = seg.strip_suffix(ext) {
-            return stripped.to_string();
+        if let Some(stripped) = strip_suffix_ignore_ascii_case(seg, ext) {
+            return stripped;
         }
     }
     seg
+}
+
+/// 忽略 ASCII 大小写去除后缀（借用原串，不分配）。
+fn strip_suffix_ignore_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let eb = suffix.as_bytes();
+    if sb.len() >= eb.len() && sb[sb.len() - eb.len()..].eq_ignore_ascii_case(eb) {
+        Some(&s[..s.len() - eb.len()])
+    } else {
+        None
+    }
 }
 
 /// 启动目标规范化后是否等价：去空白与包裹引号、`/` 视同 `\`、忽略 ASCII 大小写（无堆分配）。
@@ -1110,7 +1117,7 @@ pub fn quick_matches_target(
     }
     let qs = target_stem(quick_target);
     let is = target_stem(item_target);
-    !qs.is_empty() && qs == is
+    !qs.is_empty() && qs.eq_ignore_ascii_case(is)
 }
 
 /// 判断 `hay` 是否与已小写的 `needle` 忽略 ASCII 大小写相等。
@@ -1134,6 +1141,12 @@ fn starts_with_ignore_case_lower(hay: &str, needle: &str) -> bool {
             .iter()
             .zip(n.iter())
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+/// 判断 `hay` 是否包含已小写的 `needle`（忽略 ASCII 大小写，无堆分配）。
+#[inline]
+pub fn contains_ignore_ascii_case(hay: &str, needle_lower: &str) -> bool {
+    contains_ignore_case_lower(hay, needle_lower)
 }
 
 /// 判断 `hay` 是否包含已小写的 `needle`（忽略 ASCII 大小写，无堆分配）。

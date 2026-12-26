@@ -8,7 +8,10 @@ pub mod download;
 pub mod ort;
 pub mod spm;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 pub use download::DownloadStatus;
 
@@ -91,6 +94,54 @@ fn engine_lock() -> &'static Mutex<Option<Translator>> {
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
+/// 翻译模型空闲自动释放阈值：长时间不翻译时卸载 ONNX 会话，释放其推理内存。
+const MODEL_IDLE_RELEASE: Duration = Duration::from_secs(300);
+/// 空闲检查间隔。
+const MODEL_REAPER_INTERVAL: Duration = Duration::from_secs(30);
+
+static MODEL_LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
+static MODEL_REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 进程内已通过 SHA-256 校验的模型目录，避免模型卸载后重新加载时重复哈希数十 MB 文件。
+static MODEL_VALIDATED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn mark_model_used() {
+    MODEL_LAST_USED_MS.store(crate::gdi::now_ms(), Ordering::Release);
+}
+
+/// 确认存在空闲回收线程（调用方须持有引擎锁，保证与回收线程的停止顺序一致）。
+fn ensure_model_reaper() {
+    if MODEL_REAPER_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("wanx-translate-reaper".into())
+        .spawn(|| loop {
+            std::thread::sleep(MODEL_REAPER_INTERVAL);
+            let idle_ms = crate::gdi::now_ms()
+                .saturating_sub(MODEL_LAST_USED_MS.load(Ordering::Acquire));
+            if idle_ms < MODEL_IDLE_RELEASE.as_millis() as u64 {
+                continue;
+            }
+            let mut guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
+            // 取锁期间可能刚完成一次翻译，二次确认后再卸载。
+            let idle_ms = crate::gdi::now_ms()
+                .saturating_sub(MODEL_LAST_USED_MS.load(Ordering::Acquire));
+            if idle_ms < MODEL_IDLE_RELEASE.as_millis() as u64 {
+                continue;
+            }
+            if guard.take().is_some() {
+                crate::engine_log("translate model released after idle".to_string());
+            }
+            // 仍在持有引擎锁时复位标记，防止新加载线程漏建回收线程。
+            MODEL_REAPER_RUNNING.store(false, Ordering::Release);
+            drop(guard);
+            return;
+        });
+    if spawned.is_err() {
+        MODEL_REAPER_RUNNING.store(false, Ordering::Release);
+    }
+}
+
 struct Translator {
     model: Model,
     src: SourceTokenizer,
@@ -100,9 +151,18 @@ struct Translator {
 impl Translator {
     fn load() -> Result<Self, String> {
         let dir = download::model_dir();
-        for (name, size, sha) in MODEL_FILES {
-            if !download::file_valid(&dir, name, size, sha) {
-                return Err(format!("翻译模型文件缺失或校验失败：{name}"));
+        let need_verify = MODEL_VALIDATED_DIR
+            .lock()
+            .map(|g| g.as_ref() != Some(&dir))
+            .unwrap_or(true);
+        if need_verify {
+            for (name, size, sha) in MODEL_FILES {
+                if !download::file_valid(&dir, name, size, sha) {
+                    return Err(format!("翻译模型文件缺失或校验失败：{name}"));
+                }
+            }
+            if let Ok(mut g) = MODEL_VALIDATED_DIR.lock() {
+                *g = Some(dir.clone());
             }
         }
         let model = Model::load(&dir)?;
@@ -132,6 +192,8 @@ pub fn translate_lines(lines: &[String]) -> Result<Vec<String>, String> {
     if guard.is_none() {
         *guard = Some(Translator::load()?);
     }
+    mark_model_used();
+    ensure_model_reaper();
     let tr = guard.as_mut().unwrap();
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
@@ -149,6 +211,8 @@ pub fn translate_lines(lines: &[String]) -> Result<Vec<String>, String> {
             }
         }
     }
+    // 空闲计时从整批翻译结束时开始。
+    mark_model_used();
     Ok(out)
 }
 
@@ -158,6 +222,8 @@ pub fn preload() -> Result<(), String> {
     if guard.is_none() {
         *guard = Some(Translator::load()?);
     }
+    mark_model_used();
+    ensure_model_reaper();
     Ok(())
 }
 
