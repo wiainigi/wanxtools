@@ -3206,7 +3206,7 @@ impl SettingsView {
             .child(tile("左键", total.left, STATS_SERIES_COLORS[0]))
             .child(tile("中键", total.middle, STATS_SERIES_COLORS[1]))
             .child(tile("右键", total.right, STATS_SERIES_COLORS[2]))
-            .child(tile("滚轮", total.wheel, STATS_SERIES_COLORS[3]));
+            .child(tile("滚轮", total.wheel, STATS_WHEEL_COLOR));
 
         let mut range_row = div().flex().items_center().flex_wrap().gap(px(8.));
         for range in ChartRange::ALL {
@@ -3248,7 +3248,10 @@ impl SettingsView {
         );
         let max_value = points
             .iter()
-            .flat_map(|pt| pt.counts.as_array())
+            .flat_map(|pt| {
+                let c = pt.counts;
+                [c.left, c.middle, c.right]
+            })
             .max()
             .unwrap_or(0);
         let (axis_max, tick_step) = axis_scale(max_value);
@@ -3277,7 +3280,7 @@ impl SettingsView {
                 .child(legend)
                 .child(chart)
                 .child(note(
-                    "· 鼠标开关关闭后不再累计新事件，已有历史数据保持不变。",
+                    "· 折线图仅展示左键 / 中键 / 右键点击趋势，滚轮不计入折线；鼠标开关关闭后不再累计新事件，已有历史保持不变。",
                 )),
         );
 
@@ -3307,22 +3310,12 @@ impl SettingsView {
         let keys_body = if keys.is_empty() {
             empty_hint("暂无按键记录，开启统计键盘后按下任意键即可记录。", &p)
         } else {
-            let mut grid = div().flex().flex_wrap().gap(px(10.));
+            // 以最高次数归一化，在每张按键卡片下方绘制相对使用频率条。
+            let max_count = keys.iter().map(|(_, c)| *c).max().unwrap_or(1).max(1);
+            let mut grid = div().flex().flex_wrap().gap(px(8.));
             for (name, count) in keys {
-                grid = grid.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(keycap_chip(&name, &p))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.text_dim))
-                                .child(group_digits(count)),
-                        ),
-                );
+                let ratio = (count as f32 / max_count as f32).clamp(0.0, 1.0);
+                grid = grid.child(stats_key_tile(&name, count, ratio, &p));
             }
             grid
         };
@@ -3888,9 +3881,11 @@ impl Render for SettingsView {
     }
 }
 
-/// 鼠标折线图四个系列（左键 / 中键 / 右键 / 滚轮）的固定配色。
-const STATS_SERIES_COLORS: [u32; 4] = [0x34d399, 0xf97316, 0x3b82f6, 0xa78bfa];
-const STATS_SERIES_LABELS: [&str; 4] = ["左键", "中键", "右键", "滚轮"];
+/// 鼠标折线图三个系列（左键 / 中键 / 右键）的固定配色；滚轮仅作累计与按天存储，不进入折线图。
+const STATS_SERIES_COLORS: [u32; 3] = [0x34d399, 0xf97316, 0x3b82f6];
+const STATS_SERIES_LABELS: [&str; 3] = ["左键", "中键", "右键"];
+/// 滚轮在累计卡片中使用的标识色。
+const STATS_WHEEL_COLOR: u32 = 0xa78bfa;
 
 /// 千分位数字格式（如 1,234）。
 fn group_digits(n: u64) -> String {
@@ -3908,11 +3903,11 @@ fn group_digits(n: u64) -> String {
 /// 自实现鼠标历史折线图：Y 轴刻度标签 + 纯矢量折线 / 数据点 + X 轴日期标签。
 fn stats_line_chart(points: &[MouseDayPoint], axis_max: u64, tick_step: u64, p: &Palette) -> Div {
     let n = points.len();
-    let series: Vec<[f32; 4]> = points
+    let series: Vec<[f32; 3]> = points
         .iter()
         .map(|pt| {
-            let a = pt.counts.as_array();
-            [a[0] as f32, a[1] as f32, a[2] as f32, a[3] as f32]
+            let c = pt.counts;
+            [c.left as f32, c.middle as f32, c.right as f32]
         })
         .collect();
     let axis_f = axis_max.max(1) as f32;
@@ -4296,6 +4291,52 @@ fn logo_image() -> Arc<gpui::Image> {
 }
 
 /// 键帽样式的单个按键按钮（快捷键展示与键盘统计共用同一视觉规范）。
+/// 键盘统计的单个按键卡片：固定宽度（换行后自动列对齐），第一行是键帽与次数，下方是相对频率条。
+fn stats_key_tile(name: &str, count: u64, ratio: f32, p: &Palette) -> Div {
+    let bar_frac = ratio.clamp(0.03, 1.0);
+    div()
+        .w(px(172.))
+        .rounded(px(RADIUS))
+        .bg(rgb(p.panel_2))
+        .border_1()
+        .border_color(rgb(p.border))
+        .px(px(10.))
+        .py(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(keycap_chip(name, p))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(group_digits(count)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(rgb(p.panel_3))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(bar_frac))
+                        .rounded(px(2.))
+                        .bg(rgb(p.accent)),
+                ),
+        )
+}
+
 fn keycap_chip(label: &str, p: &Palette) -> Div {
     div()
         .px(px(8.))
