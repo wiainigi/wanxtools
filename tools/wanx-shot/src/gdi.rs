@@ -273,11 +273,35 @@ impl ImageBuf {
         out
     }
 
+    /// 转为 RGB 字节流（3 字节/像素，截图内容不含透明通道）。
+    pub fn to_rgb(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.px.len() * 3);
+        for &p in &self.px {
+            out.push(((p >> 16) & 0xff) as u8);
+            out.push(((p >> 8) & 0xff) as u8);
+            out.push((p & 0xff) as u8);
+        }
+        out
+    }
+
+    /// 把 RGB 缓冲以最高压缩保存为 PNG（自适应行过滤 + 最高 DEFLATE 等级）。
+    fn encode_png_rgb(path: &std::path::Path, rgb: &[u8], w: u32, h: u32) -> Result<(), String> {
+        use image::ImageEncoder;
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::new(file);
+        let enc = image::codecs::png::PngEncoder::new_with_quality(
+            writer,
+            image::codecs::png::CompressionType::Best,
+            image::codecs::png::FilterType::Adaptive,
+        );
+        enc.write_image(rgb, w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
-        let img =
-            image::RgbaImage::from_raw(self.w.max(1) as u32, self.h.max(1) as u32, self.to_rgba())
-                .ok_or_else(|| "图像尺寸无效".to_string())?;
-        img.save(path).map_err(|e| e.to_string())
+        let w = self.w.max(1) as u32;
+        let h = self.h.max(1) as u32;
+        Self::encode_png_rgb(path, &self.to_rgb(), w, h)
     }
 
     /// 按指定格式与质量（50–100）保存截图。WebP 使用无损编码。
@@ -293,17 +317,9 @@ impl ImageBuf {
         let h = self.h.max(1) as u32;
         let q = quality.clamp(1, 100) as u8;
         match format {
-            SaveFormat::Png => {
-                let img = image::RgbaImage::from_raw(w, h, self.to_rgba())
-                    .ok_or_else(|| "图像尺寸无效".to_string())?;
-                img.save(path).map_err(|e| e.to_string())
-            }
+            SaveFormat::Png => Self::encode_png_rgb(path, &self.to_rgb(), w, h),
             SaveFormat::Jpg => {
-                let rgba = self.to_rgba();
-                let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-                for px in rgba.chunks_exact(4) {
-                    rgb.extend_from_slice(&px[..3]);
-                }
+                let rgb = self.to_rgb();
                 let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
                 let writer = std::io::BufWriter::new(file);
                 let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q);
