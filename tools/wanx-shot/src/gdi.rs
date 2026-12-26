@@ -502,6 +502,13 @@ pub struct Dib {
 
 impl Dib {
     pub fn new(w: i32, h: i32) -> Option<Self> {
+        let mut dib = Self::new_uninit(w, h)?;
+        dib.px_mut().fill(rgb(0));
+        Some(dib)
+    }
+
+    /// 创建未初始化的 DIB（调用方必须完整覆盖全部像素；用于抓屏/整屏绘制以省去清零开销）。
+    pub fn new_uninit(w: i32, h: i32) -> Option<Self> {
         if w <= 0 || h <= 0 {
             return None;
         }
@@ -533,9 +540,6 @@ impl Dib {
                 return None;
             }
             let old = SelectObject(hdc, hbmp);
-            // 初始化为不透明黑色。
-            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w as usize) * (h as usize));
-            px.fill(rgb(0));
             ReleaseDC(ptr::null_mut(), screen);
             Some(Self {
                 w,
@@ -550,7 +554,7 @@ impl Dib {
 
     /// 由已有图像创建 DIB 并拷贝像素。
     pub fn from_image(img: &ImageBuf) -> Option<Self> {
-        let mut dib = Self::new(img.w, img.h)?;
+        let mut dib = Self::new_uninit(img.w, img.h)?;
         dib.px_mut().copy_from_slice(&img.px);
         Some(dib)
     }
@@ -604,10 +608,7 @@ impl Dib {
     /// 拷贝到独立图像缓冲，并强制 alpha 不透明。
     pub fn to_image(&self) -> ImageBuf {
         self.flush();
-        let mut px = self.px().to_vec();
-        for p in &mut px {
-            *p |= 0xFF00_0000;
-        }
+        let px = self.px().iter().map(|&p| p | 0xFF00_0000).collect();
         ImageBuf {
             w: self.w,
             h: self.h,
@@ -654,7 +655,7 @@ pub fn capture_region_dib(x: i32, y: i32, w: i32, h: i32) -> Option<Dib> {
     if w <= 0 || h <= 0 {
         return None;
     }
-    let dib = Dib::new(w, h)?;
+    let dib = Dib::new_uninit(w, h)?;
     unsafe {
         let screen = GetDC(ptr::null_mut());
         let ok = BitBlt(

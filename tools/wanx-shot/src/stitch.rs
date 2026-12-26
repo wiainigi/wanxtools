@@ -16,12 +16,16 @@ pub fn find_scroll_offset(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
     if h < 32 {
         return None;
     }
+    // 完全相同：未滚动，快速返回（轮询长截图时最常见）。
+    if prev.px == next.px {
+        return Some(0);
+    }
     // 采样步长：宽度方向最多约 160 个采样点，高度方向逐行（滚动位移需按行精确）。
     let step_x = (w / 160).max(1);
     let step_y = (h / 240).max(1);
     let min_overlap = 16.min(h / 2);
 
-    let row_cost = |dy: i32| -> f32 {
+    let row_cost = |dy: i32, sx: i32, sy: i32| -> f32 {
         let overlap = h - dy;
         if overlap < min_overlap {
             return f32::MAX;
@@ -42,9 +46,9 @@ pub fn find_scroll_offset(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
                 let db = ((b >> 16) & 0xff) + ((b >> 8) & 0xff) + (b & 0xff);
                 sum += (da as i64 - db as i64).unsigned_abs();
                 count += 1;
-                x += step_x;
+                x += sx;
             }
-            y += step_y;
+            y += sy;
         }
         if count == 0 {
             f32::MAX
@@ -53,23 +57,56 @@ pub fn find_scroll_offset(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
         }
     };
 
-    // 先判断是否完全未滚动。
-    if row_cost(0) < 1.0 {
+    // 先判断是否完全未滚动（画面几乎一致时不做位移搜索，避免重复纹理误判）。
+    let base_cost = row_cost(0, step_x, step_y);
+    if base_cost < 1.0 {
         return Some(0);
     }
-    let mut best_dy = -1;
-    let mut best_cost = f32::MAX;
+    // 两阶段搜索：先粗采样（少量行 + 少量列）筛出候选位移，再对候选做精确校验。
+    let coarse_x = (w / 48).max(step_x);
+    let coarse_y = (h / 40).max(1);
+    let max_dy = h - min_overlap;
+    let mut cands: Vec<(f32, i32)> = Vec::new();
     let mut dy = 1;
-    while dy <= h - min_overlap {
-        let cost = row_cost(dy);
-        if cost < best_cost {
-            best_cost = cost;
-            best_dy = dy;
+    while dy <= max_dy {
+        let cost = row_cost(dy, coarse_x, coarse_y);
+        if cost.is_finite() {
+            cands.push((cost, dy));
         }
         dy += 1;
     }
-    // 平均每通道误差阈值：过高说明没有真实重叠（滚动动画中或内容变化过大）。
-    if best_dy > 0 && best_cost < 10.0 {
+    if cands.is_empty() {
+        return None;
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best_dy = -1;
+    let mut best_cost = f32::MAX;
+    // 取粗筛前 6 个候选做精确成本校验。
+    for &(_, cdy) in cands.iter().take(6) {
+        let cost = row_cost(cdy, step_x, step_y);
+        if cost < best_cost {
+            best_cost = cost;
+            best_dy = cdy;
+        }
+        if best_cost < 0.5 {
+            break;
+        }
+    }
+    // 逐行精确校验最优候选附近 ±1（粗采样可能落在相邻行上）。
+    if best_dy > 0 {
+        for d in [best_dy - 1, best_dy + 1] {
+            if d > 0 && d <= max_dy {
+                let cost = row_cost(d, step_x, step_y);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_dy = d;
+                }
+            }
+        }
+    }
+    // 平均每通道误差阈值：过高说明没有真实重叠（滚动动画中或内容变化过大）；
+    // 同时要求明显优于未滚动时的误差，避免正文行重复造成误判。
+    if best_dy > 0 && best_cost < 4.0 && best_cost * 2.0 < base_cost {
         Some(best_dy)
     } else {
         None

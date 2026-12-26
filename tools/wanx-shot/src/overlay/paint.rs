@@ -5,9 +5,8 @@ use super::{
 };
 use crate::annot::{AnnoKind, Tool, draw_icon, draw_style_sample};
 use crate::gdi::{
-    Dib, ImageBuf, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_ellipse, fill_rect,
-    measure_text, now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block,
-    text_in_rect,
+    Dib, ImageBuf, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_rect, measure_text,
+    now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block, text_in_rect,
 };
 use crate::settings::{DrawStyle, LineStyle, PRESET_COLORS, Quality};
 use windows_sys::Win32::Graphics::Gdi::HDC;
@@ -445,7 +444,6 @@ fn paint_selection(s: &Session) {
                     draw_window_tag(s, hdc, *r, title);
                 }
             }
-            draw_top_hint(hdc, sw, "单击抓取窗口 · 拖动框选区域 · 右键退出", accent);
         }
         Mode::Dragging { start } => {
             let r = Rect::from_points(start.0, start.1, s.cursor.0, s.cursor.1);
@@ -459,16 +457,6 @@ fn paint_selection(s: &Session) {
         Mode::Editing(_) => {}
     }
     paint_magnifier(s, hdc);
-}
-
-fn draw_top_hint(hdc: HDC, sw: i32, text: &str, accent: u32) {
-    let (tw, _) = measure_text(hdc, text, 12, 500);
-    let w = tw + 40;
-    let r = Rect::new(((sw - w) / 2).max(8), 14, w, 30);
-    round_rect(hdc, r.offset(0, 3), 15, Some(rgb(0x05070c)), None);
-    round_rect(hdc, r, 15, Some(rgb(0x10151F)), Some((rgb(0x33405A), 1)));
-    fill_ellipse(hdc, Rect::new(r.x + 14, r.y + 11, 8, 8), accent);
-    text_at(hdc, r.x + 28, r.y + 7, text, 12, COL_TEXT, 500);
 }
 
 fn truncate_title(s: &str, max_chars: usize) -> String {
@@ -717,10 +705,63 @@ fn paint_edit_scene(s: &mut Session) {
     if sw <= 0 || sh <= 0 {
         return;
     }
-    blit_between(&s.back, 0, 0, &s.dim_dib, 0, 0, sw, sh);
-    let hdc = s.back.hdc;
     let accent = opaque(s.accent);
     let cursor = s.cursor;
+    let bw = s.settings.border_width.clamp(1, 8) as i32;
+
+    // 长截图模式：不显示遮罩，也不在选区内重绘旧画面；仅绘制选区外框与预览面板。
+    // 其余区域通过窗口区域裁剪为透明，直接显示并操作下方真实窗口，滚动时不再隐藏/恢复整层。
+    if let Mode::Editing(edit) = &s.mode {
+        if let Some(long) = &edit.long {
+            let ox = edit.origin.0;
+            let oy = edit.origin.1;
+            let sel = Rect::new(ox, oy, edit.base.w, edit.base.h);
+            stroke_rect(s.back.hdc, sel.inflate(bw), bw, accent);
+            let (panel, preview, finish, cancel) = long_preview_layout(sw, sh, sel);
+            s.long_finish = finish;
+            s.long_cancel = cancel;
+            s.draw_bar = DrawBarLayout::default();
+            s.draw_hover = None;
+            s.toolbar_hover = None;
+            s.toolbar.valid = false;
+            draw_long_preview(
+                s.back.hdc,
+                panel,
+                preview,
+                finish,
+                cancel,
+                &long.stitched,
+                accent,
+                cursor,
+            );
+            return;
+        }
+    }
+
+    // 拖动选区手柄调整大小：实时显示新区域截图、边框、八方向手柄与尺寸标签
+    let resize_state = match &s.mode {
+        Mode::Editing(e) => e.frame_resize,
+        _ => None,
+    };
+    if let Some(fr) = resize_state {
+        blit_between(&s.back, 0, 0, &s.dim_dib, 0, 0, sw, sh);
+        let hdc = s.back.hdc;
+        let cur = fr.rect;
+        if cur.w > 0 && cur.h > 0 {
+            blit_dib(hdc, cur.x, cur.y, cur.w, cur.h, &s.shot_dib, cur.x, cur.y);
+            stroke_rect(hdc, cur, bw, accent);
+            draw_frame_handles(hdc, cur.x, cur.y, Rect::new(0, 0, cur.w, cur.h), accent);
+            draw_size_tag(s, hdc, cur);
+        }
+        s.toolbar.valid = false;
+        s.toolbar_hover = None;
+        s.draw_bar = DrawBarLayout::default();
+        s.draw_hover = None;
+        return;
+    }
+
+    blit_between(&s.back, 0, 0, &s.dim_dib, 0, 0, sw, sh);
+    let hdc = s.back.hdc;
 
     let Mode::Editing(edit) = &s.mode else {
         return;
@@ -728,44 +769,20 @@ fn paint_edit_scene(s: &mut Session) {
     let ox = edit.origin.0;
     let oy = edit.origin.1;
     let sel = Rect::new(ox, oy, edit.base.w, edit.base.h);
-    let bw = s.settings.border_width.clamp(1, 8) as i32;
-
-    // 长截图模式
-    if let Some(long) = &edit.long {
-        let frame = &long.last_frame;
-        if frame.w > 0 && frame.h > 0 {
-            stretch_dib(hdc, ox, oy, frame.w, frame.h, frame, 0, 0, frame.w, frame.h);
-        }
-        stroke_rect(hdc, sel, bw, accent);
-        let (panel, preview, finish, cancel) = long_preview_layout(sw, sh, sel);
-        s.long_finish = finish;
-        s.long_cancel = cancel;
-        s.draw_bar = DrawBarLayout::default();
-        s.draw_hover = None;
-        draw_long_preview(
-            hdc,
-            panel,
-            preview,
-            finish,
-            cancel,
-            &long.stitched,
-            accent,
-            cursor,
-        );
-        draw_top_hint(
-            hdc,
-            sw,
-            "长截图模式：向下滚动页面自动拼接 · Enter 完成 · Esc 取消",
-            accent,
-        );
-        return;
-    }
 
     // 选区图像（合成结果）
     if let Some(comp) = &edit.comp {
         blit_between(&s.back, ox, oy, comp, 0, 0, comp.w, comp.h);
     }
     stroke_rect(hdc, sel, bw, accent);
+    // 选区八方向操作手柄始终显示，可随时拖拽调整截图区域大小
+    draw_frame_handles(
+        hdc,
+        ox,
+        oy,
+        Rect::new(0, 0, edit.base.w, edit.base.h),
+        accent,
+    );
 
     // 选中对象与缩放手柄
     if let Some(index) = edit.selected {
@@ -845,7 +862,16 @@ fn paint_edit_scene(s: &mut Session) {
     }
 }
 
-fn handle_points(ox: i32, oy: i32, bounds: Rect) -> [(i32, i32); 8] {
+fn draw_frame_handles(hdc: HDC, ox: i32, oy: i32, bounds: Rect, accent: u32) {
+    for (hx, hy) in handle_points(ox, oy, bounds) {
+        let hr = Rect::new(hx - 4, hy - 4, 8, 8);
+        fill_rect(hdc, hr.inflate(1), rgb(0x0B0F17));
+        fill_rect(hdc, hr, rgb(0xFFFFFF));
+        stroke_rect(hdc, hr, 1, accent);
+    }
+}
+
+pub(crate) fn handle_points(ox: i32, oy: i32, bounds: Rect) -> [(i32, i32); 8] {
     let x = bounds.x + ox;
     let y = bounds.y + oy;
     let r = x + bounds.w;
@@ -949,7 +975,7 @@ fn draw_toolbar(
     }
 }
 
-fn long_preview_layout(sw: i32, sh: i32, sel: Rect) -> (Rect, Rect, Rect, Rect) {
+pub(crate) fn long_preview_layout(sw: i32, sh: i32, sel: Rect) -> (Rect, Rect, Rect, Rect) {
     const PW: i32 = 232;
     let vis = sel.intersect(&Rect::new(0, 0, sw, sh));
     let ph = vis.h.clamp(300, 560).min((sh - 32).max(240)).max(240);

@@ -6,8 +6,8 @@ use crate::annot::{
     Anno, AnnoKind, Icon, Tool, compose, draw_icon, text_caret_offset, text_size_for_width,
 };
 use crate::gdi::{
-    Dib, ImageBuf, Rect, capture_region, capture_virtual_screen, copy_text_to_clipboard, now_ms,
-    rgb, timestamp_name, virtual_screen,
+    Dib, ImageBuf, Rect, capture_region, capture_region_dib, copy_text_to_clipboard, now_ms, rgb,
+    timestamp_name, virtual_screen,
 };
 use crate::picker;
 use crate::record::{GifRecorder, VideoRecorder};
@@ -23,10 +23,11 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, MapWindowPoints, PAINTSTRUCT,
+    BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
+    InvalidateRect, MapWindowPoints, PAINTSTRUCT, RGN_DIFF, RGN_OR, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -43,17 +44,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA,
-    LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY,
+    WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub(crate) const OVERLAY_CLASS: &str = "WanxShotOverlay";
@@ -83,8 +84,7 @@ const PIN_MENU_SEP_H: i32 = 9;
 
 const WM_APP_CANCEL_REC: u32 = WM_APP + 0x320;
 
-const T_ANIM: usize = 1;
-const T_LONG: usize = 2;
+const T_LONG_POLL: usize = 1;
 const T_GIF: usize = 3;
 const T_RECUI: usize = 4;
 const T_FLASH: usize = 5;
@@ -246,6 +246,17 @@ pub(crate) enum ObjDrag {
     Erase,
 }
 
+/// 拖拽选区边框八方向手柄调整截图区域大小的状态。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameResize {
+    /// 手柄编号：0 左上、1 上、2 右上、3 右、4 右下、5 下、6 左下、7 左。
+    pub handle: usize,
+    /// 开始拖拽时的选区矩形（覆盖层局部坐标）。
+    pub orig: Rect,
+    /// 当前跟随鼠标的选区矩形。
+    pub rect: Rect,
+}
+
 #[derive(Default)]
 pub(crate) struct Edit {
     /// 选区左上角（覆盖层局部坐标）。
@@ -261,6 +272,8 @@ pub(crate) struct Edit {
     pub text_edit: Option<usize>,
     pub next_number: u32,
     pub long: Option<LongState>,
+    /// 正在拖拽选区手柄调整大小。
+    pub frame_resize: Option<FrameResize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +472,10 @@ impl Session {
         edit.comp_dirty = true;
     }
 
+    fn frame_handle_at(&self, x: i32, y: i32) -> Option<usize> {
+        frame_handle_hit(self, x, y)
+    }
+
     /// 工具栏布局（工具栏与选区相关；绘制时也会刷新）。
     fn toolbar_at(&self, x: i32, y: i32) -> Option<(usize, TbAction)> {
         if !self.toolbar.valid {
@@ -490,6 +507,8 @@ impl Session {
         let tb_hover_changed = tb_hover != self.toolbar_hover;
         self.toolbar_hover = tb_hover;
         let mut need_repaint = draw_hover_changed || tb_hover_changed;
+        let sw = self.screen.w;
+        let sh = self.screen.h;
         match &mut self.mode {
             Mode::Hover => {
                 self.hovered = window_at(self.screen.x + x, self.screen.y + y, self.screen);
@@ -499,6 +518,12 @@ impl Session {
                 need_repaint = true;
             }
             Mode::Editing(edit) => {
+                if let Some(fr) = edit.frame_resize.as_mut() {
+                    let r = resize_rect(fr.orig, fr.handle, x, y, sw, sh);
+                    let changed = r != fr.rect;
+                    fr.rect = r;
+                    return need_repaint || changed;
+                }
                 if edit.long.is_some() {
                     return need_repaint;
                 }
@@ -692,6 +717,22 @@ impl Session {
                     return self.toolbar_action(action);
                 }
             }
+        }
+        // 选区八方向手柄：始终可拖拽调整截图区域大小（文字输入中先提交文字）
+        if let Some(handle) = self.frame_handle_at(x, y) {
+            self.commit_text_edit(true);
+            self.num_edit = None;
+            if let Mode::Editing(edit) = &mut self.mode {
+                let orig = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
+                edit.frame_resize = Some(FrameResize {
+                    handle,
+                    orig,
+                    rect: orig,
+                });
+                edit.selected = None;
+                edit.drag = None;
+            }
+            return None;
         }
         // 文字输入中点击文本框以外区域：完成本次文字输入；本次点击仅用于结束，不再创建新对象
         if let Mode::Editing(edit) = &self.mode {
@@ -906,6 +947,27 @@ impl Session {
                 None
             }
             Mode::Editing(edit) => {
+                if let Some(fr) = edit.frame_resize.take() {
+                    let old = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
+                    let new = fr.rect;
+                    if new != old && new.w >= 4 && new.h >= 4 {
+                        let dx = old.x - new.x;
+                        let dy = old.y - new.y;
+                        if dx != 0 || dy != 0 {
+                            for obj in &mut edit.objects {
+                                obj.translate(dx, dy);
+                            }
+                        }
+                        edit.origin = (new.x, new.y);
+                        edit.base = self.shot.crop(new.x, new.y, new.w, new.h);
+                        edit.comp = None;
+                        edit.comp_dirty = true;
+                    }
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                    return None;
+                }
                 if let Some(drag) = edit.drag.take() {
                     match drag {
                         ObjDrag::Creating { index } => {
@@ -990,23 +1052,24 @@ impl Session {
         None
     }
 
-    fn on_wheel(&mut self, delta: i32) -> (bool, Option<Action>) {
+    fn on_wheel(&mut self, delta: i32) -> Option<Action> {
         if self.dialog.is_some() {
-            return (false, None);
+            return None;
         }
         let long_region = match &self.mode {
             Mode::Editing(edit) => edit.long.as_ref().map(|l| l.region),
             _ => None,
         };
         if let Some((sx, sy, w, h)) = long_region {
-            if delta >= 0 {
-                return (false, None);
+            // 长截图模式：透明区域上的滚轮由下方窗口直接接收；落在边框/预览面板上的滚轮转发到选区中心。
+            if delta > 0 {
+                return None;
             }
             let cx = sx + w / 2;
             let cy = sy + h / 2;
             let notches = ((-delta) / 120).clamp(1, 8);
             forward_wheel(cx, cy, -120 * notches);
-            return (true, None);
+            return None;
         }
         // 绘制设置栏上的滚轮调节：粗细 ±1、透明度 ±5。
         if matches!(&self.mode, Mode::Editing(e) if e.text_edit.is_none()) {
@@ -1017,23 +1080,21 @@ impl Session {
                 match hit {
                     H::WidthDec | H::WidthInc | H::WidthInput => {
                         let d = (sign * notches) as f32;
-                        let act = self.adjust_style_value(NumField::Width, |s| {
+                        return self.adjust_style_value(NumField::Width, |s| {
                             s.width = (s.width + d).clamp(1.0, 60.0)
                         });
-                        return (false, act);
                     }
                     H::OpacityDec | H::OpacityInc | H::OpacityInput => {
                         let d = sign * notches * 5;
-                        let act = self.adjust_style_value(NumField::Opacity, |s| {
+                        return self.adjust_style_value(NumField::Opacity, |s| {
                             s.opacity = (s.opacity as i32 + d).clamp(0, 100) as u32
                         });
-                        return (false, act);
                     }
                     _ => {}
                 }
             }
         }
-        (false, None)
+        None
     }
 
     fn on_key_down(&mut self, vk: u32, lparam: isize) -> Option<Action> {
@@ -1382,17 +1443,20 @@ impl Session {
                 }
                 let sx = self.screen.x + vis.x;
                 let sy = self.screen.y + vis.y;
-                if let Some(frame) = capture_region(sx, sy, vis.w, vis.h) {
-                    edit.long = Some(LongState {
-                        region: (sx, sy, vis.w, vis.h),
-                        last_frame: frame.clone(),
-                        stitched: frame,
-                    });
-                    edit.selected = None;
-                    edit.tool = Tool::Pointer;
-                    edit.text_edit = None;
-                    edit.drag = None;
-                }
+                // 初始帧取自选区纯净截图（不含选区边框/标注），避免边框像素干扰滚动位移匹配
+                let frame =
+                    edit.base
+                        .crop(vis.x - edit.origin.0, vis.y - edit.origin.1, vis.w, vis.h);
+                edit.long = Some(LongState {
+                    region: (sx, sy, vis.w, vis.h),
+                    last_frame: frame.clone(),
+                    stitched: frame,
+                });
+                edit.selected = None;
+                edit.tool = Tool::Pointer;
+                edit.text_edit = None;
+                edit.drag = None;
+                edit.frame_resize = None;
                 None
             }
             TbAction::Pin => Some(Action::Pin),
@@ -1530,6 +1594,67 @@ fn force_foreground(hwnd: HWND) {
     }
 }
 
+/// 选区八方向手柄命中检测（覆盖层局部坐标）。
+fn frame_handle_hit(session: &Session, x: i32, y: i32) -> Option<usize> {
+    let Mode::Editing(edit) = &session.mode else {
+        return None;
+    };
+    if edit.long.is_some() || edit.frame_resize.is_some() {
+        return None;
+    }
+    let bounds = Rect::new(0, 0, edit.base.w, edit.base.h);
+    let pts = paint::handle_points(edit.origin.0, edit.origin.1, bounds);
+    for (k, (px, py)) in pts.iter().enumerate() {
+        if (x - px).abs() <= 7 && (y - py).abs() <= 7 {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// 根据拖拽的手柄计算新的选区矩形（限制在屏幕内并保证最小 4px）。
+fn resize_rect(orig: Rect, handle: usize, x: i32, y: i32, sw: i32, sh: i32) -> Rect {
+    const MIN: i32 = 4;
+    let px = x.clamp(0, sw);
+    let py = y.clamp(0, sh);
+    let mut l = orig.x;
+    let mut t = orig.y;
+    let mut r = orig.right();
+    let mut b = orig.bottom();
+    match handle {
+        0 => {
+            l = px.clamp(0, r - MIN);
+            t = py.clamp(0, b - MIN);
+        }
+        1 => {
+            t = py.clamp(0, b - MIN);
+        }
+        2 => {
+            r = px.clamp(l + MIN, sw);
+            t = py.clamp(0, b - MIN);
+        }
+        3 => {
+            r = px.clamp(l + MIN, sw);
+        }
+        4 => {
+            r = px.clamp(l + MIN, sw);
+            b = py.clamp(t + MIN, sh);
+        }
+        5 => {
+            b = py.clamp(t + MIN, sh);
+        }
+        6 => {
+            l = px.clamp(0, r - MIN);
+            b = py.clamp(t + MIN, sh);
+        }
+        7 => {
+            l = px.clamp(0, r - MIN);
+        }
+        _ => {}
+    }
+    Rect::from_ltrb(l, t, r, b)
+}
+
 fn update_cursor_shape(session: &Session) {
     let (x, y) = session.cursor;
     let hand = if session.dialog.is_some() {
@@ -1552,8 +1677,26 @@ fn update_cursor_shape(session: &Session) {
     } else {
         false
     };
+    let frame_handle = if hand || session.dialog.is_some() {
+        None
+    } else {
+        match &session.mode {
+            Mode::Editing(e) if e.long.is_none() => match e.frame_resize {
+                Some(fr) => Some(fr.handle),
+                None => frame_handle_hit(session, x, y),
+            },
+            _ => None,
+        }
+    };
     let id = if hand {
         IDC_HAND
+    } else if let Some(h) = frame_handle {
+        match h {
+            0 | 4 => IDC_SIZENWSE,
+            2 | 6 => IDC_SIZENESW,
+            1 | 5 => IDC_SIZENS,
+            _ => IDC_SIZEWE,
+        }
     } else {
         match &session.mode {
             Mode::Hover | Mode::Dragging { .. } => IDC_CROSS,
@@ -2040,6 +2183,10 @@ pub(crate) struct Engine {
     shutting_down: bool,
     /// 右键退出进行中：等到右键抬起再关闭，并吞掉本次右键避免传递给下层窗口。
     right_exit: bool,
+    /// 长截图模式窗口透明区域缓存（选区与预览面板几何），变化时重建窗口区域。
+    long_rgn_key: Option<(i32, i32, i32, i32, i32, i32, i32, i32)>,
+    /// 长截图滚动轮询定时器是否已启动。
+    long_poll_on: bool,
 }
 
 impl Engine {
@@ -2057,6 +2204,8 @@ impl Engine {
             accent,
             shutting_down: false,
             right_exit: false,
+            long_rgn_key: None,
+            long_poll_on: false,
         }
     }
 
@@ -2080,19 +2229,17 @@ impl Engine {
         }
         self.accent = self.shared.accent();
         let screen = virtual_screen();
-        let Some(shot) = capture_virtual_screen() else {
+        // 直接抓屏到 DIB，随后只做一次图像拷贝与暗化，减少进入截图模式的延迟
+        let Some(shot_dib) = capture_region_dib(screen.x, screen.y, screen.w, screen.h) else {
             eprintln!("[WanxTools] 截图工具：抓取屏幕失败");
             return;
         };
-        let Some(shot_dib) = Dib::from_image(&shot) else {
-            return;
-        };
-        // 暗化副本：按配置的遮罩透明度保留对应比例的原始亮度（默认 60%），直接在 DIB 上处理避免额外拷贝
-        let Some(mut dim_dib) = Dib::from_image(&shot) else {
+        let shot = shot_dib.to_image();
+        let Some(mut dim_dib) = Dib::new_uninit(screen.w, screen.h) else {
             return;
         };
         dim_pixels(&mut dim_dib, &shot, settings.mask_transparency);
-        let Some(back) = Dib::new(screen.w, screen.h) else {
+        let Some(back) = Dib::new_uninit(screen.w, screen.h) else {
             return;
         };
         let mut cursor = (screen.w / 2, screen.h / 2);
@@ -2168,13 +2315,10 @@ impl Engine {
                 screen.h,
                 SWP_SHOWWINDOW,
             );
-            // 分层窗口：长截图抓取时可临时把整层透明度调为 0 以抓取下方窗口内容
+            // 分层窗口：长截图模式通过切换颜色键/透明区域实现无遮罩显示
             SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         }
         force_foreground(hwnd);
-        unsafe {
-            SetTimer(self.ctrl, T_ANIM, 40, None);
-        }
         invalidate(hwnd);
         crate::engine_log(format!(
             "capture started screen={}x{} at ({},{})",
@@ -2185,11 +2329,12 @@ impl Engine {
     fn close_overlay(&mut self) {
         self.right_exit = false;
         unsafe {
-            KillTimer(self.ctrl, T_ANIM);
-            KillTimer(self.ctrl, T_LONG);
+            KillTimer(self.ctrl, T_LONG_POLL);
             KillTimer(self.ctrl, T_FLASH);
             ReleaseCapture();
         }
+        self.long_poll_on = false;
+        self.long_rgn_key = None;
         if !self.overlay.is_null() {
             unsafe {
                 DestroyWindow(self.overlay);
@@ -2342,18 +2487,8 @@ impl Engine {
 
     fn on_timer(&mut self, id: usize) {
         match id {
-            T_ANIM => {
-                if let Some(s) = self.session.as_ref() {
-                    if matches!(s.mode, Mode::Hover) && !self.overlay.is_null() {
-                        invalidate(self.overlay);
-                    }
-                }
-            }
-            T_LONG => {
-                unsafe {
-                    KillTimer(self.ctrl, T_LONG);
-                }
-                self.do_long_stitch();
+            T_LONG_POLL => {
+                self.poll_long_stitch();
             }
             T_FLASH => {
                 unsafe {
@@ -2474,7 +2609,9 @@ impl Engine {
                 };
                 if act.is_none() {
                     if let Some(s) = self.session.as_ref() {
-                        if matches!(s.mode, Mode::Dragging { .. }) {
+                        let capture = matches!(s.mode, Mode::Dragging { .. })
+                            || matches!(&s.mode, Mode::Editing(e) if e.frame_resize.is_some());
+                        if capture {
                             unsafe {
                                 SetCapture(hwnd);
                             }
@@ -2539,16 +2676,11 @@ impl Engine {
             WM_CONTEXTMENU => 0,
             WM_MOUSEWHEEL => {
                 let delta = ((wp >> 16) & 0xffff) as i16 as i32;
-                let (schedule, act) = if let Some(s) = self.session.as_mut() {
+                let act = if let Some(s) = self.session.as_mut() {
                     s.on_wheel(delta)
                 } else {
-                    (false, None)
+                    None
                 };
-                if schedule {
-                    unsafe {
-                        SetTimer(self.ctrl, T_LONG, 220, None);
-                    }
-                }
                 if act.is_some() {
                     invalidate(hwnd);
                 }
@@ -2606,6 +2738,7 @@ impl Engine {
     }
 
     fn paint_overlay(&mut self, hwnd: HWND) {
+        self.sync_long_region(hwnd);
         // 绘制过程中产生的持久化动作（如绘制样式变更）在绘制前统一落盘并生效
         if let Some(act) = self.session.as_mut().and_then(|s| s.pending_action.take()) {
             self.handle_action(act);
@@ -4315,42 +4448,95 @@ impl Engine {
         }
     }
 
-    fn do_long_stitch(&mut self) {
+    /// 同步长截图模式的窗口透明区域：仅保留选区外框与预览面板可见/可交互，
+    /// 其余区域透明（直接显示并滚动下方窗口），避免抓取时隐藏整层造成闪烁。
+    fn sync_long_region(&mut self, hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        let desired = match self.session.as_ref() {
+            Some(s) => match &s.mode {
+                Mode::Editing(edit) if edit.long.is_some() => {
+                    let sel = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
+                    let (panel, _, _, _) = paint::long_preview_layout(s.screen.w, s.screen.h, sel);
+                    Some((
+                        sel.x, sel.y, sel.w, sel.h, panel.x, panel.y, panel.w, panel.h,
+                    ))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        if desired == self.long_rgn_key {
+            return;
+        }
+        unsafe {
+            if let Some((sx, sy, sw_, sh_, px, py, pw, ph)) = desired {
+                let bw = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.settings.border_width.clamp(1, 8) as i32)
+                    .unwrap_or(2);
+                let outer = CreateRectRgn(sx - bw, sy - bw, sx + sw_ + bw, sy + sh_ + bw);
+                let inner = CreateRectRgn(sx, sy, sx + sw_, sy + sh_);
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                CombineRgn(rgn, outer, inner, RGN_DIFF);
+                DeleteObject(outer);
+                DeleteObject(inner);
+                let panel_rgn = CreateRoundRectRgn(px, py, px + pw + 1, py + ph + 6, 24, 24);
+                CombineRgn(rgn, rgn, panel_rgn, RGN_OR);
+                DeleteObject(panel_rgn);
+                SetWindowRgn(hwnd, rgn, 0);
+                if !self.long_poll_on {
+                    SetTimer(self.ctrl, T_LONG_POLL, 80, None);
+                    self.long_poll_on = true;
+                }
+            } else {
+                SetWindowRgn(hwnd, ptr::null_mut(), 0);
+                if self.long_poll_on {
+                    KillTimer(self.ctrl, T_LONG_POLL);
+                    self.long_poll_on = false;
+                }
+            }
+        }
+        self.long_rgn_key = desired;
+    }
+
+    /// 长截图模式轮询：抓取选区实时画面，滚动后检测位移并追加拼接。
+    /// 不再临时隐藏覆盖层，选区内部透明直接透出下方窗口，滚动画面平滑无闪烁。
+    fn poll_long_stitch(&mut self) {
         let overlay = self.overlay;
         let Some(s) = self.session.as_mut() else {
             return;
         };
-        let Some(edit) = s.editing_mut() else {
+        let Mode::Editing(edit) = &mut s.mode else {
             return;
         };
         let Some(long) = edit.long.as_mut() else {
             return;
         };
-        let (sx, sy, w, h) = long.region;
-        // 覆盖层是分层窗口：抓取前临时把整层透明度设为 0 并等待桌面合成，避免截到覆盖层自己的旧画面
-        let next = if !overlay.is_null() {
-            unsafe {
-                SetLayeredWindowAttributes(overlay, 0, 0, LWA_ALPHA);
-                DwmFlush();
-            }
-            let frame = capture_region(sx, sy, w, h);
-            unsafe {
-                SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
-            }
-            frame
-        } else {
-            capture_region(sx, sy, w, h)
-        };
-        if let Some(next) = next {
-            if let Some(dy) =
-                crate::stitch::stitch_append(&mut long.stitched, &long.last_frame, &next)
-            {
-                if dy > 0 {
-                    long.last_frame = next;
-                }
-            }
+        let LongState {
+            region,
+            last_frame,
+            stitched,
+        } = long;
+        let (sx, sy, w, h) = *region;
+        if w <= 0 || h <= 0 {
+            return;
         }
-        invalidate(overlay);
+        let Some(frame) = capture_region(sx, sy, w, h) else {
+            return;
+        };
+        let changed = match crate::stitch::stitch_append(stitched, last_frame, &frame) {
+            Some(dy) if dy > 0 => {
+                *last_frame = frame;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            invalidate(overlay);
+        }
     }
 
     fn shutdown(&mut self) {
@@ -4360,12 +4546,13 @@ impl Engine {
             // stop_recording(false) 恢复 overlay，随后统一清理
         }
         unsafe {
-            KillTimer(self.ctrl, T_ANIM);
-            KillTimer(self.ctrl, T_LONG);
+            KillTimer(self.ctrl, T_LONG_POLL);
             KillTimer(self.ctrl, T_GIF);
             KillTimer(self.ctrl, T_RECUI);
             KillTimer(self.ctrl, T_FLASH);
         }
+        self.long_poll_on = false;
+        self.long_rgn_key = None;
         if !self.overlay.is_null() {
             unsafe {
                 DestroyWindow(self.overlay);
@@ -4405,11 +4592,12 @@ fn lyor(lp: LPARAM) -> i32 {
 /// 依据遮罩透明度（保留的亮度百分比）从原始截图生成暗化背景。
 fn dim_pixels(dim: &mut Dib, shot: &ImageBuf, transparency: u32) {
     let b = transparency.clamp(20, 100);
+    let lut: [u32; 256] = std::array::from_fn(|i| ((i as u32 * b + 50) / 100).min(255));
     let px = dim.px_mut();
     for (dst, &src) in px.iter_mut().zip(shot.px.iter()) {
-        let r = (((src >> 16) & 0xff) * b + 50) / 100;
-        let g = (((src >> 8) & 0xff) * b + 50) / 100;
-        let bl = ((src & 0xff) * b + 50) / 100;
+        let r = lut[((src >> 16) & 0xff) as usize];
+        let g = lut[((src >> 8) & 0xff) as usize];
+        let bl = lut[(src & 0xff) as usize];
         *dst = 0xFF00_0000 | (r << 16) | (g << 8) | bl;
     }
     dim.flush();
