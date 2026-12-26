@@ -20,7 +20,9 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -39,23 +41,30 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GWL_EXSTYLE,
-    GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, CallNextHookEx,
+    ChildWindowFromPointEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA,
+    LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(uperiod: u32) -> u32;
+    fn timeEndPeriod(uperiod: u32) -> u32;
+}
 
 pub(crate) const OVERLAY_CLASS: &str = "WanxShotOverlay";
 pub(crate) const CTRL_CLASS: &str = "WanxShotEngine";
@@ -85,6 +94,8 @@ const PIN_MENU_SEP_H: i32 = 9;
 const WM_APP_CANCEL_REC: u32 = WM_APP + 0x320;
 
 const T_LONG_POLL: usize = 1;
+/// 长截图滚动检测间隔（毫秒）：约 100Hz，配合低层滚轮钩子逐格转发，避免漏帧。
+const T_LONG_POLL_MS: u32 = 10;
 const T_GIF: usize = 3;
 const T_RECUI: usize = 4;
 const T_FLASH: usize = 5;
@@ -223,6 +234,8 @@ pub(crate) struct LongState {
     pub last_frame: ImageBuf,
     /// 已拼接的长图。
     pub stitched: ImageBuf,
+    /// 是否已用实时画面建立基准帧（进入长截图后的第一帧）。
+    pub baselined: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1061,15 +1074,12 @@ impl Session {
             Mode::Editing(edit) => edit.long.as_ref().map(|l| l.region),
             _ => None,
         };
-        if let Some((sx, sy, w, h)) = long_region {
-            // 长截图模式：透明区域上的滚轮由下方窗口直接接收；落在边框/预览面板上的滚轮转发到选区中心。
+        if long_region.is_some() {
+            // 长截图模式：滚轮统一排队逐格转发，便于逐帧截取拼接（避免快速滚动跳帧）。
             if delta > 0 {
                 return None;
             }
-            let cx = sx + w / 2;
-            let cy = sy + h / 2;
-            let notches = ((-delta) / 120).clamp(1, 8);
-            forward_wheel(cx, cy, -120 * notches);
+            enqueue_long_wheel(((-delta) / 120).clamp(1, 8));
             return None;
         }
         // 绘制设置栏上的滚轮调节：粗细 ±1、透明度 ±5。
@@ -1452,6 +1462,7 @@ impl Session {
                     region: (sx, sy, vis.w, vis.h),
                     last_frame: frame.clone(),
                     stitched: frame,
+                    baselined: false,
                 });
                 edit.selected = None;
                 edit.tool = Tool::Pointer;
@@ -1891,6 +1902,40 @@ fn set_ime_caret(hwnd: HWND, client_x: i32, client_y: i32, screen_x: i32, screen
     }
 }
 
+/// 长截图模式下，覆盖层透明区域内的向下滚轮按格排队、逐格转发，避免快速滚动跳帧漏截。
+static LONG_WHEEL_QUEUE: AtomicI32 = AtomicI32::new(0);
+static LONG_HOOK_L: AtomicI32 = AtomicI32::new(0);
+static LONG_HOOK_T: AtomicI32 = AtomicI32::new(0);
+static LONG_HOOK_R: AtomicI32 = AtomicI32::new(0);
+static LONG_HOOK_B: AtomicI32 = AtomicI32::new(0);
+
+fn enqueue_long_wheel(notches: i32) {
+    if notches <= 0 {
+        return;
+    }
+    let cur = LONG_WHEEL_QUEUE.load(Ordering::Relaxed);
+    let next = cur.saturating_add(notches).min(60);
+    LONG_WHEEL_QUEUE.store(next, Ordering::Relaxed);
+}
+
+unsafe extern "system" fn long_mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && wp as u32 == WM_MOUSEWHEEL {
+        let info = unsafe { &*(lp as *const MSLLHOOKSTRUCT) };
+        if info.pt.x >= LONG_HOOK_L.load(Ordering::Relaxed)
+            && info.pt.x < LONG_HOOK_R.load(Ordering::Relaxed)
+            && info.pt.y >= LONG_HOOK_T.load(Ordering::Relaxed)
+            && info.pt.y < LONG_HOOK_B.load(Ordering::Relaxed)
+        {
+            let delta = (((info.mouseData >> 16) & 0xffff) as i16) as i32;
+            if delta < 0 {
+                enqueue_long_wheel(((-delta) / 120).clamp(1, 8));
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wp, lp) }
+}
+
 fn forward_wheel(sx: i32, sy: i32, delta: i32) {
     if let Some(target) = find_target_at(sx, sy) {
         let wp = ((delta as i32 & 0xffff) as usize) << 16;
@@ -2170,6 +2215,14 @@ pub(crate) struct Engine {
     long_rgn_key: Option<(i32, i32, i32, i32, i32, i32, i32, i32)>,
     /// 长截图滚动轮询定时器是否已启动。
     long_poll_on: bool,
+    /// 长截图低层鼠标滚轮钩子。
+    long_hook: HHOOK,
+    /// 是否已提升系统定时器精度（长截图期间）。
+    long_highres: bool,
+    /// 已转发一格滚轮、正在等待目标窗口滚动结果。
+    long_inflight: bool,
+    /// 最近一次转发滚轮的时间戳（毫秒）。
+    long_inflight_at: u64,
 }
 
 impl Engine {
@@ -2189,6 +2242,10 @@ impl Engine {
             right_exit: false,
             long_rgn_key: None,
             long_poll_on: false,
+            long_hook: ptr::null_mut(),
+            long_highres: false,
+            long_inflight: false,
+            long_inflight_at: 0,
         }
     }
 
@@ -2316,6 +2373,7 @@ impl Engine {
             KillTimer(self.ctrl, T_FLASH);
             ReleaseCapture();
         }
+        self.stop_long_hook();
         self.long_poll_on = false;
         self.long_rgn_key = None;
         if !self.overlay.is_null() {
@@ -2346,6 +2404,7 @@ impl Engine {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
         }
+        self.update_long_hook();
         force_foreground(self.overlay);
         invalidate(self.overlay);
     }
@@ -2471,7 +2530,7 @@ impl Engine {
     fn on_timer(&mut self, id: usize) {
         match id {
             T_LONG_POLL => {
-                self.poll_long_stitch();
+                let _ = self.step_long_scroll();
             }
             T_FLASH => {
                 unsafe {
@@ -3880,6 +3939,14 @@ impl Engine {
     }
 
     fn do_download(&mut self) {
+        // 长截图：保存前先同步抓取一次当前画面，确保滚动最后一帧不会因轮询间隔被漏掉
+        let in_long = self
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(&s.mode, Mode::Editing(edit) if edit.long.is_some()));
+        if in_long {
+            self.settle_long_stitch();
+        }
         let Some(img) = self.current_image() else {
             return;
         };
@@ -3905,6 +3972,7 @@ impl Engine {
                 ShowWindow(self.overlay, SW_HIDE);
             }
         }
+        self.update_long_hook();
         let ctrl = self.ctrl as isize;
         std::thread::spawn(move || {
             let res = picker::pick_folder(ptr::null_mut());
@@ -4437,6 +4505,7 @@ impl Engine {
         if hwnd.is_null() {
             return;
         }
+        self.update_long_hook();
         let desired = match self.session.as_ref() {
             Some(s) => match &s.mode {
                 Mode::Editing(edit) if edit.long.is_some() => {
@@ -4471,7 +4540,7 @@ impl Engine {
                 DeleteObject(panel_rgn);
                 SetWindowRgn(hwnd, rgn, 0);
                 if !self.long_poll_on {
-                    SetTimer(self.ctrl, T_LONG_POLL, 80, None);
+                    SetTimer(self.ctrl, T_LONG_POLL, T_LONG_POLL_MS, None);
                     self.long_poll_on = true;
                 }
             } else {
@@ -4487,30 +4556,41 @@ impl Engine {
 
     /// 长截图模式轮询：抓取选区实时画面，滚动后检测位移并追加拼接。
     /// 不再临时隐藏覆盖层，选区内部透明直接透出下方窗口，滚动画面平滑无闪烁。
-    fn poll_long_stitch(&mut self) {
+    /// 返回是否成功追加了新内容。
+    fn poll_long_stitch(&mut self) -> bool {
         let overlay = self.overlay;
         let Some(s) = self.session.as_mut() else {
-            return;
+            return false;
         };
         let Mode::Editing(edit) = &mut s.mode else {
-            return;
+            return false;
         };
         let Some(long) = edit.long.as_mut() else {
-            return;
+            return false;
         };
         let LongState {
             region,
             last_frame,
             stitched,
+            baselined,
         } = long;
         let (sx, sy, w, h) = *region;
         if w <= 0 || h <= 0 {
-            return;
+            return false;
         }
         let Some(frame) = capture_region(sx, sy, w, h) else {
-            return;
+            return false;
         };
-        let changed = match crate::stitch::stitch_append(stitched, last_frame, &frame) {
+        // 第一帧用实际抓取画面建立基准，避免进入长截图时窗口激活状态/高亮变化被误判为滚动
+        if !*baselined {
+            *baselined = true;
+            *last_frame = frame.clone();
+            *stitched = frame;
+            invalidate(overlay);
+            return false;
+        }
+        let res = crate::stitch::stitch_append(stitched, last_frame, &frame);
+        let changed = match res {
             Some(dy) if dy > 0 => {
                 *last_frame = frame;
                 true
@@ -4520,6 +4600,114 @@ impl Engine {
         if changed {
             invalidate(overlay);
         }
+        changed
+    }
+
+    /// 停止长截图滚轮钩子并恢复系统定时器精度。
+    fn stop_long_hook(&mut self) {
+        if !self.long_hook.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.long_hook);
+            }
+            self.long_hook = ptr::null_mut();
+        }
+        if self.long_highres {
+            unsafe {
+                timeEndPeriod(1);
+            }
+            self.long_highres = false;
+        }
+        LONG_WHEEL_QUEUE.store(0, Ordering::Relaxed);
+        self.long_inflight = false;
+        LONG_HOOK_L.store(0, Ordering::Relaxed);
+        LONG_HOOK_T.store(0, Ordering::Relaxed);
+        LONG_HOOK_R.store(0, Ordering::Relaxed);
+        LONG_HOOK_B.store(0, Ordering::Relaxed);
+    }
+
+    /// 根据当前状态启用/停用长截图滚轮钩子，并把拦截区域同步为选区屏幕坐标。
+    fn update_long_hook(&mut self) {
+        let region = match self.session.as_ref() {
+            Some(s) if !s.picking => match &s.mode {
+                Mode::Editing(edit) => edit.long.as_ref().map(|l| l.region),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((sx, sy, w, h)) = region else {
+            self.stop_long_hook();
+            return;
+        };
+        if w <= 0 || h <= 0 {
+            self.stop_long_hook();
+            return;
+        }
+        LONG_HOOK_L.store(sx, Ordering::Relaxed);
+        LONG_HOOK_T.store(sy, Ordering::Relaxed);
+        LONG_HOOK_R.store(sx + w, Ordering::Relaxed);
+        LONG_HOOK_B.store(sy + h, Ordering::Relaxed);
+        if self.long_hook.is_null() {
+            let hmod = unsafe { GetModuleHandleW(ptr::null()) };
+            let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(long_mouse_hook), hmod, 0) };
+            self.long_hook = hook;
+        }
+        if !self.long_highres {
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            self.long_highres = true;
+        }
+    }
+
+    /// 完成长截图前等待滚动稳定：按队列逐格转发剩余滚轮并持续抓取，
+    /// 直到所有排队滚动都完成拼接且画面不再变化（最多约 2.5s），确保最后一屏不漏截。
+    fn settle_long_stitch(&mut self) {
+        let start = Instant::now();
+        let mut idle = 0;
+        while start.elapsed() < Duration::from_millis(2500) {
+            let changed = self.step_long_scroll();
+            let pending = LONG_WHEEL_QUEUE.load(Ordering::Relaxed);
+            if pending == 0 && !self.long_inflight && !changed {
+                idle += 1;
+                if idle >= 2 {
+                    break;
+                }
+            } else {
+                idle = 0;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    /// 长截图滚动步进：抓取并拼接当前选区画面，同时把排队的滚轮按格转发给目标窗口，
+    /// 上一格滚动被画面捕获后才转发下一格，避免快速滚轮造成大跳帧漏截。
+    fn step_long_scroll(&mut self) -> bool {
+        let changed = self.poll_long_stitch();
+        let now = now_ms();
+        if changed {
+            self.long_inflight = false;
+        }
+        if self.long_inflight && now.saturating_sub(self.long_inflight_at) > 400 {
+            // 目标窗口长时间未响应这次滚动（通常已滚到底部）：丢弃剩余排队滚动
+            LONG_WHEEL_QUEUE.store(0, Ordering::Relaxed);
+            self.long_inflight = false;
+        }
+        let pending = LONG_WHEEL_QUEUE.load(Ordering::Relaxed);
+        if pending > 0 && !self.long_inflight {
+            let region = self.session.as_ref().and_then(|s| match &s.mode {
+                Mode::Editing(edit) => edit.long.as_ref().map(|l| l.region),
+                _ => None,
+            });
+            if let Some((sx, sy, w, h)) = region {
+                if w > 0 && h > 0 {
+                    forward_wheel(sx + w / 2, sy + h / 2, -120);
+                    LONG_WHEEL_QUEUE.fetch_sub(1, Ordering::Relaxed);
+                    self.long_inflight = true;
+                    self.long_inflight_at = now;
+                }
+            }
+        }
+        changed
     }
 
     fn shutdown(&mut self) {
@@ -4534,6 +4722,7 @@ impl Engine {
             KillTimer(self.ctrl, T_RECUI);
             KillTimer(self.ctrl, T_FLASH);
         }
+        self.stop_long_hook();
         self.long_poll_on = false;
         self.long_rgn_key = None;
         if !self.overlay.is_null() {

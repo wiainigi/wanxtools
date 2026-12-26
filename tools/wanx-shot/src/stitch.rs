@@ -23,7 +23,8 @@ pub fn find_scroll_offset(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
     // 采样步长：宽度方向最多约 160 个采样点，高度方向逐行（滚动位移需按行精确）。
     let step_x = (w / 160).max(1);
     let step_y = (h / 240).max(1);
-    let min_overlap = 16.min(h / 2);
+    let min_overlap = 8.min(h / 2);
+    let max_dy = h - min_overlap;
 
     let row_cost = |dy: i32, sx: i32, sy: i32| -> f32 {
         let overlap = h - dy;
@@ -57,17 +58,15 @@ pub fn find_scroll_offset(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
         }
     };
 
-    // 先判断是否完全未滚动（画面几乎一致时不做位移搜索，避免重复纹理误判）。
+    // dy=0 的精确成本作为静止基准。不再用宽松阈值提前判定“未滚动”：
+    // 内容稀疏或行重复时画面滚动后的平均像素差也可能很小，提前返回会让拼接彻底停住。
     let base_cost = row_cost(0, step_x, step_y);
-    if base_cost < 1.0 {
-        return Some(0);
-    }
-    // 两阶段搜索：先粗采样（少量行 + 少量列）筛出候选位移，再对候选做精确校验。
+
+    // 粗筛：把 dy=0 纳入候选，静态或近似静态画面（光标闪烁、高亮变化）会自然选中 0。
     let coarse_x = (w / 48).max(step_x);
     let coarse_y = (h / 40).max(1);
-    let max_dy = h - min_overlap;
-    let mut cands: Vec<(f32, i32)> = Vec::new();
-    let mut dy = 1;
+    let mut cands: Vec<(f32, i32)> = Vec::with_capacity((max_dy + 1) as usize);
+    let mut dy = 0;
     while dy <= max_dy {
         let cost = row_cost(dy, coarse_x, coarse_y);
         if cost.is_finite() {
@@ -79,37 +78,35 @@ pub fn find_scroll_offset(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
         return None;
     }
     cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut best_dy = -1;
-    let mut best_cost = f32::MAX;
-    // 取粗筛前 6 个候选做精确成本校验。
-    for &(_, cdy) in cands.iter().take(6) {
-        let cost = row_cost(cdy, step_x, step_y);
-        if cost < best_cost {
-            best_cost = cost;
-            best_dy = cdy;
-        }
-        if best_cost < 0.5 {
+
+    let mut best_dy = 0;
+    let mut best_cost = base_cost;
+    let mut checked = 0;
+    for &(_, cdy) in cands.iter() {
+        if checked >= 8 {
             break;
         }
-    }
-    // 逐行精确校验最优候选附近 ±1（粗采样可能落在相邻行上）。
-    if best_dy > 0 {
-        for d in [best_dy - 1, best_dy + 1] {
-            if d > 0 && d <= max_dy {
-                let cost = row_cost(d, step_x, step_y);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_dy = d;
-                }
+        checked += 1;
+        for d in [cdy - 1, cdy, cdy + 1] {
+            if d <= 0 || d > max_dy {
+                continue;
             }
+            let cost = row_cost(d, step_x, step_y);
+            if cost < best_cost {
+                best_cost = cost;
+                best_dy = d;
+            }
+        }
+        if best_dy > 0 && best_cost < 0.25 {
+            break;
         }
     }
     // 平均每通道误差阈值：过高说明没有真实重叠（滚动动画中或内容变化过大）；
     // 同时要求明显优于未滚动时的误差，避免正文行重复造成误判。
-    if best_dy > 0 && best_cost < 4.0 && best_cost * 2.0 < base_cost {
+    if best_dy > 0 && best_cost < 2.0 && best_cost * 2.0 < base_cost {
         Some(best_dy)
     } else {
-        None
+        Some(0)
     }
 }
 
@@ -169,5 +166,55 @@ mod tests {
         assert_eq!(dy, Some(25));
         assert_eq!(stitched.h, 85);
         assert_eq!(stitched.get(5, 70), page(25, 80, 60).get(5, 60 - 25 + 10));
+    }
+
+    /// 生成模拟编辑器页面：每 25px 一行，正文纹理完全重复，仅行号区域随行号变化。
+    fn repeated_lines(top_line: i32, w: i32, h: i32) -> ImageBuf {
+        let mut img = ImageBuf::new(w, h);
+        for y in 0..h {
+            let line = top_line + y / 25;
+            let row = y % 25;
+            for x in 0..w {
+                let mut v = 0u32;
+                // 正文：每行完全相同的稀疏文字纹理
+                if (8..=16).contains(&row) && x > 40 && x < w - 20 && ((x / 3) + (row / 3)) % 2 == 0
+                {
+                    v = 205;
+                }
+                // 行号区域：随行号变化
+                if (6..=17).contains(&row) && x >= 12 && x < 28 {
+                    let bit = (line as u32)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_shr(((x - 12) / 4) as u32)
+                        & 1;
+                    v = 70 + bit * 150;
+                }
+                img.set(x, y, rgb((v << 16) | (v << 8) | v));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn detects_scroll_on_repetitive_lines() {
+        let prev = repeated_lines(1, 400, 320);
+        let next = repeated_lines(4, 400, 320);
+        assert_eq!(find_scroll_offset(&prev, &next), Some(75));
+        assert_eq!(find_scroll_offset(&prev, &prev), Some(0));
+    }
+
+    #[test]
+    fn ignores_small_static_change() {
+        let prev = repeated_lines(1, 400, 320);
+        let mut next = prev.clone();
+        // 仅一行区域发生变化（类似光标/高亮），不应被误判为滚动
+        for x in 50..350 {
+            let p = next.get(x, 200);
+            let r = ((p >> 16) & 0xff).saturating_add(12).min(255);
+            let g = ((p >> 8) & 0xff).saturating_add(12).min(255);
+            let b = (p & 0xff).saturating_add(12).min(255);
+            next.set(x, 200, rgb((r << 16) | (g << 8) | b));
+        }
+        assert_eq!(find_scroll_offset(&prev, &next), Some(0));
     }
 }
