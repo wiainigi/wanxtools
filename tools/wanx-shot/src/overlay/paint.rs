@@ -1068,7 +1068,7 @@ fn draw_long_preview(
         hdc,
         panel.x + 12,
         finish.y - 22,
-        "滚轮向下滚动页面，自动拼接",
+        "滚轮滚动自动拼接，完成即保存",
         11,
         COL_TEXT_DIM,
         400,

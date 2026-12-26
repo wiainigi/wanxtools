@@ -690,14 +690,15 @@ impl Session {
             }
             return None;
         }
-        // 长截图模式：完成 / 取消按钮
+        // 长截图模式：不提供绘制工具，仅完成 / 取消按钮；点击完成直接弹出保存
         if matches!(&self.mode, Mode::Editing(e) if e.long.is_some()) {
             let finish = self.long_finish.contains(x, y);
             let cancel = self.long_cancel.contains(x, y);
-            if let Mode::Editing(edit) = &mut self.mode {
-                if finish {
-                    finish_long(edit);
-                } else if cancel {
+            if finish {
+                return Some(Action::Download);
+            }
+            if cancel {
+                if let Mode::Editing(edit) = &mut self.mode {
                     edit.long = None;
                     edit.comp_dirty = true;
                 }
@@ -1199,8 +1200,8 @@ impl Session {
                 // Enter
                 if let Mode::Editing(edit) = &mut self.mode {
                     if edit.long.is_some() {
-                        finish_long(edit);
-                        return None;
+                        // 长截图 Enter：直接保存
+                        return Some(Action::Download);
                     }
                     if edit.drag.is_some() {
                         return None;
@@ -1523,24 +1524,6 @@ fn hit_object(edit: &Edit, x: i32, y: i32, tol: i32) -> Option<usize> {
         }
     }
     None
-}
-
-/// 完成长截图：用拼接结果替换当前编辑图像。
-pub(crate) fn finish_long(edit: &mut Edit) {
-    let Some(long) = edit.long.take() else {
-        return;
-    };
-    if long.stitched.h > 0 && long.stitched.w > 0 {
-        edit.base = long.stitched;
-    }
-    edit.objects.clear();
-    edit.comp = None;
-    edit.comp_dirty = true;
-    edit.tool = Tool::Pointer;
-    edit.selected = None;
-    edit.text_edit = None;
-    edit.drag = None;
-    edit.next_number = 1;
 }
 
 #[derive(Debug, Clone, PartialEq)]
