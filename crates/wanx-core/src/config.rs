@@ -147,6 +147,15 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         default_enabled: true,
         cache_dir: "wanx-mouse",
     },
+    ToolMeta {
+        id: "stats_tool",
+        name: "统计工具",
+        group: "工具设置",
+        description: "统计鼠标点击、滚轮与键盘按键的使用情况",
+        default_shortcut: None,
+        default_enabled: true,
+        cache_dir: "wanx-stats",
+    },
 ];
 
 pub fn tool_meta(id: &str) -> Option<&'static ToolMeta> {

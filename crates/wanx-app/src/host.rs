@@ -9,6 +9,7 @@ use wanx_launcher::{
     LaunchHistoryEntry, LauncherCommand, LauncherSettings, LauncherView, QuickLaunchItem,
 };
 use wanx_mouse::MouseSettings;
+use wanx_stats::{StatsService, StatsSettings, StatsSnapshot};
 use wanx_ui::{Palette, win32};
 
 pub const SETTINGS_WIDTH: f32 = 1040.0;
@@ -30,6 +31,8 @@ pub struct HostWindows {
     repaint_dirty: Arc<AtomicBool>,
     /// 已挂载的鼠标工具服务；None 表示未启用或挂载失败。
     pub mouse_service: Arc<Mutex<Option<wanx_mouse::MouseService>>>,
+    /// 已挂载的统计工具服务；None 表示未启用或挂载失败。
+    pub stats_service: Arc<Mutex<Option<StatsService>>>,
 }
 
 impl HostWindows {
@@ -107,6 +110,10 @@ pub enum HostEvent {
     /// 鼠标工具配置变化：运行时更新已挂载的滚轮手势开关。
     SyncMouse {
         settings: MouseSettings,
+    },
+    /// 统计工具配置变化：运行时更新已挂载的鼠标 / 键盘统计开关。
+    SyncStats {
+        settings: StatsSettings,
     },
 }
 
@@ -471,6 +478,69 @@ pub fn sync_mouse(windows: &HostWindows, settings: MouseSettings) {
     if let Ok(guard) = windows.mouse_service.lock() {
         if let Some(service) = guard.as_ref() {
             service.update(settings);
+        }
+    }
+}
+
+/// 挂载统计工具：安装全局键盘 / 鼠标统计钩子并启动落盘线程。已挂载时忽略重复请求。
+pub fn mount_stats(windows: &HostWindows, settings: StatsSettings) {
+    let Ok(mut guard) = windows.stats_service.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    match StatsService::start(settings) {
+        Ok(service) => *guard = Some(service),
+        Err(e) => eprintln!("[WanxTools] 统计工具启动失败：{e}"),
+    }
+}
+
+/// 卸载统计工具：停止钩子、汇总并落盘。
+pub fn unmount_stats(windows: &HostWindows) {
+    if let Ok(mut guard) = windows.stats_service.lock() {
+        let service = guard.take();
+        drop(guard);
+        drop(service);
+    }
+}
+
+/// 统计工具开关变化：更新已挂载服务的计数开关；未挂载时不处理。
+pub fn sync_stats(windows: &HostWindows, settings: StatsSettings) {
+    if let Ok(guard) = windows.stats_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.update(settings);
+        }
+    }
+}
+
+/// 立即汇总并落盘统计数据（进程退出前调用）。
+pub fn flush_stats(windows: &HostWindows) {
+    if let Ok(guard) = windows.stats_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.flush_now();
+        }
+    }
+}
+
+/// 读取统计工具的实时内存快照；未挂载时返回 None。
+pub fn stats_snapshot(windows: &HostWindows) -> Option<StatsSnapshot> {
+    let guard = windows.stats_service.lock().ok()?;
+    guard.as_ref().map(StatsService::snapshot)
+}
+
+/// 统计快照有新计数时通知设置界面（仅统计页可见时重绘）。
+pub fn notify_stats_changed(windows: &HostWindows, cx: &mut App) {
+    let settings_visible = windows
+        .settings_hwnd()
+        .map(|h| win32::is_visible(h as *mut core::ffi::c_void))
+        .unwrap_or(false);
+    if !settings_visible {
+        return;
+    }
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view, _window, cx| view.on_stats_changed(cx));
         }
     }
 }

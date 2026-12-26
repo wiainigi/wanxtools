@@ -4871,6 +4871,7 @@ dependencies = [
  "wanx-hotkey",
  "wanx-launcher",
  "wanx-mouse",
+ "wanx-stats",
  "wanx-ui",
  "windows-sys 0.61.2",
 ]
@@ -4912,6 +4913,16 @@ dependencies = [
  "serde_json",
  "windows 0.61.3",
  "windows-numerics 0.2.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "wanx-stats"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wanx-core",
  "windows-sys 0.61.2",
 ]
 

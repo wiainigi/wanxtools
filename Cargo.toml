@@ -7,6 +7,7 @@ members = [
     "crates/wanx-app",
     "tools/wanx-launcher",
     "tools/wanx-mouse",
+    "tools/wanx-stats",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ wanx-hotkey = { path = "crates/wanx-hotkey" }
 wanx-ui = { path = "crates/wanx-ui" }
 wanx-launcher = { path = "tools/wanx-launcher" }
 wanx-mouse = { path = "tools/wanx-mouse" }
+wanx-stats = { path = "tools/wanx-stats" }
 
 [profile.dev]
 debug = "line-tables-only"

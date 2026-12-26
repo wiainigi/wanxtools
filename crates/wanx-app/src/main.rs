@@ -183,6 +183,11 @@ fn main() {
             mouse_settings.theme_accent = format!("{:06x}", palette.accent);
             host::mount_mouse(&windows, mouse_settings);
         }
+        if config.is_enabled(wanx_stats::TOOL_ID) {
+            let stats_settings =
+                wanx_stats::StatsSettings::from_value(&config.tool(wanx_stats::TOOL_ID).settings);
+            host::mount_stats(&windows, stats_settings);
+        }
 
         // ── 登记窗口句柄并应用初始显隐 ──
         let win_init = windows.clone();
@@ -237,7 +242,8 @@ fn main() {
                     || !batch.is_empty()
                     || win_loop.repaint_pending()
                     || wanx_launcher::file_work_pending()
-                    || wanx_launcher::icons_dirty_pending();
+                    || wanx_launcher::icons_dirty_pending()
+                    || wanx_stats::changed_pending();
                 if !need_update {
                     continue;
                 }
@@ -267,6 +273,7 @@ fn main() {
                                 }
                                 LauncherCommand::QuitApp => {
                                     saver.flush();
+                                    host::flush_stats(&win_loop);
                                     tray::shutdown();
                                     std::process::exit(0);
                                 }
@@ -321,6 +328,7 @@ fn main() {
                             }
                             HostEvent::TrayQuit => {
                                 saver.flush();
+                                host::flush_stats(&win_loop);
                                 tray::shutdown();
                                 std::process::exit(0);
                             }
@@ -328,12 +336,18 @@ fn main() {
                             HostEvent::SyncMouse { settings } => {
                                 host::sync_mouse(&win_loop, settings);
                             }
+                            HostEvent::SyncStats { settings } => {
+                                host::sync_stats(&win_loop, settings);
+                            }
                         }
                     }
                     host::poll_launcher_files(&win_loop, cx);
                     // 后台图标提取有新结果时通知可见窗口重绘，使已就绪图标及时显示。
                     if wanx_launcher::take_icons_dirty() {
                         host::notify_icons_updated(&win_loop, cx);
+                    }
+                    if wanx_stats::take_changed() {
+                        host::notify_stats_changed(&win_loop, cx);
                     }
                     host::tick_repaint(&win_loop);
                 });

@@ -2,15 +2,16 @@
 //! 全局界面与元素统一使用 8px 圆角；内容超出高度时支持上下滚动。
 
 use crate::host::{
-    HostEvent, HostWindows, hide_settings, mount_launcher, mount_mouse, unmount_launcher,
-    unmount_mouse,
+    HostEvent, HostWindows, hide_settings, mount_launcher, mount_mouse, mount_stats,
+    unmount_launcher, unmount_mouse, unmount_stats,
 };
 use gpui::{
     Animation, AnimationExt, AppContext, Bounds, ClickEvent, Context, Corners, DispatchPhase, Div,
     DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Subscription, Window, WindowControlArea,
-    actions, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Subscription, Window,
+    WindowControlArea, actions, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba,
+    size,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -26,6 +27,10 @@ use wanx_launcher::index::refresh_start_menu_cache;
 use wanx_launcher::{
     CustomCommand, LaunchHistoryEntry, LauncherCommand, LauncherSettings, QuickLaunchItem,
     StartMenuApp,
+};
+use wanx_stats::{
+    ChartRange, MouseDayPoint, StatsSettings, axis_scale, format_axis_value, mouse_series,
+    x_label_indices,
 };
 use wanx_ui::{Palette, RADIUS, TextInput, win32};
 
@@ -283,6 +288,9 @@ pub struct SettingsView {
     start_menu_filter: Entity<TextInput>,
     /// 鼠标工具：排除应用进程名输入框。
     mouse_exclude_input: Entity<TextInput>,
+    /// 统计工具：鼠标历史折线图的显示范围与键盘按键排序方向。
+    stats_range: ChartRange,
+    stats_sort_asc: bool,
     start_menu_apps: Vec<StartMenuApp>,
     start_menu_open: bool,
     opacity_drag: Option<f32>,
@@ -381,6 +389,8 @@ impl SettingsView {
                 quick_target_input,
                 start_menu_filter,
                 mouse_exclude_input,
+                stats_range: ChartRange::Last7Days,
+                stats_sort_asc: false,
                 start_menu_apps: Vec::new(),
                 start_menu_open: false,
                 opacity_drag: None,
@@ -816,6 +826,13 @@ impl SettingsView {
                 unmount_mouse(&self.host);
             }
         }
+        if id == wanx_stats::TOOL_ID {
+            if enabled {
+                mount_stats(&self.host, stats_settings(&self.config));
+            } else {
+                unmount_stats(&self.host);
+            }
+        }
         self.persist(cx);
     }
 
@@ -868,6 +885,50 @@ impl SettingsView {
         self.config.set_tool(wanx_mouse::TOOL_ID, tool);
         self.persist(cx);
         let _ = self.tx.send(HostEvent::SyncMouse { settings: ms });
+    }
+
+    /// 提交统计工具配置：写盘并同步到已挂载服务的计数开关（运行时立即生效）。
+    fn commit_stats(&mut self, ss: StatsSettings, cx: &mut Context<Self>) {
+        let mut tool = self.config.tool(wanx_stats::TOOL_ID);
+        tool.settings = ss.to_value();
+        self.config.set_tool(wanx_stats::TOOL_ID, tool);
+        self.persist(cx);
+        let _ = self.tx.send(HostEvent::SyncStats { settings: ss });
+    }
+
+    /// 切换鼠标 / 键盘统计开关。
+    fn toggle_stats_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        let mut ss = stats_settings(&self.config);
+        match field {
+            "mouse" => ss.mouse_enabled = !ss.mouse_enabled,
+            "keyboard" => ss.keyboard_enabled = !ss.keyboard_enabled,
+            _ => return,
+        }
+        self.commit_stats(ss, cx);
+    }
+
+    /// 切换鼠标历史折线图的显示范围。
+    fn set_stats_range(&mut self, range: ChartRange, cx: &mut Context<Self>) {
+        if self.stats_range != range {
+            self.stats_range = range;
+            cx.notify();
+        }
+    }
+
+    /// 切换键盘按键排序方向（false 从高到低，true 从低到高）。
+    fn set_stats_sort_asc(&mut self, asc: bool, cx: &mut Context<Self>) {
+        if self.stats_sort_asc != asc {
+            self.stats_sort_asc = asc;
+            cx.notify();
+        }
+    }
+
+    /// 统计快照更新：仅当当前停留在统计页时重绘。
+    pub fn on_stats_changed(&mut self, cx: &mut Context<Self>) {
+        if self.menu == format!("tool:{}", wanx_stats::TOOL_ID) {
+            cx.notify();
+            self.repaint();
+        }
     }
 
     /// 切换鼠标工具单项布尔配置并同步到已挂载的钩子 / 叠加层服务。
@@ -1792,6 +1853,8 @@ impl SettingsView {
                 self.render_launcher(cx)
             } else if tool_id == wanx_mouse::TOOL_ID {
                 self.render_mouse(cx)
+            } else if tool_id == wanx_stats::TOOL_ID {
+                self.render_stats(cx)
             } else {
                 div().child("未知工具")
             }
@@ -2363,8 +2426,12 @@ impl SettingsView {
                 .map(|s| render_keycaps(&p, Some(s)))
                 .unwrap_or_else(|| {
                     div().text_size(px(10.)).text_color(rgb(p.faint)).child(
-                        if meta.default_shortcut.is_none() {
+                        if meta.id == wanx_mouse::TOOL_ID {
                             "滚轮手势触发"
+                        } else if meta.id == wanx_stats::TOOL_ID {
+                            "后台自动统计"
+                        } else if meta.default_shortcut.is_none() {
+                            "未设置快捷键"
                         } else {
                             "未设置快捷键"
                         },
@@ -3079,6 +3146,236 @@ impl SettingsView {
             ))
     }
 
+    fn render_stats(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let ss = stats_settings(&self.config);
+        let snapshot = crate::host::stats_snapshot(&self.host)
+            .unwrap_or_else(|| wanx_stats::load_snapshot(&wanx_stats::data_root()));
+        let note = |text: &str| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(text.to_string())
+        };
+
+        // ── 鼠标统计 ──
+        let total = snapshot.mouse.total;
+        let tile = |label: &str, value: u64, color: u32| -> Div {
+            div()
+                .flex_1()
+                .min_w(px(120.))
+                .rounded(px(RADIUS))
+                .bg(rgb(p.panel_2))
+                .border_1()
+                .border_color(rgb(p.border))
+                .px(px(12.))
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().w(px(8.)).h(px(8.)).rounded(px(4.)).bg(rgb(color)))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.muted))
+                                .child(label.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(group_digits(value)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(p.faint))
+                        .child("累计次数"),
+                )
+        };
+        let totals = div()
+            .flex()
+            .gap(px(8.))
+            .child(tile("左键", total.left, STATS_SERIES_COLORS[0]))
+            .child(tile("中键", total.middle, STATS_SERIES_COLORS[1]))
+            .child(tile("右键", total.right, STATS_SERIES_COLORS[2]))
+            .child(tile("滚轮", total.wheel, STATS_SERIES_COLORS[3]));
+
+        let mut range_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for range in ChartRange::ALL {
+            range_row = range_row.child(pill(
+                &format!("stats-range-{}", range.index()),
+                range.label(),
+                self.stats_range == range,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_stats_range(range, cx),
+            ));
+        }
+        let mut legend = div().flex().items_center().flex_wrap().gap(px(14.));
+        for (ix, label) in STATS_SERIES_LABELS.iter().enumerate() {
+            legend = legend.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .h(px(3.))
+                            .rounded(px(1.5))
+                            .bg(rgb(STATS_SERIES_COLORS[ix])),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.text_dim))
+                            .child(label.to_string()),
+                    ),
+            );
+        }
+        let points = mouse_series(
+            &snapshot.mouse,
+            self.stats_range,
+            wanx_stats::chart::today_epoch_day(),
+        );
+        let max_value = points
+            .iter()
+            .flat_map(|pt| pt.counts.as_array())
+            .max()
+            .unwrap_or(0);
+        let (axis_max, tick_step) = axis_scale(max_value);
+        let chart = stats_line_chart(&points, axis_max, tick_step, &p);
+
+        let mouse_card = card(
+            &p,
+            "鼠标统计",
+            "分别记录左键、中键、右键点击次数与滚轮滚动次数；历史按本地日期保存在 data/statistics/mouse",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(toggle_row(
+                    "stats-mouse-enabled",
+                    "统计鼠标",
+                    "记录左键 / 中键 / 右键按下与滚轮滚动次数（不记录鼠标移动轨迹）",
+                    ss.mouse_enabled,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_stats_bool("mouse", cx),
+                ))
+                .child(totals)
+                .child(section_label_small("历史趋势", &p))
+                .child(range_row)
+                .child(legend)
+                .child(chart)
+                .child(note(
+                    "· 鼠标开关关闭后不再累计新事件，已有历史数据保持不变。",
+                )),
+        );
+
+        // ── 键盘统计 ──
+        let kb = &snapshot.keyboard;
+        let keys = kb.sorted_keys(self.stats_sort_asc);
+        let sort_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(pill(
+                "stats-sort-desc",
+                "从高到低",
+                !self.stats_sort_asc,
+                &p,
+                cx,
+                |this, _w, cx| this.set_stats_sort_asc(false, cx),
+            ))
+            .child(pill(
+                "stats-sort-asc",
+                "从低到高",
+                self.stats_sort_asc,
+                &p,
+                cx,
+                |this, _w, cx| this.set_stats_sort_asc(true, cx),
+            ));
+        let keys_body = if keys.is_empty() {
+            empty_hint("暂无按键记录，开启统计键盘后按下任意键即可记录。", &p)
+        } else {
+            let mut grid = div().flex().flex_wrap().gap(px(10.));
+            for (name, count) in keys {
+                grid = grid.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(keycap_chip(&name, &p))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.text_dim))
+                                .child(group_digits(count)),
+                        ),
+                );
+            }
+            grid
+        };
+        let keyboard_card = card(
+            &p,
+            "键盘统计",
+            "分别记录每个按键的使用次数（长按自动重复只计一次）；数据保存在 data/statistics/keyboard",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(toggle_row(
+                    "stats-keyboard-enabled",
+                    "统计键盘",
+                    "记录每个物理按键按下的次数，按键以键帽样式展示",
+                    ss.keyboard_enabled,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_stats_bool("keyboard", cx),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(section_label_small(
+                            &format!(
+                                "按键使用次数（共 {} 次 · {} 个按键）",
+                                group_digits(kb.total),
+                                kb.keys.len()
+                            ),
+                            &p,
+                        ))
+                        .child(sort_row),
+                )
+                .child(keys_body),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("统计工具"),
+            )
+            .child(mouse_card)
+            .child(keyboard_card)
+    }
+
     fn render_launcher(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let ls = &self.ls;
@@ -3591,10 +3888,184 @@ impl Render for SettingsView {
     }
 }
 
+/// 鼠标折线图四个系列（左键 / 中键 / 右键 / 滚轮）的固定配色。
+const STATS_SERIES_COLORS: [u32; 4] = [0x34d399, 0xf97316, 0x3b82f6, 0xa78bfa];
+const STATS_SERIES_LABELS: [&str; 4] = ["左键", "中键", "右键", "滚轮"];
+
+/// 千分位数字格式（如 1,234）。
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 自实现鼠标历史折线图：Y 轴刻度标签 + 纯矢量折线 / 数据点 + X 轴日期标签。
+fn stats_line_chart(points: &[MouseDayPoint], axis_max: u64, tick_step: u64, p: &Palette) -> Div {
+    let n = points.len();
+    let series: Vec<[f32; 4]> = points
+        .iter()
+        .map(|pt| {
+            let a = pt.counts.as_array();
+            [a[0] as f32, a[1] as f32, a[2] as f32, a[3] as f32]
+        })
+        .collect();
+    let axis_f = axis_max.max(1) as f32;
+    let grid_color = mix_color(p.panel_2, p.border_hi, 0.55);
+    let colors = STATS_SERIES_COLORS;
+
+    let canvas_el = canvas(
+        |_b, _w, _cx| {},
+        move |b, _state: (), window, _cx| {
+            let w = f32::from(b.size.width);
+            let h = f32::from(b.size.height);
+            let ox = f32::from(b.origin.x);
+            let oy = f32::from(b.origin.y);
+            let pad_x = 12.0_f32;
+            let pad_y = 8.0_f32;
+            let plot_w = (w - pad_x * 2.0).max(1.0);
+            let plot_h = (h - pad_y * 2.0).max(1.0);
+            // 横向网格线（与左侧 5 个 Y 轴刻度一一对应）。
+            for k in 0..=4 {
+                let frac = k as f32 / 4.0;
+                let y = oy + pad_y + plot_h * frac;
+                let mut line = PathBuilder::stroke(px(1.));
+                line.move_to(point(px(ox + pad_x), px(y)));
+                line.line_to(point(px(ox + w - pad_x), px(y)));
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, rgb(grid_color));
+                }
+            }
+            if n == 0 {
+                return;
+            }
+            let x_at = |i: usize| -> f32 {
+                let tx = if n <= 1 {
+                    0.5
+                } else {
+                    i as f32 / (n - 1) as f32
+                };
+                ox + pad_x + plot_w * tx
+            };
+            for (si, color) in colors.iter().enumerate() {
+                let mut line = PathBuilder::stroke(px(2.));
+                let mut dots: Vec<(f32, f32)> = Vec::with_capacity(n);
+                for (i, values) in series.iter().enumerate() {
+                    let x = x_at(i);
+                    let val = (values[si] / axis_f).clamp(0.0, 1.0);
+                    let y = oy + pad_y + plot_h * (1.0 - val);
+                    if i == 0 {
+                        line.move_to(point(px(x), px(y)));
+                    } else {
+                        line.line_to(point(px(x), px(y)));
+                    }
+                    dots.push((x, y));
+                }
+                if n >= 2 {
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, rgb(*color));
+                    }
+                }
+                // 数据点：短范围显示较大圆点，30 天范围缩小避免拥挤。
+                let radius = if n <= 7 { 3.0 } else { 2.0 };
+                for (cx0, cy0) in dots {
+                    let mut circle = PathBuilder::fill();
+                    let mut pts: Vec<Point<Pixels>> = Vec::with_capacity(12);
+                    for j in 0..12 {
+                        let ang = j as f32 * std::f32::consts::TAU / 12.0;
+                        pts.push(point(
+                            px(cx0 + ang.cos() * radius),
+                            px(cy0 + ang.sin() * radius),
+                        ));
+                    }
+                    circle.add_polygon(&pts, true);
+                    if let Ok(path) = circle.build() {
+                        window.paint_path(path, rgb(*color));
+                    }
+                }
+            }
+        },
+    )
+    .w_full()
+    .h(px(176.));
+
+    let mut y_labels = div()
+        .w(px(42.))
+        .h(px(176.))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .items_end()
+        .py(px(1.))
+        .pr(px(6.))
+        .text_size(px(10.))
+        .text_color(rgb(p.muted));
+    for k in 0..=4 {
+        y_labels = y_labels.child(format_axis_value(tick_step * (4 - k) as u64));
+    }
+
+    let label_indices = x_label_indices(n);
+    let x_el = if label_indices.len() <= 1 {
+        let text = label_indices
+            .first()
+            .map(|&i| points[i].short.clone())
+            .unwrap_or_default();
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .text_size(px(10.))
+            .text_color(rgb(p.muted))
+            .child(text)
+    } else {
+        let mut row = div()
+            .w_full()
+            .flex()
+            .justify_between()
+            .text_size(px(10.))
+            .text_color(rgb(p.muted));
+        for &i in &label_indices {
+            row = row.child(points[i].short.clone());
+        }
+        row
+    };
+
+    div()
+        .w_full()
+        .rounded(px(RADIUS))
+        .bg(rgb(p.panel_2))
+        .border_1()
+        .border_color(rgb(p.border))
+        .px(px(10.))
+        .pt(px(8.))
+        .pb(px(6.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .child(y_labels)
+                .child(div().flex_1().min_w(px(0.)).child(canvas_el)),
+        )
+        .child(div().w_full().pl(px(42.)).pr(px(12.)).child(x_el))
+}
+
 // ───────────────────────────── 通用组件 ─────────────────────────────
 
 fn launcher_settings(config: &Config) -> LauncherSettings {
     LauncherSettings::from_value(&config.tool("quick_launcher").settings)
+}
+
+fn stats_settings(config: &Config) -> wanx_stats::StatsSettings {
+    wanx_stats::StatsSettings::from_value(&config.tool(wanx_stats::TOOL_ID).settings)
 }
 
 fn mouse_settings(config: &Config) -> wanx_mouse::MouseSettings {
@@ -3824,6 +4295,25 @@ fn logo_image() -> Arc<gpui::Image> {
     .clone()
 }
 
+/// 键帽样式的单个按键按钮（快捷键展示与键盘统计共用同一视觉规范）。
+fn keycap_chip(label: &str, p: &Palette) -> Div {
+    div()
+        .px(px(8.))
+        .py(px(4.))
+        .min_w(px(28.))
+        .rounded(px(RADIUS))
+        .bg(rgb(p.panel_2))
+        .border_1()
+        .border_color(rgb(p.border_hi))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(p.text))
+        .child(label.to_string())
+}
+
 fn render_keycaps(p: &Palette, shortcut: Option<&str>) -> Div {
     let parts = keycap_parts(shortcut);
     if parts.is_empty() {
@@ -3837,19 +4327,7 @@ fn render_keycaps(p: &Palette, shortcut: Option<&str>) -> Div {
         if ix > 0 {
             row = row.child(div().text_size(px(10.)).text_color(rgb(p.faint)).child("+"));
         }
-        row = row.child(
-            div()
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(RADIUS))
-                .bg(rgb(p.panel_2))
-                .border_1()
-                .border_color(rgb(p.border_hi))
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(p.text))
-                .child(part.clone()),
-        );
+        row = row.child(keycap_chip(part, p));
     }
     row
 }
