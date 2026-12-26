@@ -55,6 +55,17 @@ pub(crate) const RECBORDER_CLASS: &str = "WanxShotRecBorder";
 pub(crate) const PIN_CLASS: &str = "WanxShotPin";
 pub(crate) const PINMENU_CLASS: &str = "WanxShotPinMenu";
 
+/// 备份根目录：`<运行目录>/data/screenshot`。
+const BACKUP_FEATURE_DIR: &str = "screenshot";
+/// 备份分类（英文名）：截图。
+const BACKUP_CAPTURE_DIR: &str = "capture";
+/// 备份分类（英文名）：钉图（贴图）图片。
+const BACKUP_PIN_DIR: &str = "pin";
+/// 备份分类（英文名）：GIF 录制。
+const BACKUP_GIF_DIR: &str = "gif";
+/// 备份分类（英文名）：视频录制。
+const BACKUP_VIDEO_DIR: &str = "video";
+
 const PIN_TOOLBAR_H: i32 = 50;
 const PIN_TOOLBAR_BAR_W: i32 = 13 * 34 + 12 * 2 + 16;
 const PIN_MENU_W: i32 = 208;
@@ -430,10 +441,12 @@ impl Session {
                 _ => true,
             };
         if keep {
-            edit.selected = Some(index);
+            // 新建文字不显示包围框；仅双击进入编辑时保留点选状态
         } else {
             edit.objects.remove(index);
-            edit.selected = None;
+            if edit.selected == Some(index) {
+                edit.selected = None;
+            }
         }
         edit.comp_dirty = true;
     }
@@ -758,7 +771,7 @@ impl Session {
             return None;
         }
         // 绘制工具：创建对象（保留当前工具，绘制后不自动退出）
-        let (index, drag) = match edit.tool {
+        let (_index, drag) = match edit.tool {
             Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
                 let kind = match edit.tool {
                     Tool::Rect => AnnoKind::Rect {
@@ -805,7 +818,7 @@ impl Session {
                     .push(Anno::with_style(kind, &draw_style, self.accent));
                 let idx = edit.objects.len() - 1;
                 edit.text_edit = Some(idx);
-                edit.selected = Some(idx);
+                edit.selected = None;
                 edit.comp_dirty = true;
                 return None;
             }
@@ -815,14 +828,13 @@ impl Session {
                 let kind = AnnoKind::Number { pos: (ix, iy), n };
                 edit.objects
                     .push(Anno::with_style(kind, &draw_style, self.accent));
-                let idx = edit.objects.len() - 1;
-                edit.selected = Some(idx);
+                edit.selected = None;
                 edit.comp_dirty = true;
                 return None;
             }
             _ => return None,
         };
-        edit.selected = Some(index);
+        edit.selected = None;
         edit.drag = Some(drag);
         edit.comp_dirty = true;
         None
@@ -903,12 +915,13 @@ impl Session {
                             }
                             if remove {
                                 edit.objects.remove(index);
-                                edit.selected = None;
                             }
+                            edit.selected = None;
                             edit.comp_dirty = true;
                         }
                         ObjDrag::Freehand { index } => {
                             let _ = index;
+                            edit.selected = None;
                             edit.comp_dirty = true;
                         }
                         ObjDrag::Move { .. } | ObjDrag::Resize { .. } => {
@@ -1992,16 +2005,16 @@ impl Engine {
         let Some(shot_dib) = Dib::from_image(&shot) else {
             return;
         };
-        // 暗化副本（背景遮罩 80% 不透明度 → 保留 20% 像素亮度），直接在 DIB 上处理避免额外拷贝
+        // 暗化副本（背景遮罩 80% 透明度 = 20% 不透明度 → 保留 80% 像素亮度），直接在 DIB 上处理避免额外拷贝
         let Some(mut dim_dib) = Dib::from_image(&shot) else {
             return;
         };
         {
             let px = dim_dib.px_mut();
             for p in px.iter_mut() {
-                let r = ((*p >> 16) & 0xff) * 20 / 100;
-                let g = ((*p >> 8) & 0xff) * 20 / 100;
-                let b = (*p & 0xff) * 20 / 100;
+                let r = ((*p >> 16) & 0xff) * 80 / 100;
+                let g = ((*p >> 8) & 0xff) * 80 / 100;
+                let b = (*p & 0xff) * 80 / 100;
                 *p = 0xFF00_0000 | (r << 16) | (g << 8) | b;
             }
         }
@@ -2578,6 +2591,15 @@ impl Engine {
     fn confirm_copy(&mut self) {
         if let Some(img) = self.current_image() {
             if img.copy_to_clipboard() {
+                let settings = self.shared.settings();
+                if settings.backup_shot {
+                    backup_image(
+                        BACKUP_CAPTURE_DIR,
+                        &img,
+                        settings.save_format,
+                        settings.save_quality,
+                    );
+                }
                 crate::engine_log(format!("copied {}x{} to clipboard", img.w, img.h));
                 self.close_overlay();
                 return;
@@ -2598,6 +2620,15 @@ impl Engine {
         let screen = self.session.as_ref().map(|s| s.screen).unwrap_or_default();
         let sx = screen.x + origin_x;
         let sy = screen.y + origin_y;
+        let settings = self.shared.settings();
+        if settings.backup_shot {
+            backup_image(
+                BACKUP_PIN_DIR,
+                &img,
+                settings.save_format,
+                settings.save_quality,
+            );
+        }
         self.create_pin(image_or(&img), sx, sy);
         self.close_overlay();
     }
@@ -2936,7 +2967,7 @@ impl Engine {
                 pin.objects.push(Anno::with_style(kind, &st, accent));
                 let oi = pin.objects.len() - 1;
                 pin.drag_obj = Some(PinDrag::Creating(oi));
-                pin.selected = Some(oi);
+                pin.selected = None;
                 pin.comp_dirty = true;
                 unsafe {
                     SetCapture(hwnd);
@@ -2961,7 +2992,7 @@ impl Engine {
                 pin.objects.push(Anno::with_style(kind, &st, accent));
                 let oi = pin.objects.len() - 1;
                 pin.drag_obj = Some(PinDrag::Freehand(oi));
-                pin.selected = Some(oi);
+                pin.selected = None;
                 pin.comp_dirty = true;
                 unsafe {
                     SetCapture(hwnd);
@@ -2980,7 +3011,7 @@ impl Engine {
                 ));
                 let oi = pin.objects.len() - 1;
                 pin.text_edit = Some(oi);
-                pin.selected = Some(oi);
+                pin.selected = None;
                 pin.comp_dirty = true;
             }
             Tool::Number => {
@@ -2992,8 +3023,7 @@ impl Engine {
                     &st,
                     accent,
                 ));
-                let oi = pin.objects.len() - 1;
-                pin.selected = Some(oi);
+                pin.selected = None;
                 pin.comp_dirty = true;
             }
             Tool::Eraser => {
@@ -3636,7 +3666,11 @@ impl Engine {
                 quality,
             } => {
                 let p = dir.join(format!("{ts}.{}", format.ext()));
-                img.save_image(&p, format, quality)
+                let saved = img.save_image(&p, format, quality);
+                if saved.is_ok() && self.shared.settings().backup_shot {
+                    backup_image(BACKUP_CAPTURE_DIR, &img, format, quality);
+                }
+                saved
                     .map(|_| p.clone())
                     .map_err(|e| format!("保存 {} 失败：{e}", format.label()))
             }
@@ -3983,6 +4017,9 @@ impl Engine {
         match rec.kind {
             RecKind::Gif(g) => match g.finish() {
                 Ok(bytes) => {
+                    if self.shared.settings().backup_gif {
+                        backup_gif(&bytes);
+                    }
                     crate::engine_log(format!("gif recording finished ({} bytes)", bytes.len()));
                     self.begin_save(PendingKind::Gif(bytes));
                 }
@@ -3990,6 +4027,9 @@ impl Engine {
             },
             RecKind::Video(v) => match v.stop() {
                 Ok(path) => {
+                    if self.shared.settings().backup_video {
+                        backup_video(&path);
+                    }
                     crate::engine_log(format!("video recording finished {}", path.display()));
                     self.begin_save(PendingKind::Video(path));
                 }
@@ -4185,6 +4225,63 @@ fn lxor(lp: LPARAM) -> i32 {
 
 fn lyor(lp: LPARAM) -> i32 {
     (((lp >> 16) & 0xffff) as i16) as i32
+}
+
+fn backup_dir(category: &str) -> PathBuf {
+    wanx_core::Config::runtime_dir()
+        .join("data")
+        .join(BACKUP_FEATURE_DIR)
+        .join(category)
+}
+
+fn unique_backup_path(dir: &std::path::Path, ext: &str) -> PathBuf {
+    let stem = timestamp_name();
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem}_{n}.{ext}"));
+        n += 1;
+    }
+    path
+}
+
+fn backup_image(category: &str, img: &ImageBuf, format: SaveFormat, quality: u32) {
+    let dir = backup_dir(category);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        crate::engine_log(format!("backup dir failed {}: {e}", dir.display()));
+        return;
+    }
+    let path = unique_backup_path(&dir, format.ext());
+    match img.save_image(&path, format, quality) {
+        Ok(()) => crate::engine_log(format!("backup image saved {}", path.display())),
+        Err(e) => crate::engine_log(format!("backup image failed: {e}")),
+    }
+}
+
+fn backup_gif(bytes: &[u8]) {
+    let dir = backup_dir(BACKUP_GIF_DIR);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        crate::engine_log(format!("backup dir failed {}: {e}", dir.display()));
+        return;
+    }
+    let path = unique_backup_path(&dir, "gif");
+    match std::fs::write(&path, bytes) {
+        Ok(()) => crate::engine_log(format!("backup gif saved {}", path.display())),
+        Err(e) => crate::engine_log(format!("backup gif failed: {e}")),
+    }
+}
+
+fn backup_video(src: &std::path::Path) {
+    let dir = backup_dir(BACKUP_VIDEO_DIR);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        crate::engine_log(format!("backup dir failed {}: {e}", dir.display()));
+        return;
+    }
+    let path = unique_backup_path(&dir, "mp4");
+    match std::fs::copy(src, &path) {
+        Ok(_) => crate::engine_log(format!("backup video saved {}", path.display())),
+        Err(e) => crate::engine_log(format!("backup video failed: {e}")),
+    }
 }
 
 fn default_output_dir() -> PathBuf {

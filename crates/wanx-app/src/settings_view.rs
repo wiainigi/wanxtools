@@ -960,6 +960,9 @@ impl SettingsView {
             "record_system_audio" => ss.record_system_audio = !ss.record_system_audio,
             "record_mic" => ss.record_mic = !ss.record_mic,
             "show_video_toolbar" => ss.show_video_toolbar = !ss.show_video_toolbar,
+            "backup_shot" => ss.backup_shot = !ss.backup_shot,
+            "backup_gif" => ss.backup_gif = !ss.backup_gif,
+            "backup_video" => ss.backup_video = !ss.backup_video,
             _ => return,
         }
         self.commit_shot(ss, cx);
@@ -3625,6 +3628,15 @@ impl SettingsView {
                     |this, _w, cx| this.toggle_shot_bool("capture_enabled", cx),
                 ))
                 .child(shortcut_bar)
+                .child(toggle_row(
+                    "shot-backup-shot",
+                    "备份截图",
+                    "每次截图、钉图图片额外保存一份到运行目录 data/screenshot 下（截图 → capture，贴图 → pin，按所选格式与质量）",
+                    ss.backup_shot,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_shot_bool("backup_shot", cx),
+                ))
                 .child(section_label_small("保存格式", &p))
                 .child(format_row)
                 .child(section_label_small("保存质量（JPG / WebP，50–100，步进 5）", &p))
@@ -3634,13 +3646,13 @@ impl SettingsView {
                 .child(section_label_small("放大镜颜色模式", &p))
                 .child(color_row)
                 .child(note(
-                    "· 默认保存为 PNG；JPG / WebP 使用所选质量压缩；屏幕遮罩固定为 80% 不透明度。",
+                    "· 默认保存为 PNG；JPG / WebP 使用所选质量压缩；屏幕遮罩透明度固定为 80%（保留 80% 原始画面亮度）。",
                 ))
                 .child(note(
                     "· HEX 显示为 #RRGGBB，RGB 显示为 rgb(r, g, b)；框选阶段按 Shift 切换并自动保存为默认模式，按 C 复制当前像素色值后自动退出截图。",
                 ))
                 .child(note(
-                    "· 框选后可绘制矩形 / 圆形 / 直线 / 荧光笔 / 马赛克 / 箭头 / 文字 / 序号并使用橡皮擦；选中绘制工具时工具栏旁显示绘制设置栏（粗细、样式、透明度、颜色）；对象可点击选中、拖动移动、拖动手柄缩放，Delete 删除，方向键微调（Shift+方向键加速）。",
+                    "· 框选后可绘制矩形 / 圆形 / 直线 / 荧光笔 / 马赛克 / 箭头 / 文字 / 序号并使用橡皮擦；选中绘制工具时工具栏旁显示绘制设置栏（粗细、样式、透明度、颜色）；绘制过程中不显示对象包围框，再次点击当前工具或按 Esc 切回选择模式后点选对象才显示包围框，可拖动移动、拖动手柄缩放，Delete 删除，方向键微调（Shift+方向键加速）。",
                 ))
                 .child(note(
                     "· 工具栏还提供长截图（滚轮向下滚动拼接）、钉图、录制 GIF、录制视频、识别二维码、下载（选择目录按所选格式保存，文件名为时间戳）、关闭与确定（复制到剪贴板）。",
@@ -3681,7 +3693,16 @@ impl SettingsView {
                 .child(section_label_small("帧率", &p))
                 .child(gif_fps_row)
                 .child(section_label_small("图像质量", &p))
-                .child(gif_q_row),
+                .child(gif_q_row)
+                .child(toggle_row(
+                    "shot-backup-gif",
+                    "备份GIF录制",
+                    "每次录制完成后额外保存一份到运行目录 data/screenshot/gif 下",
+                    ss.backup_gif,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_shot_bool("backup_gif", cx),
+                )),
         );
 
         // ── 视频录制 ──
@@ -3745,6 +3766,15 @@ impl SettingsView {
                     &p,
                     cx,
                     |this, _w, cx| this.toggle_shot_bool("show_video_toolbar", cx),
+                ))
+                .child(toggle_row(
+                    "shot-backup-video",
+                    "备份视频录制",
+                    "每次录制完成后额外保存一份到运行目录 data/screenshot/video 下",
+                    ss.backup_video,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_shot_bool("backup_video", cx),
                 ))
                 .child(note(
                     "· 视频录制需要系统 PATH 中存在可用的 ffmpeg；若未安装，录制将提示失败。",

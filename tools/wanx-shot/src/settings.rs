@@ -212,6 +212,12 @@ pub struct ShotSettings {
     pub record_mic: bool,
     /// 视频录制时是否显示悬浮工具栏（关闭时可用 F9 或单击托盘图标停止）。
     pub show_video_toolbar: bool,
+    /// 备份截图：每次截图与钉图图片额外保存一份到 `data/screenshot/{capture,pin}`。
+    pub backup_shot: bool,
+    /// 备份 GIF 录制：每次录制完成后额外保存一份到 `data/screenshot/gif`。
+    pub backup_gif: bool,
+    /// 备份视频录制：每次录制完成后额外保存一份到 `data/screenshot/video`。
+    pub backup_video: bool,
     /// 各绘制工具的样式参数（键：rect / ellipse / line / highlighter / arrow / text / number）。
     pub draw_tools: BTreeMap<String, DrawStyle>,
 }
@@ -231,6 +237,9 @@ impl Default for ShotSettings {
             record_system_audio: false,
             record_mic: false,
             show_video_toolbar: true,
+            backup_shot: false,
+            backup_gif: false,
+            backup_video: false,
             draw_tools: BTreeMap::new(),
         }
     }

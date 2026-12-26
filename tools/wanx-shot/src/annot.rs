@@ -1000,26 +1000,58 @@ pub enum Icon {
     Confirm,
 }
 
-/// 在 `(cx, cy)` 附近绘制 22×22 的矢量图标。
+/// 在 `(cx, cy)` 附近绘制 18×18 的矢量图标（所有图标视觉重心统一对齐画布中心）。
 pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
     let lw = 2;
     let x0 = cx - 9;
     let y0 = cy - 9;
     let rect = |x: i32, y: i32, w: i32, h: i32| Rect::new(x0 + x, y0 + y, w, h);
     match icon {
-        Icon::Rect => stroke_rect(hdc, rect(2, 4, 14, 11), lw, color),
-        Icon::Ellipse => stroke_ellipse(hdc, rect(2, 4, 14, 11), lw, color),
-        Icon::Line => draw_line(hdc, x0 + 3, y0 + 15, x0 + 15, y0 + 3, lw, color),
+        Icon::Rect => stroke_rect(hdc, rect(2, 3, 14, 12), lw, color),
+        Icon::Ellipse => stroke_ellipse(hdc, rect(2, 3, 14, 12), lw, color),
+        Icon::Line => draw_line(hdc, x0 + 3, y0 + 14, x0 + 15, y0 + 4, lw, color),
         Icon::Highlighter => {
-            // 斜向荧光笔：粗笔身 + 笔尖
-            draw_line(hdc, x0 + 5, y0 + 13, x0 + 13, y0 + 5, 6, color);
-            draw_line(hdc, x0 + 3, y0 + 16, x0 + 6, y0 + 13, 2, color);
-            draw_line(hdc, x0 + 3, y0 + 17, x0 + 11, y0 + 17, 2, color);
+            // 斜向荧光笔：粗笔身 + 扁平笔尖 + 下方高亮线
+            let body = [
+                POINT {
+                    x: x0 + 16,
+                    y: y0 + 3,
+                },
+                POINT {
+                    x: x0 + 13,
+                    y: y0 + 2,
+                },
+                POINT {
+                    x: x0 + 5,
+                    y: y0 + 10,
+                },
+                POINT {
+                    x: x0 + 8,
+                    y: y0 + 13,
+                },
+            ];
+            fill_polygon(hdc, &body, color);
+            let tip = [
+                POINT {
+                    x: x0 + 5,
+                    y: y0 + 10,
+                },
+                POINT {
+                    x: x0 + 3,
+                    y: y0 + 14,
+                },
+                POINT {
+                    x: x0 + 8,
+                    y: y0 + 13,
+                },
+            ];
+            fill_polygon(hdc, &tip, color);
+            draw_line(hdc, x0 + 3, y0 + 15, x0 + 15, y0 + 15, lw, color);
         }
         Icon::Mosaic => {
             for gy in 0..3 {
                 for gx in 0..3 {
-                    let r = rect(2 + gx * 5, 3 + gy * 5, 4, 4);
+                    let r = rect(2 + gx * 5, 2 + gy * 5, 4, 4);
                     if (gx + gy) % 2 == 0 {
                         fill_rect(hdc, r, color);
                     } else {
@@ -1029,33 +1061,22 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
             }
         }
         Icon::Arrow => {
-            draw_line(hdc, x0 + 3, y0 + 15, x0 + 14, y0 + 4, lw, color);
-            let pts = [
-                POINT {
-                    x: x0 + 16,
-                    y: y0 + 2,
-                },
-                POINT {
-                    x: x0 + 15,
-                    y: y0 + 11,
-                },
-                POINT {
-                    x: x0 + 7,
-                    y: y0 + 3,
-                },
-            ];
-            fill_polygon(hdc, &pts, color);
+            draw_line(hdc, x0 + 4, y0 + 14, x0 + 14, y0 + 4, lw, color);
+            draw_line(hdc, x0 + 8, y0 + 4, x0 + 14, y0 + 4, lw, color);
+            draw_line(hdc, x0 + 14, y0 + 4, x0 + 14, y0 + 10, lw, color);
         }
         Icon::Text => {
-            text_at(hdc, x0 + 3, y0 + 0, "T", 20, color, 700);
+            draw_line(hdc, x0 + 4, y0 + 4, x0 + 14, y0 + 4, lw, color);
+            draw_line(hdc, x0 + 9, y0 + 4, x0 + 9, y0 + 14, lw, color);
+            draw_line(hdc, x0 + 6, y0 + 14, x0 + 12, y0 + 14, lw, color);
         }
         Icon::Number => {
-            fill_ellipse(hdc, rect(2, 2, 15, 15), color);
+            fill_ellipse(hdc, rect(2, 2, 14, 14), color);
             text_in_rect(
                 hdc,
-                rect(2, 1, 15, 15),
+                rect(2, 1, 14, 14),
                 "1",
-                12,
+                11,
                 rgb(0xffffff),
                 700,
                 1,
@@ -1064,119 +1085,107 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
             );
         }
         Icon::Eraser => {
-            // 倾斜橡皮：平行四边形线框 + 擦底线
-            draw_line(hdc, x0 + 4, y0 + 13, x0 + 10, y0 + 5, 2, color);
-            draw_line(hdc, x0 + 10, y0 + 5, x0 + 16, y0 + 9, 2, color);
-            draw_line(hdc, x0 + 16, y0 + 9, x0 + 10, y0 + 17, 2, color);
-            draw_line(hdc, x0 + 10, y0 + 17, x0 + 4, y0 + 13, 2, color);
-            draw_line(hdc, x0 + 3, y0 + 17, x0 + 17, y0 + 17, 1, color);
-            draw_line(hdc, x0 + 8, y0 + 9, x0 + 13, y0 + 13, 1, color);
+            // 斜放橡皮：主体线框 + 中部分隔线 + 底部擦除线
+            draw_line(hdc, x0 + 5, y0 + 9, x0 + 11, y0 + 2, lw, color);
+            draw_line(hdc, x0 + 11, y0 + 2, x0 + 16, y0 + 6, lw, color);
+            draw_line(hdc, x0 + 16, y0 + 6, x0 + 10, y0 + 13, lw, color);
+            draw_line(hdc, x0 + 10, y0 + 13, x0 + 5, y0 + 9, lw, color);
+            draw_line(hdc, x0 + 8, y0 + 7, x0 + 13, y0 + 11, 1, color);
+            draw_line(hdc, x0 + 3, y0 + 15, x0 + 15, y0 + 15, lw, color);
         }
         Icon::LongShot => {
-            // 叠放的两张页面 + 向下箭头
-            stroke_rect(hdc, rect(4, 1, 11, 7), 1, color);
-            stroke_rect(hdc, rect(2, 4, 11, 8), lw, color);
-            draw_line(hdc, x0 + 8, y0 + 12, x0 + 8, y0 + 19, lw, color);
+            // 长页面 + 向下滚动箭头
+            round_rect(hdc, rect(4, 1, 10, 16), 2, None, Some((color, 2)));
+            draw_line(hdc, x0 + 7, y0 + 5, x0 + 11, y0 + 5, 1, color);
+            draw_line(hdc, x0 + 7, y0 + 7, x0 + 11, y0 + 7, 1, color);
+            draw_line(hdc, x0 + 9, y0 + 9, x0 + 9, y0 + 13, 2, color);
             let pts = [
                 POINT {
-                    x: x0 + 8,
-                    y: y0 + 20,
-                },
-                POINT {
-                    x: x0 + 4,
-                    y: y0 + 16,
+                    x: x0 + 6,
+                    y: y0 + 11,
                 },
                 POINT {
                     x: x0 + 12,
-                    y: y0 + 16,
+                    y: y0 + 11,
+                },
+                POINT {
+                    x: x0 + 9,
+                    y: y0 + 14,
                 },
             ];
             fill_polygon(hdc, &pts, color);
         }
         Icon::Pin => {
-            // 图钉：圆头 + 针身
-            fill_ellipse(hdc, rect(4, 1, 13, 11), color);
-            draw_line(hdc, x0 + 10, y0 + 11, x0 + 8, y0 + 19, 2, color);
-            draw_line(hdc, x0 + 4, y0 + 12, x0 + 15, y0 + 12, 2, color);
+            // 图钉：圆形钉帽 + 横梁 + 针尖
+            fill_ellipse(hdc, rect(5, 1, 9, 9), color);
+            draw_line(hdc, x0 + 4, y0 + 10, x0 + 15, y0 + 10, lw, color);
+            draw_line(hdc, x0 + 10, y0 + 10, x0 + 9, y0 + 17, lw, color);
         }
         Icon::Gif => {
-            round_rect(hdc, rect(1, 3, 17, 13), 3, None, Some((color, 2)));
-            let pts = [
-                POINT {
-                    x: x0 + 8,
-                    y: y0 + 6,
-                },
-                POINT {
-                    x: x0 + 8,
-                    y: y0 + 13,
-                },
-                POINT {
-                    x: x0 + 14,
-                    y: y0 + 9,
-                },
-            ];
-            fill_polygon(hdc, &pts, color);
+            round_rect(hdc, rect(1, 3, 16, 12), 3, None, Some((color, 2)));
+            text_in_rect(hdc, rect(1, 2, 16, 13), "GIF", 9, color, 700, 1, 1, false);
         }
         Icon::Video => {
-            round_rect(hdc, rect(1, 4, 12, 12), 2, Some(color), None);
+            round_rect(hdc, rect(1, 4, 11, 10), 2, Some(color), None);
             let pts = [
                 POINT {
-                    x: x0 + 14,
-                    y: y0 + 8,
+                    x: x0 + 13,
+                    y: y0 + 7,
                 },
                 POINT {
-                    x: x0 + 19,
-                    y: y0 + 5,
+                    x: x0 + 17,
+                    y: y0 + 4,
                 },
                 POINT {
-                    x: x0 + 19,
-                    y: y0 + 15,
+                    x: x0 + 17,
+                    y: y0 + 14,
                 },
                 POINT {
-                    x: x0 + 14,
-                    y: y0 + 12,
+                    x: x0 + 13,
+                    y: y0 + 11,
                 },
             ];
             fill_polygon(hdc, &pts, color);
         }
         Icon::Qr => {
-            for (qx, qy) in [(1, 1), (12, 1), (1, 12)] {
+            for (qx, qy) in [(1, 1), (10, 1), (1, 10)] {
                 stroke_rect(hdc, rect(qx, qy, 7, 7), 2, color);
                 fill_rect(hdc, rect(qx + 2, qy + 2, 3, 3), color);
             }
-            fill_rect(hdc, rect(12, 12, 3, 3), color);
-            fill_rect(hdc, rect(16, 12, 2, 2), color);
-            fill_rect(hdc, rect(12, 16, 2, 2), color);
-            fill_rect(hdc, rect(16, 16, 3, 3), color);
+            fill_rect(hdc, rect(10, 10, 2, 2), color);
+            fill_rect(hdc, rect(14, 10, 2, 2), color);
+            fill_rect(hdc, rect(10, 14, 2, 2), color);
+            fill_rect(hdc, rect(14, 14, 3, 3), color);
+            fill_rect(hdc, rect(12, 12, 2, 2), color);
         }
         Icon::Download => {
-            draw_line(hdc, x0 + 10, y0 + 2, x0 + 10, y0 + 13, lw, color);
+            draw_line(hdc, x0 + 9, y0 + 1, x0 + 9, y0 + 12, lw, color);
             let pts = [
                 POINT {
-                    x: x0 + 10,
-                    y: y0 + 15,
-                },
-                POINT {
                     x: x0 + 5,
-                    y: y0 + 10,
+                    y: y0 + 9,
                 },
                 POINT {
-                    x: x0 + 15,
-                    y: y0 + 10,
+                    x: x0 + 13,
+                    y: y0 + 9,
+                },
+                POINT {
+                    x: x0 + 9,
+                    y: y0 + 13,
                 },
             ];
             fill_polygon(hdc, &pts, color);
-            draw_line(hdc, x0 + 3, y0 + 18, x0 + 3, y0 + 16, lw, color);
-            draw_line(hdc, x0 + 3, y0 + 18, x0 + 17, y0 + 18, lw, color);
-            draw_line(hdc, x0 + 17, y0 + 18, x0 + 17, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 3, y0 + 14, x0 + 3, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 3, y0 + 16, x0 + 15, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 15, y0 + 16, x0 + 15, y0 + 14, lw, color);
         }
         Icon::Close => {
-            draw_line(hdc, x0 + 4, y0 + 4, x0 + 16, y0 + 16, lw, color);
-            draw_line(hdc, x0 + 16, y0 + 4, x0 + 4, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 4, y0 + 4, x0 + 14, y0 + 14, lw, color);
+            draw_line(hdc, x0 + 14, y0 + 4, x0 + 4, y0 + 14, lw, color);
         }
         Icon::Confirm => {
-            draw_line(hdc, x0 + 3, y0 + 10, x0 + 8, y0 + 15, 3, color);
-            draw_line(hdc, x0 + 8, y0 + 15, x0 + 18, y0 + 4, 3, color);
+            draw_line(hdc, x0 + 3, y0 + 9, x0 + 8, y0 + 14, 3, color);
+            draw_line(hdc, x0 + 8, y0 + 14, x0 + 16, y0 + 3, 3, color);
         }
     }
 }
