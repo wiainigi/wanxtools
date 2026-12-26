@@ -40,11 +40,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA,
     LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
-    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_DESTROY,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -614,6 +614,21 @@ impl Session {
         need_repaint
     }
 
+    /// 选区阶段（悬停 / 拖动框选）用键盘微调光标位置，每次 1px。
+    fn nudge_cursor(&mut self, dx: i32, dy: i32) {
+        let (cx, cy) = self.cursor;
+        let nx = (cx + dx).clamp(0, (self.screen.w - 1).max(0));
+        let ny = (cy + dy).clamp(0, (self.screen.h - 1).max(0));
+        if (nx, ny) == (cx, cy) {
+            return;
+        }
+        self.on_mouse_move(nx, ny);
+        // 同步系统光标，避免视觉与选中点不一致；捕获状态下也会触发 WM_MOUSEMOVE。
+        unsafe {
+            SetCursorPos(self.screen.x + nx, self.screen.y + ny);
+        }
+    }
+
     fn on_lbutton_down(&mut self, x: i32, y: i32) -> Option<Action> {
         if self.picking {
             return None;
@@ -1045,6 +1060,20 @@ impl Session {
                 if vk == 0x1B {
                     self.commit_text_edit(false);
                 }
+                return None;
+            }
+        }
+        // 选区阶段（含拖动框选）：WASD / 方向键微调光标位置（每次 1px）
+        if matches!(self.mode, Mode::Hover | Mode::Dragging { .. }) {
+            let delta = match vk {
+                0x57 | 0x26 => Some((0, -1)), // W / ↑
+                0x53 | 0x28 => Some((0, 1)),  // S / ↓
+                0x41 | 0x25 => Some((-1, 0)), // A / ←
+                0x44 | 0x27 => Some((1, 0)),  // D / →
+                _ => None,
+            };
+            if let Some((dx, dy)) = delta {
+                self.nudge_cursor(dx, dy);
                 return None;
             }
         }
