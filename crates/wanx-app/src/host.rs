@@ -9,6 +9,7 @@ use wanx_launcher::{
     LaunchHistoryEntry, LauncherCommand, LauncherSettings, LauncherView, QuickLaunchItem,
 };
 use wanx_mouse::MouseSettings;
+use wanx_shot::{ShotService, ShotSettings};
 use wanx_stats::{StatsService, StatsSettings, StatsSnapshot};
 use wanx_ui::{Palette, win32};
 
@@ -33,6 +34,8 @@ pub struct HostWindows {
     pub mouse_service: Arc<Mutex<Option<wanx_mouse::MouseService>>>,
     /// 已挂载的统计工具服务；None 表示未启用或挂载失败。
     pub stats_service: Arc<Mutex<Option<StatsService>>>,
+    /// 已挂载的截图工具服务；None 表示未启用或挂载失败。
+    pub shot_service: Arc<Mutex<Option<ShotService>>>,
 }
 
 impl HostWindows {
@@ -103,6 +106,8 @@ pub enum HostEvent {
     },
     /// 托盘左键双击：显示并激活主设置窗口。
     TrayShowMain,
+    /// 托盘左键单击：若截图工具正在录制则停止录制（不显示主窗口）。
+    TrayClick,
     /// 托盘右键菜单「退出」：落盘配置、清理托盘后退出进程。
     TrayQuit,
     /// 托盘图标显隐设置变化。
@@ -114,6 +119,15 @@ pub enum HostEvent {
     /// 统计工具配置变化：运行时更新已挂载的鼠标 / 键盘统计开关。
     SyncStats {
         settings: StatsSettings,
+    },
+    /// 截图工具配置变化：更新已挂载服务的开关、颜色模式、录制默认值与主题色。
+    SyncShot {
+        settings: ShotSettings,
+        accent: Option<u32>,
+    },
+    /// 截图覆盖层内切换颜色模式（Shift）后请求主程序写盘。
+    PersistShot {
+        settings: ShotSettings,
     },
 }
 
@@ -510,6 +524,77 @@ pub fn sync_stats(windows: &HostWindows, settings: StatsSettings) {
     if let Ok(guard) = windows.stats_service.lock() {
         if let Some(service) = guard.as_ref() {
             service.update(settings);
+        }
+    }
+}
+
+/// 挂载截图工具：启动独立截图引擎线程（覆盖层 / 钉图 / 录制控制）。已挂载时忽略重复请求。
+pub fn mount_shot(
+    windows: &HostWindows,
+    settings: ShotSettings,
+    accent: u32,
+    tx: mpsc::Sender<HostEvent>,
+) {
+    let Ok(mut guard) = windows.shot_service.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    let persist: wanx_shot::PersistHook = Box::new(move |next| {
+        let _ = tx.send(HostEvent::PersistShot { settings: next });
+    });
+    match ShotService::start(settings, accent, persist) {
+        Ok(service) => *guard = Some(service),
+        Err(e) => eprintln!("[WanxTools] 截图工具启动失败：{e}"),
+    }
+}
+
+/// 卸载截图工具：关闭覆盖层 / 钉图 / 录制并等待引擎线程退出。
+pub fn unmount_shot(windows: &HostWindows) {
+    if let Ok(mut guard) = windows.shot_service.lock() {
+        let service = guard.take();
+        drop(guard);
+        drop(service);
+    }
+}
+
+/// 截图工具配置变化：同步到已挂载服务（含主题强调色）。
+pub fn sync_shot(windows: &HostWindows, settings: ShotSettings, accent: Option<u32>) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.update(settings, accent);
+        }
+    }
+}
+
+/// 全局快捷键触发截图；未挂载时忽略。
+pub fn trigger_shot(windows: &HostWindows) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.trigger();
+        }
+    }
+}
+
+/// 托盘左键单击：若正在录制则停止录制，返回是否已处理。
+pub fn tray_click(windows: &HostWindows) -> bool {
+    let Ok(guard) = windows.shot_service.lock() else {
+        return false;
+    };
+    guard
+        .as_ref()
+        .map(|service| service.stop_recording_from_tray())
+        .unwrap_or(false)
+}
+
+/// 把截图覆盖层内修改的配置（Shift 切换颜色模式）写回设置页配置并落盘。
+pub fn persist_shot(windows: &HostWindows, cx: &mut App, settings: ShotSettings) {
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                view.persist_shot_settings(settings, cx);
+            });
         }
     }
 }

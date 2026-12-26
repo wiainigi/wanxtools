@@ -22,6 +22,7 @@ wanx-ui.workspace = true
 wanx-launcher.workspace = true
 wanx-mouse.workspace = true
 wanx-stats.workspace = true
+wanx-shot.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [

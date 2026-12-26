@@ -28,8 +28,8 @@ mod imp {
         MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
         SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
         TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-        WS_OVERLAPPED,
+        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSEXW, WS_OVERLAPPED,
     };
 
     /// 托盘图标回调消息（lParam 为鼠标事件）。
@@ -265,6 +265,9 @@ mod imp {
                 match msg {
                     WM_TRAY_CALLBACK => {
                         match lparam as u32 {
+                            WM_LBUTTONUP => {
+                                let _ = ctx.tx.send(HostEvent::TrayClick);
+                            }
                             WM_LBUTTONDBLCLK => {
                                 let _ = ctx.tx.send(HostEvent::TrayShowMain);
                             }

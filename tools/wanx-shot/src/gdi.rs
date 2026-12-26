@@ -1,0 +1,1012 @@
+//! Win32 GDI 基础封装：矩形、图像缓冲、离屏 DIB、文字与控件绘制、屏幕抓取与剪贴板。
+
+#![allow(dead_code)]
+
+use std::ffi::c_void;
+use std::ptr;
+use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE, SYSTEMTIME};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS, GetDC, MONITORINFO,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GdiFlush, GetMonitorInfoW,
+    GetStockObject, GetTextExtentPoint32W, LineTo, MonitorFromPoint, MoveToEx, OUT_DEFAULT_PRECIS,
+    PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetStretchBltMode,
+    SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
+};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+// ───────────────────────────── 颜色与几何 ─────────────────────────────
+
+/// 不透明颜色（0xAARRGGBB）。
+pub const fn rgb(hex: u32) -> u32 {
+    0xFF00_0000 | (hex & 0x00FF_FFFF)
+}
+
+/// 取颜色的 R/G/B 分量。
+pub fn channels(c: u32) -> (u8, u8, u8) {
+    (
+        ((c >> 16) & 0xff) as u8,
+        ((c >> 8) & 0xff) as u8,
+        (c & 0xff) as u8,
+    )
+}
+
+/// 两色按 `t`（0..=1，t 为 b 的权重）混合，结果不透明。
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let (ar, ag, ab) = channels(a);
+    let (br, bg, bb) = channels(b);
+    let f = |x: u8, y: u8| -> u32 {
+        let v = x as f32 + (y as f32 - x as f32) * t;
+        v.round().clamp(0.0, 255.0) as u32
+    };
+    rgb((f(ar, br) << 16) | (f(ag, bg) << 8) | f(ab, bb))
+}
+
+/// 0xAARRGGBB → GDI COLORREF（0x00BBGGRR）。
+pub fn colorref(c: u32) -> COLORREF {
+    ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff)
+}
+
+pub fn argb(c: u32, alpha: u8) -> u32 {
+    ((alpha as u32) << 24) | (c & 0x00FF_FFFF)
+}
+
+/// 整型矩形（覆盖层局部坐标或虚拟屏幕坐标）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn from_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        Self {
+            x: x0.min(x1),
+            y: y0.min(y1),
+            w: (x1 - x0).abs(),
+            h: (y1 - y0).abs(),
+        }
+    }
+
+    pub fn from_ltrb(l: i32, t: i32, r: i32, b: i32) -> Self {
+        Self {
+            x: l,
+            y: t,
+            w: (r - l).max(0),
+            h: (b - t).max(0),
+        }
+    }
+
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+
+    pub fn center(&self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+
+    pub fn contains_pt(&self, pt: (i32, i32)) -> bool {
+        self.contains(pt.0, pt.1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    pub fn inflate(&self, d: i32) -> Self {
+        Self::new(self.x - d, self.y - d, self.w + d * 2, self.h + d * 2)
+    }
+
+    pub fn offset(&self, dx: i32, dy: i32) -> Self {
+        Self::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
+
+    pub fn intersect(&self, other: &Rect) -> Self {
+        let l = self.x.max(other.x);
+        let t = self.y.max(other.y);
+        let r = self.right().min(other.right());
+        let b = self.bottom().min(other.bottom());
+        Self::from_ltrb(l, t, r.max(l), b.max(t))
+    }
+
+    pub fn to_rect(&self) -> RECT {
+        RECT {
+            left: self.x,
+            top: self.y,
+            right: self.right(),
+            bottom: self.bottom(),
+        }
+    }
+}
+
+/// 虚拟屏幕矩形（物理像素）：`x,y` 可为负值（主屏左侧/上方的显示器）。
+pub fn virtual_screen() -> Rect {
+    unsafe {
+        Rect::new(
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    }
+}
+
+/// 鼠标所在显示器的矩形（屏幕物理像素）。
+pub fn monitor_rect_at(x: i32, y: i32) -> Rect {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, 2); // MONITOR_DEFAULTTONEAREST
+        if hmon.is_null() {
+            return virtual_screen();
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) == 0 {
+            return virtual_screen();
+        }
+        Rect::from_ltrb(
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        )
+    }
+}
+
+// ───────────────────────────── 图像缓冲 ─────────────────────────────
+
+/// 32 位 BGRA 图像（内存表示为 `0xAARRGGBB`，与 DIB 位布局一致）。
+#[derive(Clone, Debug)]
+pub struct ImageBuf {
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+impl Default for ImageBuf {
+    fn default() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            px: Vec::new(),
+        }
+    }
+}
+
+impl ImageBuf {
+    pub fn new(w: i32, h: i32) -> Self {
+        let w = w.max(0);
+        let h = h.max(0);
+        Self {
+            w,
+            h,
+            px: vec![rgb(0); (w as usize) * (h as usize)],
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, x: i32, y: i32) -> u32 {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return 0;
+        }
+        self.px[(y as usize) * (self.w as usize) + (x as usize)]
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: i32, y: i32, c: u32) {
+        if x >= 0 && y >= 0 && x < self.w && y < self.h {
+            self.px[(y as usize) * (self.w as usize) + (x as usize)] = c;
+        }
+    }
+
+    /// 裁剪子图（超出边界部分以黑色填充）。
+    pub fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Self {
+        let w = w.max(1);
+        let h = h.max(1);
+        let mut out = Self::new(w, h);
+        out.copy_from(self, x, y, w, h, 0, 0);
+        out
+    }
+
+    /// 从 `src` 的 `(sx,sy)` 起复制 `w×h` 区域到自身 `(dx,dy)`，自动裁剪到两张图范围内。
+    pub fn copy_from(
+        &mut self,
+        src: &ImageBuf,
+        sx: i32,
+        sy: i32,
+        w: i32,
+        h: i32,
+        dx: i32,
+        dy: i32,
+    ) {
+        let x0 = 0.max(-dx).max(-sx);
+        let y0 = 0.max(-dy).max(-sy);
+        let x1 = w.min(self.w - dx).min(src.w - sx);
+        let y1 = h.min(self.h - dy).min(src.h - sy);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let run = (x1 - x0) as usize;
+        for row in y0..y1 {
+            let s = ((sy + row) as usize) * (src.w as usize) + (sx + x0) as usize;
+            let d = ((dy + row) as usize) * (self.w as usize) + (dx + x0) as usize;
+            self.px[d..d + run].copy_from_slice(&src.px[s..s + run]);
+        }
+    }
+
+    /// 转为 RGBA 字节流（导出 PNG / GIF / 剪贴板预览使用，alpha 恒为 255）。
+    pub fn to_rgba(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.px.len() * 4);
+        for &p in &self.px {
+            out.push(((p >> 16) & 0xff) as u8);
+            out.push(((p >> 8) & 0xff) as u8);
+            out.push((p & 0xff) as u8);
+            out.push(0xff);
+        }
+        out
+    }
+
+    pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
+        let img =
+            image::RgbaImage::from_raw(self.w.max(1) as u32, self.h.max(1) as u32, self.to_rgba())
+                .ok_or_else(|| "图像尺寸无效".to_string())?;
+        img.save(path).map_err(|e| e.to_string())
+    }
+
+    /// 复制到系统剪贴板（CF_DIB，自下而上 32 位 BI_RGB）。
+    pub fn copy_to_clipboard(&self) -> bool {
+        let w = self.w.max(1);
+        let h = self.h.max(1);
+        let row_bytes = (w as usize) * 4;
+        let total = 40 + row_bytes * (h as usize);
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, total);
+            if hmem.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                return false;
+            }
+            let header = ptr as *mut BITMAPINFOHEADER;
+            (*header) = BITMAPINFOHEADER {
+                biSize: 40,
+                biWidth: w,
+                biHeight: h, // 正值：底行在前
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: (row_bytes * h as usize) as u32,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            let data = ptr.add(40);
+            for row in 0..h {
+                let src_row = (h - 1 - row) as usize;
+                let src = &self.px[src_row * (w as usize)..src_row * (w as usize) + w as usize];
+                let dst = data.add(row as usize * row_bytes) as *mut u32;
+                for (i, &p) in src.iter().enumerate() {
+                    // BGRA 字节序，alpha 固定 255。
+                    *dst.add(i) = (p & 0x00FF_FFFF) | 0xFF00_0000;
+                }
+            }
+            GlobalUnlock(hmem);
+            if open_clipboard_retry(ptr::null_mut()) {
+                empty_clipboard_safe();
+                let res = set_clipboard_data_dib(hmem);
+                close_clipboard_safe();
+                res
+            } else {
+                false
+            }
+        }
+    }
+}
+
+unsafe fn empty_clipboard_safe() {
+    unsafe { windows_sys::Win32::System::DataExchange::EmptyClipboard() };
+}
+
+unsafe fn set_clipboard_data_dib(hmem: *mut c_void) -> bool {
+    unsafe {
+        !windows_sys::Win32::System::DataExchange::SetClipboardData(CF_DIB as u32, hmem).is_null()
+    }
+}
+
+unsafe fn close_clipboard_safe() {
+    unsafe { windows_sys::Win32::System::DataExchange::CloseClipboard() };
+}
+
+pub fn open_clipboard_retry(owner: HWND) -> bool {
+    for _ in 0..8 {
+        let ok = unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(owner) };
+        if ok != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    false
+}
+
+/// 复制纯文本到剪贴板。
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            return false;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(hmem);
+        if open_clipboard_retry(ptr::null_mut()) {
+            empty_clipboard_safe();
+            let res = !windows_sys::Win32::System::DataExchange::SetClipboardData(
+                CF_UNICODETEXT as u32,
+                hmem,
+            )
+            .is_null();
+            close_clipboard_safe();
+            res
+        } else {
+            false
+        }
+    }
+}
+
+// ───────────────────────────── 离屏 DIB ─────────────────────────────
+
+/// 与窗口无关的 32 位顶向下 DIB 内存 DC（可直接用 GDI 绘制，也可读写像素）。
+pub struct Dib {
+    pub w: i32,
+    pub h: i32,
+    pub hdc: *mut c_void,
+    hbmp: *mut c_void,
+    old: *mut c_void,
+    bits: *mut u32,
+}
+
+impl Dib {
+    pub fn new(w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        unsafe {
+            let screen = GetDC(ptr::null_mut());
+            let hdc = CreateCompatibleDC(screen);
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // 顶向下
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            let mut bits: *mut c_void = ptr::null_mut();
+            let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if hbmp.is_null() || bits.is_null() {
+                if !hbmp.is_null() {
+                    DeleteObject(hbmp);
+                }
+                DeleteDC(hdc);
+                ReleaseDC(ptr::null_mut(), screen);
+                return None;
+            }
+            let old = SelectObject(hdc, hbmp);
+            // 初始化为不透明黑色。
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w as usize) * (h as usize));
+            px.fill(rgb(0));
+            ReleaseDC(ptr::null_mut(), screen);
+            Some(Self {
+                w,
+                h,
+                hdc,
+                hbmp,
+                old,
+                bits: bits as *mut u32,
+            })
+        }
+    }
+
+    /// 由已有图像创建 DIB 并拷贝像素。
+    pub fn from_image(img: &ImageBuf) -> Option<Self> {
+        let mut dib = Self::new(img.w, img.h)?;
+        dib.px_mut().copy_from_slice(&img.px);
+        Some(dib)
+    }
+
+    #[inline]
+    pub fn px(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w as usize) * (self.h as usize)) }
+    }
+
+    #[inline]
+    pub fn px_mut(&mut self) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.bits, (self.w as usize) * (self.h as usize)) }
+    }
+
+    /// 等待 GDI 绘制写入内存后再读写像素。
+    pub fn flush(&self) {
+        unsafe {
+            GdiFlush();
+        }
+    }
+
+    /// 从 `src` 的 `(sx,sy)` 起拷贝 `w×h` 到自身 `(dx,dy)`（纯内存拷贝，保留 alpha）。
+    pub fn blit_image(
+        &mut self,
+        src: &ImageBuf,
+        sx: i32,
+        sy: i32,
+        w: i32,
+        h: i32,
+        dx: i32,
+        dy: i32,
+    ) {
+        let x0 = 0.max(-dx).max(-sx);
+        let y0 = 0.max(-dy).max(-sy);
+        let x1 = w.min(self.w - dx).min(src.w - sx);
+        let y1 = h.min(self.h - dy).min(src.h - sy);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.flush();
+        let run = (x1 - x0) as usize;
+        let self_w = self.w;
+        let dst = self.px_mut();
+        for row in y0..y1 {
+            let s = ((sy + row) as usize) * (src.w as usize) + (sx + x0) as usize;
+            let d = ((dy + row) as usize) * (self_w as usize) + (dx + x0) as usize;
+            dst[d..d + run].copy_from_slice(&src.px[s..s + run]);
+        }
+    }
+
+    /// 拷贝到独立图像缓冲，并强制 alpha 不透明。
+    pub fn to_image(&self) -> ImageBuf {
+        self.flush();
+        let mut px = self.px().to_vec();
+        for p in &mut px {
+            *p |= 0xFF00_0000;
+        }
+        ImageBuf {
+            w: self.w,
+            h: self.h,
+            px,
+        }
+    }
+
+    /// 把指定像素强制 alpha 为不透明（用于准备 GDI 绘制前）。
+    pub fn opaque_all(&mut self) {
+        for p in self.px_mut() {
+            *p |= 0xFF00_0000;
+        }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old);
+            DeleteObject(self.hbmp);
+            DeleteDC(self.hdc);
+        }
+    }
+}
+
+unsafe impl Send for Dib {}
+
+// ───────────────────────────── 屏幕抓取 ─────────────────────────────
+
+/// 抓取整个虚拟屏幕。
+pub fn capture_virtual_screen() -> Option<ImageBuf> {
+    let vs = virtual_screen();
+    capture_region(vs.x, vs.y, vs.w, vs.h)
+}
+
+/// 抓取屏幕矩形区域（虚拟屏幕坐标），返回不透明 BGRA 图像。
+pub fn capture_region(x: i32, y: i32, w: i32, h: i32) -> Option<ImageBuf> {
+    let dib = capture_region_dib(x, y, w, h)?;
+    Some(dib.to_image())
+}
+
+/// 抓取屏幕矩形区域到 DIB。
+pub fn capture_region_dib(x: i32, y: i32, w: i32, h: i32) -> Option<Dib> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let dib = Dib::new(w, h)?;
+    unsafe {
+        let screen = GetDC(ptr::null_mut());
+        let ok = BitBlt(
+            dib.hdc,
+            0,
+            0,
+            w,
+            h,
+            screen,
+            x,
+            y,
+            windows_sys::Win32::Graphics::Gdi::SRCCOPY | CAPTUREBLT,
+        );
+        ReleaseDC(ptr::null_mut(), screen);
+        if ok == 0 {
+            return None;
+        }
+    }
+    dib.flush();
+    Some(dib)
+}
+
+/// 抓取屏幕区域为 BGRA 原始字节（顶向下，供 ffmpeg / GIF 编码使用）。
+pub fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    let dib = capture_region_dib(x, y, w, h)?;
+    dib.flush();
+    let px = dib.px();
+    let mut out = vec![0u8; px.len() * 4];
+    for (i, &p) in px.iter().enumerate() {
+        out[i * 4] = (p & 0xff) as u8;
+        out[i * 4 + 1] = ((p >> 8) & 0xff) as u8;
+        out[i * 4 + 2] = ((p >> 16) & 0xff) as u8;
+        out[i * 4 + 3] = 0xff;
+    }
+    Some(out)
+}
+
+// ───────────────────────────── GDI 绘制辅助 ─────────────────────────────
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// 创建 GDI 字体（像素高度，含中文字体回退）。
+pub fn make_font(size_px: i32, weight: i32) -> *mut c_void {
+    let face = wide("Microsoft YaHei UI");
+    unsafe {
+        CreateFontW(
+            -size_px.max(1),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
+pub fn fill_rect(hdc: *mut c_void, r: Rect, color: u32) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    unsafe {
+        let br = CreateSolidBrush(colorref(color));
+        let rc = r.to_rect();
+        FillRect(hdc, &rc, br);
+        DeleteObject(br);
+    }
+}
+
+pub fn stroke_rect(hdc: *mut c_void, r: Rect, thickness: i32, color: u32) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    let t = thickness.max(1);
+    fill_rect(hdc, Rect::new(r.x, r.y, r.w, t), color);
+    fill_rect(hdc, Rect::new(r.x, r.bottom() - t, r.w, t), color);
+    fill_rect(hdc, Rect::new(r.x, r.y, t, r.h), color);
+    fill_rect(hdc, Rect::new(r.right() - t, r.y, t, r.h), color);
+}
+
+/// 圆角矩形（填充 + 可选描边）。
+pub fn round_rect(
+    hdc: *mut c_void,
+    r: Rect,
+    radius: i32,
+    fill: Option<u32>,
+    stroke: Option<(u32, i32)>,
+) {
+    if r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    unsafe {
+        let br = fill
+            .map(|c| CreateSolidBrush(colorref(c)))
+            .unwrap_or_else(|| GetStockObject(5)); // NULL_BRUSH
+        let (pen, own_pen) = match stroke {
+            Some((c, t)) => (CreatePen(PS_SOLID, t.max(1), colorref(c)), true),
+            None => (GetStockObject(8) as *mut c_void, false), // NULL_PEN
+        };
+        let old_br = SelectObject(hdc, br);
+        let old_pen = SelectObject(hdc, pen);
+        RoundRect(hdc, r.x, r.y, r.right(), r.bottom(), radius * 2, radius * 2);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        if fill.is_some() {
+            DeleteObject(br);
+        }
+        if own_pen {
+            DeleteObject(pen);
+        }
+    }
+}
+
+pub fn draw_line(hdc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: u32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width.max(1), colorref(color));
+        let old = SelectObject(hdc, pen);
+        MoveToEx(hdc, x0, y0, ptr::null_mut());
+        LineTo(hdc, x1, y1);
+        SelectObject(hdc, old);
+        DeleteObject(pen);
+    }
+}
+
+pub fn stroke_ellipse(hdc: *mut c_void, r: Rect, width: i32, color: u32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width.max(1), colorref(color));
+        let old_pen = SelectObject(hdc, pen);
+        let old_br = SelectObject(hdc, GetStockObject(5));
+        Ellipse(hdc, r.x, r.y, r.right(), r.bottom());
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(pen);
+    }
+}
+
+pub fn fill_ellipse(hdc: *mut c_void, r: Rect, color: u32) {
+    unsafe {
+        let br = CreateSolidBrush(colorref(color));
+        let old_pen = SelectObject(hdc, GetStockObject(8));
+        let old_br = SelectObject(hdc, br);
+        Ellipse(hdc, r.x, r.y, r.right(), r.bottom());
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(br);
+    }
+}
+
+pub fn stroke_round_rect(hdc: *mut c_void, r: Rect, radius: i32, width: i32, color: u32) {
+    round_rect(hdc, r, radius, None, Some((color, width)));
+}
+
+pub fn fill_polygon(hdc: *mut c_void, pts: &[POINT], color: u32) {
+    if pts.len() < 3 {
+        return;
+    }
+    unsafe {
+        let br = CreateSolidBrush(colorref(color));
+        let pen = CreatePen(PS_SOLID, 1, colorref(color));
+        let old_br = SelectObject(hdc, br);
+        let old_pen = SelectObject(hdc, pen);
+        Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        DeleteObject(br);
+        DeleteObject(pen);
+    }
+}
+
+/// 单行文本；`x,y` 为左上角。返回绘制宽度（像素）。
+pub fn text_at(
+    hdc: *mut c_void,
+    x: i32,
+    y: i32,
+    text: &str,
+    size: i32,
+    color: u32,
+    weight: i32,
+) -> i32 {
+    let w = wide(text);
+    unsafe {
+        let font = make_font(size, weight);
+        let old_font = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, colorref(color));
+        let mut sz: SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
+        TextOutW(hdc, x, y, w.as_ptr(), (w.len() - 1) as i32);
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+        sz.cx
+    }
+}
+
+/// 测量单行文本宽高。
+pub fn measure_text(hdc: *mut c_void, text: &str, size: i32, weight: i32) -> (i32, i32) {
+    let w = wide(text);
+    unsafe {
+        let font = make_font(size, weight);
+        let old_font = SelectObject(hdc, font);
+        let mut sz: SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+        (sz.cx, sz.cy)
+    }
+}
+
+/// 在矩形内绘制单行文本，支持水平/垂直对齐（0 左 1 中 2 右 / 垂直 0 上 1 中 2 下）。
+#[allow(clippy::too_many_arguments)]
+pub fn text_in_rect(
+    hdc: *mut c_void,
+    r: Rect,
+    text: &str,
+    size: i32,
+    color: u32,
+    weight: i32,
+    halign: i32,
+    valign: i32,
+    ellipsis: bool,
+) {
+    let w = wide(text);
+    let (tw, th) = measure_text(hdc, text, size, weight);
+    let x = match halign {
+        1 => r.x + (r.w - tw) / 2,
+        2 => r.right() - tw - 6,
+        _ => r.x + 6,
+    };
+    let y = match valign {
+        1 => r.y + (r.h - th) / 2,
+        2 => r.bottom() - th - 4,
+        _ => r.y + 3,
+    };
+    unsafe {
+        let font = make_font(size, weight);
+        let old_font = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, colorref(color));
+        if ellipsis && tw > r.w {
+            // 自行截断并追加省略号，避免多行。
+            let mut cut = text.to_string();
+            while cut.chars().count() > 1 {
+                cut.pop();
+                let probe = format!("{cut}…");
+                let (pw, _) = measure_text(hdc, &probe, size, weight);
+                if pw <= r.w {
+                    let pw_wide = wide(&probe);
+                    TextOutW(hdc, x, y, pw_wide.as_ptr(), (pw_wide.len() - 1) as i32);
+                    SelectObject(hdc, old_font);
+                    DeleteObject(font);
+                    return;
+                }
+            }
+        }
+        TextOutW(hdc, x, y, w.as_ptr(), (w.len() - 1) as i32);
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+    }
+}
+
+/// 在矩形内自动换行绘制多行文本，返回占用高度。
+pub fn text_block(
+    hdc: *mut c_void,
+    r: Rect,
+    text: &str,
+    size: i32,
+    color: u32,
+    weight: i32,
+) -> i32 {
+    let w = wide(text);
+    let mut rc = r.to_rect();
+    unsafe {
+        let font = make_font(size, weight);
+        let old_font = SelectObject(hdc, font);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, colorref(color));
+        DrawTextW(
+            hdc,
+            w.as_ptr(),
+            (w.len() - 1) as i32,
+            &mut rc,
+            0x4000 | 0x0010, // DT_EDITCONTROL? 使用 DT_WORDBREAK(0x10) | DT_NOPREFIX(0x800)
+        );
+        SelectObject(hdc, old_font);
+        DeleteObject(font);
+        rc.bottom - r.y
+    }
+}
+
+/// 把 32 位图像缩放绘制到目标 DC（最近邻，用于放大镜 / 预览 / 钉图）。
+#[allow(clippy::too_many_arguments)]
+pub fn stretch_dib(
+    hdc: *mut c_void,
+    x: i32,
+    y: i32,
+    dw: i32,
+    dh: i32,
+    buf: &ImageBuf,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+) {
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+        return;
+    }
+    let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: buf.w,
+        biHeight: -buf.h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    unsafe {
+        SetStretchBltMode(hdc, COLORONCOLOR as i32);
+        StretchDIBits(
+            hdc,
+            x,
+            y,
+            dw,
+            dh,
+            sx,
+            sy,
+            sw,
+            sh,
+            buf.px.as_ptr() as *const c_void,
+            &bmi,
+            DIB_RGB_COLORS,
+            windows_sys::Win32::Graphics::Gdi::SRCCOPY,
+        );
+    }
+}
+
+/// 将源 DIB 的指定矩形拷贝到目标 DC（仅屏幕可见区域，由 GDI 自动裁剪）。
+pub fn blit_dib(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: &Dib, sx: i32, sy: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        BitBlt(
+            hdc,
+            x,
+            y,
+            w,
+            h,
+            src.hdc,
+            sx,
+            sy,
+            windows_sys::Win32::Graphics::Gdi::SRCCOPY,
+        );
+    }
+}
+
+/// DIB 级别 BitBlt 区域拷贝（同尺寸 DIB 之间）。
+pub fn blit_between(dst: &Dib, dx: i32, dy: i32, src: &Dib, sx: i32, sy: i32, w: i32, h: i32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        BitBlt(
+            dst.hdc,
+            dx,
+            dy,
+            w,
+            h,
+            src.hdc,
+            sx,
+            sy,
+            windows_sys::Win32::Graphics::Gdi::SRCCOPY,
+        );
+    }
+}
+
+// ───────────────────────────── 像素级混合 ─────────────────────────────
+
+/// 在像素上叠加颜色（`alpha` 0..=1）。
+#[inline]
+pub fn blend_pixel(dst: &mut u32, color: u32, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let (dr, dg, db) = channels(*dst);
+    let (sr, sg, sb) = channels(color);
+    let r = (dr as f32 + (sr as f32 - dr as f32) * a)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let g = (dg as f32 + (sg as f32 - dg as f32) * a)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let b = (db as f32 + (sb as f32 - db as f32) * a)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+}
+
+/// 在图像区域上叠加纯色（用于阴影 / 半透明遮罩）。
+pub fn blend_rect(buf: &mut [u32], w: i32, h: i32, r: Rect, color: u32, alpha: f32) {
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = r.right().min(w);
+    let y1 = r.bottom().min(h);
+    for y in y0..y1 {
+        let row = (y as usize) * (w as usize);
+        for x in x0..x1 {
+            blend_pixel(&mut buf[row + x as usize], color, alpha);
+        }
+    }
+}
+
+// ───────────────────────────── 时间格式化 ─────────────────────────────
+
+/// 本地时间戳（`yyyyMMdd_HHmmss`），用于文件名。
+pub fn timestamp_name() -> String {
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+/// 本地时间戳（`yyyy-MM-dd HH:mm:ss`），用于界面提示。
+pub fn timestamp_readable() -> String {
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+/// 当前毫秒时间（单调递增，供动画使用）。
+pub fn now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}

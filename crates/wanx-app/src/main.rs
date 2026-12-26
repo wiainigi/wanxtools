@@ -189,6 +189,12 @@ fn main() {
                 wanx_stats::StatsSettings::from_value(&config.tool(wanx_stats::TOOL_ID).settings);
             host::mount_stats(&windows, stats_settings);
         }
+        if config.is_enabled(wanx_shot::TOOL_ID) {
+            let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+            let shot_settings =
+                wanx_shot::ShotSettings::from_value(&config.tool(wanx_shot::TOOL_ID).settings);
+            host::mount_shot(&windows, shot_settings, palette.accent, tx.clone());
+        }
 
         // ── 登记窗口句柄并应用初始显隐 ──
         let win_init = windows.clone();
@@ -263,6 +269,8 @@ fn main() {
                                 if tool_id == wanx_launcher::TOOL_ID {
                                     // 已打开时再次按快捷键则关闭窗口。
                                     host::toggle_launcher(&win_loop, cx);
+                                } else if tool_id == wanx_shot::TOOL_ID {
+                                    host::trigger_shot(&win_loop);
                                 }
                             }
                             HostEvent::ClickOutside => host::hide_launcher(&win_loop),
@@ -275,6 +283,7 @@ fn main() {
                                 LauncherCommand::QuitApp => {
                                     saver.flush();
                                     host::flush_stats(&win_loop);
+                                    host::unmount_shot(&win_loop);
                                     tray::shutdown();
                                     std::process::exit(0);
                                 }
@@ -327,9 +336,13 @@ fn main() {
                                 host::show_settings(&win_loop);
                                 cx.activate(true);
                             }
+                            HostEvent::TrayClick => {
+                                let _ = host::tray_click(&win_loop);
+                            }
                             HostEvent::TrayQuit => {
                                 saver.flush();
                                 host::flush_stats(&win_loop);
+                                host::unmount_shot(&win_loop);
                                 tray::shutdown();
                                 std::process::exit(0);
                             }
@@ -339,6 +352,12 @@ fn main() {
                             }
                             HostEvent::SyncStats { settings } => {
                                 host::sync_stats(&win_loop, settings);
+                            }
+                            HostEvent::SyncShot { settings, accent } => {
+                                host::sync_shot(&win_loop, settings, accent);
+                            }
+                            HostEvent::PersistShot { settings } => {
+                                host::persist_shot(&win_loop, cx, settings);
                             }
                         }
                     }

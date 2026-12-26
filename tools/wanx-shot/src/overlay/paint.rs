@@ -1,0 +1,1122 @@
+//! 覆盖层绘制：选区 / 放大镜 / 尺寸标签 / 标注编辑 / 工具栏 / 长截图预览 / 弹窗。
+
+use super::{Dialog, Edit, Mode, Session, TOOLBAR_ACTIONS, TbAction, ToolbarLayout};
+use crate::annot::{AnnoKind, Tool, draw_icon, text_layout};
+use crate::gdi::{
+    Rect, blend_rect, blit_between, blit_dib, draw_line, fill_ellipse, fill_rect, measure_text,
+    now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block, text_in_rect,
+};
+use crate::settings::Quality;
+use windows_sys::Win32::Graphics::Gdi::HDC;
+
+// ───────────────────────────── 配色 ─────────────────────────────
+
+const COL_PANEL: u32 = 0xFF16_1C28;
+const COL_BORDER: u32 = 0xFF2F_3C54;
+const COL_TEXT: u32 = 0xFFE8_EBF2;
+const COL_TEXT_DIM: u32 = 0xFF8E_9BB3;
+const COL_CHIP: u32 = 0xFF22_2B3C;
+const COL_CHIP_BORDER: u32 = 0xFF3A_4863;
+const COL_CHIP_HOVER: u32 = 0xFF2C_374D;
+const COL_DARK: u32 = 0xFF0B_0E14;
+
+fn opaque(c: u32) -> u32 {
+    0xFF00_0000 | (c & 0x00FF_FFFF)
+}
+
+fn hovered(r: Rect, cursor: (i32, i32)) -> bool {
+    r.contains(cursor.0, cursor.1)
+}
+
+// ───────────────────────────── 放大镜几何 ─────────────────────────────
+
+const MAG_SRC_W: i32 = 21;
+const MAG_SRC_H: i32 = 13;
+const MAG_ZOOM: i32 = 8;
+const MAG_VW: i32 = MAG_SRC_W * MAG_ZOOM; // 168
+const MAG_VH: i32 = MAG_SRC_H * MAG_ZOOM; // 104
+const MAG_PAD: i32 = 8;
+const MAG_W: i32 = MAG_VW + MAG_PAD * 2; // 184
+const MAG_H: i32 = MAG_PAD + MAG_VH + 8 + 30 + 6 + 18 + MAG_PAD; // 182
+
+// ───────────────────────────── 入口 ─────────────────────────────
+
+/// 将当前会话绘制到 `session.back`（与屏幕等大的离屏 DIB）。
+pub(crate) fn paint_session(s: &mut Session) {
+    // 1) 刷新标注合成缓存
+    if let Mode::Editing(edit) = &mut s.mode {
+        if edit.long.is_none() && (edit.comp_dirty || edit.comp.is_none()) {
+            edit.comp = crate::annot::compose(&edit.base, &edit.objects);
+            edit.comp_dirty = false;
+        }
+    }
+    // 2) 绘制场景
+    match s.mode {
+        Mode::Hover | Mode::Dragging { .. } => paint_selection(s),
+        Mode::Editing(_) => paint_edit_scene(s),
+    }
+    // 3) 弹窗（覆盖在场景之上）
+    if let Some(dialog) = s.dialog.clone() {
+        let bw = s.back.w;
+        let bh = s.back.h;
+        s.back.flush();
+        {
+            let px = s.back.px_mut();
+            blend_rect(px, bw, bh, Rect::new(0, 0, bw, bh), rgb(0x000000), 0.36);
+        }
+        let hdc = s.back.hdc;
+        paint_dialog(
+            hdc,
+            s.screen.w,
+            s.screen.h,
+            &dialog,
+            opaque(s.accent),
+            s.cursor,
+        );
+    }
+}
+
+// ───────────────────────────── 选区阶段 ─────────────────────────────
+
+fn paint_selection(s: &Session) {
+    let sw = s.screen.w;
+    let sh = s.screen.h;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    blit_between(&s.back, 0, 0, &s.dim_dib, 0, 0, sw, sh);
+    let hdc = s.back.hdc;
+    let accent = opaque(s.accent);
+    match &s.mode {
+        Mode::Hover => {
+            if let Some((r, title)) = &s.hovered {
+                if r.w > 0 && r.h > 0 {
+                    blit_dib(hdc, r.x, r.y, r.w, r.h, &s.shot_dib, r.x, r.y);
+                    stroke_rect(hdc, *r, 2, accent);
+                    draw_window_tag(s, hdc, *r, title);
+                }
+            }
+            draw_top_hint(hdc, sw, "拖动鼠标框选截图区域 · Esc 退出", accent);
+        }
+        Mode::Dragging { start } => {
+            let r = Rect::from_points(start.0, start.1, s.cursor.0, s.cursor.1);
+            if r.w > 0 && r.h > 0 {
+                blit_dib(hdc, r.x, r.y, r.w, r.h, &s.shot_dib, r.x, r.y);
+                stroke_rect(hdc, r, 2, accent);
+                draw_corner_marks(hdc, r, accent);
+            }
+            draw_size_tag(s, hdc, r);
+        }
+        Mode::Editing(_) => {}
+    }
+    paint_magnifier(s, hdc);
+}
+
+fn draw_top_hint(hdc: HDC, sw: i32, text: &str, accent: u32) {
+    let (tw, _) = measure_text(hdc, text, 12, 500);
+    let w = tw + 40;
+    let r = Rect::new(((sw - w) / 2).max(8), 14, w, 30);
+    round_rect(hdc, r.offset(0, 3), 15, Some(rgb(0x05070c)), None);
+    round_rect(hdc, r, 15, Some(rgb(0x10151F)), Some((rgb(0x33405A), 1)));
+    fill_ellipse(hdc, Rect::new(r.x + 14, r.y + 11, 8, 8), accent);
+    text_at(hdc, r.x + 28, r.y + 7, text, 12, COL_TEXT, 500);
+}
+
+fn truncate_title(s: &str, max_chars: usize) -> String {
+    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = clean.chars().count();
+    if n <= max_chars {
+        clean
+    } else {
+        let mut t: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn draw_window_tag(s: &Session, hdc: HDC, r: Rect, title: &str) {
+    let sw = s.screen.w;
+    let label = if title.trim().is_empty() {
+        format!("{} × {}", r.w, r.h)
+    } else {
+        format!("{}  ·  {} × {}", truncate_title(title, 20), r.w, r.h)
+    };
+    let (tw, _) = measure_text(hdc, &label, 12, 600);
+    let tag_w = tw + 18;
+    let tag_h = 24;
+    let mut x = r.x;
+    let mut y = r.y - tag_h - 4;
+    if y < 4 {
+        y = r.y + 6;
+        if y + tag_h > s.screen.h - 4 {
+            y = (r.y - tag_h - 4).max(4);
+        }
+    }
+    if x + tag_w > sw - 4 {
+        x = sw - 4 - tag_w;
+    }
+    if x < 4 {
+        x = 4;
+    }
+    let tag = Rect::new(x, y, tag_w, tag_h);
+    round_rect(hdc, tag.offset(0, 3), 6, Some(rgb(0x05070C)), None);
+    round_rect(
+        hdc,
+        tag,
+        6,
+        Some(rgb(0x0F1626)),
+        Some((opaque(s.accent), 1)),
+    );
+    text_in_rect(hdc, tag, &label, 12, COL_TEXT, 600, 1, 1, false);
+}
+
+fn draw_size_tag(s: &Session, hdc: HDC, r: Rect) {
+    let sw = s.screen.w;
+    let sh = s.screen.h;
+    let label = format!("宽 {}px × 高 {}px", r.w.max(0), r.h.max(0));
+    let (tw, _) = measure_text(hdc, &label, 12, 600);
+    let tag_w = tw + 18;
+    let tag_h = 24;
+    // 默认在选区左上方；若贴近屏幕上沿则移到选区内；再按右/下边界回退。
+    let mut x = r.x;
+    let mut y = r.y - tag_h - 4;
+    if y < 4 {
+        y = r.y + 6;
+        if y + tag_h > sh - 4 {
+            y = (r.y - tag_h - 4).max(4);
+        }
+    }
+    if x + tag_w > sw - 4 {
+        x = sw - 4 - tag_w;
+    }
+    if x < 4 {
+        x = 4;
+    }
+    if y + tag_h > sh - 4 {
+        y = (sh - 4 - tag_h).max(4);
+    }
+    let tag = Rect::new(x, y, tag_w, tag_h);
+    round_rect(hdc, tag.offset(0, 3), 6, Some(rgb(0x05070C)), None);
+    round_rect(hdc, tag, 6, Some(opaque(s.accent)), None);
+    text_in_rect(hdc, tag, &label, 12, rgb(0x0B0E14), 700, 1, 1, false);
+}
+
+fn draw_corner_marks(hdc: HDC, r: Rect, accent: u32) {
+    const M: i32 = 6;
+    let pts = [
+        (r.x, r.y),
+        (r.right() - M, r.y),
+        (r.x, r.bottom() - M),
+        (r.right() - M, r.bottom() - M),
+    ];
+    for (x, y) in pts {
+        let cr = Rect::new(x, y, M, M);
+        fill_rect(hdc, cr.inflate(1), rgb(0x0B0F17));
+        fill_rect(hdc, cr, accent);
+    }
+}
+
+fn paint_magnifier(s: &Session, hdc: HDC) {
+    let sw = s.screen.w;
+    let sh = s.screen.h;
+    let (cx, cy) = s.cursor;
+    let mut mx = cx + 20;
+    let mut my = cy + 20;
+    if mx + MAG_W > sw - 6 {
+        mx = cx - 20 - MAG_W;
+    }
+    if my + MAG_H > sh - 6 {
+        my = cy - 20 - MAG_H;
+    }
+    mx = mx.clamp(6, (sw - MAG_W - 6).max(6));
+    my = my.clamp(6, (sh - MAG_H - 6).max(6));
+
+    // 阴影 + 面板
+    round_rect(
+        hdc,
+        Rect::new(mx + 2, my + 5, MAG_W, MAG_H),
+        13,
+        Some(rgb(0x05070C)),
+        None,
+    );
+    round_rect(
+        hdc,
+        Rect::new(mx, my, MAG_W, MAG_H),
+        10,
+        Some(rgb(0x141A26)),
+        Some((opaque(s.accent), 1)),
+    );
+
+    let vx = mx + MAG_PAD;
+    let vy = my + MAG_PAD;
+    let view = Rect::new(vx, vy, MAG_VW, MAG_VH);
+    fill_rect(hdc, view, rgb(0x0B0F17));
+
+    if s.shot.w >= MAG_SRC_W && s.shot.h >= MAG_SRC_H {
+        let sx0 = (cx - MAG_SRC_W / 2).clamp(0, s.shot.w - MAG_SRC_W);
+        let sy0 = (cy - MAG_SRC_H / 2).clamp(0, s.shot.h - MAG_SRC_H);
+        stretch_dib(
+            hdc, vx, vy, MAG_VW, MAG_VH, &s.shot, sx0, sy0, MAG_SRC_W, MAG_SRC_H,
+        );
+
+        let cell_x = vx + (cx - sx0) * MAG_ZOOM;
+        let cell_y = vy + (cy - sy0) * MAG_ZOOM;
+        let mid_x = cell_x + MAG_ZOOM / 2;
+        let mid_y = cell_y + MAG_ZOOM / 2;
+        // 十字线：深色底线 + 亮色前景，任意底色下均可辨认
+        draw_line(hdc, vx, mid_y, vx + MAG_VW - 1, mid_y, 1, rgb(0x0B0F17));
+        draw_line(
+            hdc,
+            vx,
+            mid_y + 1,
+            vx + MAG_VW - 1,
+            mid_y + 1,
+            1,
+            rgb(0xF5F7FB),
+        );
+        draw_line(hdc, mid_x, vy, mid_x, vy + MAG_VH - 1, 1, rgb(0x0B0F17));
+        draw_line(
+            hdc,
+            mid_x + 1,
+            vy,
+            mid_x + 1,
+            vy + MAG_VH - 1,
+            1,
+            rgb(0xF5F7FB),
+        );
+        // 当前像素格：深色外框 + 主题色内框
+        let cell = Rect::new(cell_x, cell_y, MAG_ZOOM, MAG_ZOOM);
+        stroke_rect(hdc, cell.inflate(2), 1, rgb(0x000000));
+        stroke_rect(hdc, cell.inflate(1), 2, rgb(0xFFFFFF));
+        stroke_rect(hdc, cell, 2, opaque(s.accent));
+    }
+    stroke_rect(hdc, view, 1, rgb(0x3A4863));
+
+    // 像素颜色
+    let row_y = vy + MAG_VH + 8;
+    let color = s.cursor_color();
+    let swatch = Rect::new(vx, row_y + 4, 22, 22);
+    fill_rect(hdc, swatch.inflate(1), rgb(0x000000));
+    fill_rect(hdc, swatch, opaque(color));
+    stroke_rect(hdc, swatch, 1, rgb(0xFFFFFF));
+    let value = s.color_mode.format(color);
+    text_at(hdc, vx + 32, row_y + 7, &value, 14, rgb(0xF2F4F8), 600);
+    text_in_rect(
+        hdc,
+        Rect::new(vx, row_y + 4, MAG_VW, 22),
+        s.color_mode.label(),
+        11,
+        COL_TEXT_DIM,
+        600,
+        2,
+        1,
+        false,
+    );
+
+    // 快捷键提示 / 复制反馈
+    let hint_y = row_y + 36;
+    if now_ms() < s.copy_flash_until {
+        let t = format!("已复制 {value}");
+        text_at(hdc, vx, hint_y, &t, 11, opaque(s.accent), 600);
+    } else {
+        text_at(
+            hdc,
+            vx,
+            hint_y,
+            "Shift 颜色模式 · C 复制色值",
+            11,
+            COL_TEXT_DIM,
+            400,
+        );
+    }
+}
+
+// ───────────────────────────── 编辑阶段 ─────────────────────────────
+
+fn paint_edit_scene(s: &mut Session) {
+    let sw = s.screen.w;
+    let sh = s.screen.h;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    blit_between(&s.back, 0, 0, &s.dim_dib, 0, 0, sw, sh);
+    let hdc = s.back.hdc;
+    let accent = opaque(s.accent);
+    let cursor = s.cursor;
+
+    let Mode::Editing(edit) = &s.mode else {
+        return;
+    };
+    let ox = edit.origin.0;
+    let oy = edit.origin.1;
+    let sel = Rect::new(ox, oy, edit.base.w, edit.base.h);
+
+    // 长截图模式
+    if let Some(long) = &edit.long {
+        let frame = &long.last_frame;
+        if frame.w > 0 && frame.h > 0 {
+            stretch_dib(hdc, ox, oy, frame.w, frame.h, frame, 0, 0, frame.w, frame.h);
+        }
+        stroke_rect(hdc, sel, 2, accent);
+        let (panel, preview, finish, cancel) = long_preview_layout(sw, sh, sel);
+        s.long_finish = finish;
+        s.long_cancel = cancel;
+        draw_long_preview(
+            hdc,
+            panel,
+            preview,
+            finish,
+            cancel,
+            &long.stitched,
+            accent,
+            cursor,
+        );
+        draw_top_hint(
+            hdc,
+            sw,
+            "长截图模式：向下滚动页面自动拼接 · Enter 完成 · Esc 取消",
+            accent,
+        );
+        return;
+    }
+
+    // 选区图像（合成结果）
+    if let Some(comp) = &edit.comp {
+        blit_between(&s.back, ox, oy, comp, 0, 0, comp.w, comp.h);
+    }
+    stroke_rect(hdc, sel, 2, accent);
+
+    // 选中对象与缩放手柄
+    if let Some(index) = edit.selected {
+        if let Some(obj) = edit.objects.get(index) {
+            let b = obj.bounds();
+            let sb = Rect::new(ox + b.x, oy + b.y, b.w, b.h);
+            stroke_rect(hdc, sb.inflate(1), 1, rgb(0x000000));
+            stroke_rect(hdc, sb, 1, accent);
+            if obj.supports_resize() {
+                for (hx, hy) in handle_points(ox, oy, b) {
+                    let hr = Rect::new(hx - 4, hy - 4, 8, 8);
+                    fill_rect(hdc, hr.inflate(1), rgb(0x0B0F17));
+                    fill_rect(hdc, hr, rgb(0xFFFFFF));
+                    stroke_rect(hdc, hr, 1, accent);
+                }
+            }
+        }
+    }
+
+    // 文字编辑光标 / 占位提示
+    if let Some(index) = edit.text_edit {
+        if let Some(obj) = edit.objects.get(index) {
+            if let AnnoKind::Text { pos, text, size } = &obj.kind {
+                let (tw, _th) = text_layout(text, *size);
+                let cx = ox + pos.0 + tw + 1;
+                let cy = oy + pos.1;
+                let caret_h = ((*size as f32) * 1.15).round() as i32;
+                fill_rect(hdc, Rect::new(cx, cy, 2, caret_h.max(8)), accent);
+                if text.is_empty() {
+                    text_at(
+                        hdc,
+                        ox + pos.0,
+                        oy + pos.1,
+                        "输入文字…",
+                        *size,
+                        rgb(0x9AA6BB),
+                        500,
+                    );
+                }
+            }
+        }
+    }
+
+    // 工具栏
+    let layout = toolbar_layout(sw, sh, sel);
+    let hover = if layout.valid {
+        (0..TOOLBAR_ACTIONS.len()).find(|&i| layout.items[i].contains(cursor.0, cursor.1))
+    } else {
+        None
+    };
+    s.toolbar = layout;
+    s.toolbar_hover = hover;
+    draw_toolbar(hdc, &layout, edit, accent, hover, sw, sh);
+}
+
+fn handle_points(ox: i32, oy: i32, bounds: Rect) -> [(i32, i32); 8] {
+    let x = bounds.x + ox;
+    let y = bounds.y + oy;
+    let r = x + bounds.w;
+    let b = y + bounds.h;
+    let cx = x + bounds.w / 2;
+    let cy = y + bounds.h / 2;
+    [
+        (x, y),
+        (cx, y),
+        (r, y),
+        (r, cy),
+        (r, b),
+        (cx, b),
+        (x, b),
+        (x, cy),
+    ]
+}
+
+fn toolbar_layout(sw: i32, sh: i32, sel: Rect) -> ToolbarLayout {
+    const BTN: i32 = 34;
+    const GAP: i32 = 2;
+    const PAD: i32 = 8;
+    let n = TOOLBAR_ACTIONS.len() as i32;
+    let bw = n * BTN + (n - 1) * GAP + PAD * 2;
+    let bh = BTN + PAD * 2;
+    let mut x = sel.x + (sel.w - bw) / 2;
+    let max_x = (sw - bw - 8).max(8);
+    x = x.clamp(8, max_x);
+    let mut y = sel.bottom() + 10;
+    if y + bh > sh - 8 {
+        y = sel.y - bh - 10;
+    }
+    if y < 8 {
+        y = 8;
+    }
+    let bar = Rect::new(x, y, bw, bh);
+    let mut items = [Rect::default(); 17];
+    for (i, slot) in items.iter_mut().enumerate().take(n as usize) {
+        *slot = Rect::new(x + PAD + i as i32 * (BTN + GAP), y + PAD, BTN, BTN);
+    }
+    ToolbarLayout {
+        bar,
+        items,
+        valid: true,
+    }
+}
+
+fn draw_toolbar(
+    hdc: HDC,
+    layout: &ToolbarLayout,
+    edit: &Edit,
+    accent: u32,
+    hover: Option<usize>,
+    sw: i32,
+    sh: i32,
+) {
+    if !layout.valid {
+        return;
+    }
+    round_rect(hdc, layout.bar.offset(0, 4), 12, Some(rgb(0x05070C)), None);
+    round_rect(hdc, layout.bar, 10, Some(COL_PANEL), Some((COL_BORDER, 1)));
+    for (i, (action, icon, _)) in TOOLBAR_ACTIONS.iter().enumerate() {
+        let r = layout.items[i];
+        let active = matches!(action, TbAction::Tool(t) if *t == edit.tool && *t != Tool::Pointer);
+        let hov = hover == Some(i);
+        let (bg, fg) = if active {
+            (Some(accent), COL_DARK)
+        } else if hov {
+            (
+                Some(crate::gdi::mix(COL_PANEL, accent, 0.30)),
+                rgb(0xFFFFFF),
+            )
+        } else {
+            (None, rgb(0xD5DBE7))
+        };
+        if let Some(c) = bg {
+            round_rect(hdc, r, 7, Some(c), None);
+        }
+        draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, fg);
+    }
+    if let Some(i) = hover {
+        let label = TOOLBAR_ACTIONS[i].2;
+        let (tw, _) = measure_text(hdc, label, 12, 600);
+        let w = tw + 18;
+        let h = 24;
+        let item = layout.items[i];
+        let mut x = item.x + item.w / 2 - w / 2;
+        let max_x = (sw - w - 8).max(8);
+        x = x.clamp(8, max_x);
+        let mut y = layout.bar.y - h - 8;
+        if y < 6 {
+            y = layout.bar.bottom() + 8;
+        }
+        if y + h > sh - 6 {
+            y = (sh - h - 6).max(6);
+        }
+        let rr = Rect::new(x, y, w, h);
+        round_rect(hdc, rr.offset(0, 3), 6, Some(rgb(0x05070C)), None);
+        round_rect(hdc, rr, 6, Some(rgb(0x0F1420)), Some((accent, 1)));
+        text_in_rect(hdc, rr, label, 12, COL_TEXT, 600, 1, 1, false);
+    }
+}
+
+fn long_preview_layout(sw: i32, sh: i32, sel: Rect) -> (Rect, Rect, Rect, Rect) {
+    const PW: i32 = 232;
+    let vis = sel.intersect(&Rect::new(0, 0, sw, sh));
+    let ph = vis.h.clamp(300, 560).min((sh - 32).max(240)).max(240);
+    let gap = 16;
+    let mut px = if sw - vis.right() >= PW + gap + 12 {
+        vis.right() + gap
+    } else if vis.x >= PW + gap + 12 {
+        vis.x - gap - PW
+    } else if sw - vis.right() >= vis.x {
+        sw - PW - 12
+    } else {
+        12
+    };
+    px = px.clamp(8, (sw - PW - 8).max(8));
+    let max_py = (sh - ph - 12).max(12);
+    let py = (vis.y + (vis.h - ph) / 2).clamp(12, max_py);
+    let panel = Rect::new(px, py, PW, ph);
+    let by = py + ph - 40;
+    let hint_y = by - 22;
+    let preview = Rect::new(px + 12, py + 40, PW - 24, (hint_y - 6 - (py + 40)).max(40));
+    let bw = (PW - 24 - 8) / 2;
+    let cancel = Rect::new(px + 12, by, bw, 30);
+    let finish = Rect::new(cancel.right() + 8, by, bw, 30);
+    (panel, preview, finish, cancel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_long_preview(
+    hdc: HDC,
+    panel: Rect,
+    preview: Rect,
+    finish: Rect,
+    cancel: Rect,
+    stitched: &crate::gdi::ImageBuf,
+    accent: u32,
+    cursor: (i32, i32),
+) {
+    round_rect(hdc, panel.offset(0, 5), 13, Some(rgb(0x05070C)), None);
+    round_rect(hdc, panel, 12, Some(COL_PANEL), Some((COL_BORDER, 1)));
+    round_rect(
+        hdc,
+        Rect::new(panel.x + 12, panel.y + 13, 4, 14),
+        2,
+        Some(accent),
+        None,
+    );
+    text_at(
+        hdc,
+        panel.x + 22,
+        panel.y + 10,
+        "长截图预览",
+        13,
+        COL_TEXT,
+        700,
+    );
+    text_in_rect(
+        hdc,
+        Rect::new(panel.x, panel.y + 10, panel.w - 12, 18),
+        &format!("{} × {}", stitched.w, stitched.h),
+        11,
+        COL_TEXT_DIM,
+        500,
+        2,
+        0,
+        false,
+    );
+
+    round_rect(
+        hdc,
+        preview,
+        8,
+        Some(rgb(0x0D121B)),
+        Some((rgb(0x27324A), 1)),
+    );
+    if stitched.w > 0 && stitched.h > 0 {
+        let avail_w = (preview.w - 12).max(1);
+        let avail_h = (preview.h - 12).max(1);
+        let scale = (avail_w as f32 / stitched.w as f32)
+            .min(avail_h as f32 / stitched.h as f32)
+            .min(1.0);
+        let dw = ((stitched.w as f32 * scale).round() as i32).max(1);
+        let dh = ((stitched.h as f32 * scale).round() as i32).max(1);
+        let dx = preview.x + (preview.w - dw) / 2;
+        let dy = preview.y + 6;
+        stretch_dib(hdc, dx, dy, dw, dh, stitched, 0, 0, stitched.w, stitched.h);
+        stroke_rect(hdc, Rect::new(dx, dy, dw, dh), 1, accent);
+    }
+
+    text_at(
+        hdc,
+        panel.x + 12,
+        finish.y - 22,
+        "滚轮向下滚动页面，自动拼接",
+        11,
+        COL_TEXT_DIM,
+        400,
+    );
+    draw_button(hdc, cancel, "取消", false, accent, hovered(cancel, cursor));
+    draw_button(hdc, finish, "完成", true, accent, hovered(finish, cursor));
+}
+
+// ───────────────────────────── 通用控件 ─────────────────────────────
+
+fn draw_panel(hdc: HDC, r: Rect, accent: u32, title: &str) {
+    round_rect(hdc, r.offset(0, 6), 15, Some(rgb(0x05070C)), None);
+    round_rect(hdc, r, 12, Some(COL_PANEL), Some((COL_BORDER, 1)));
+    round_rect(
+        hdc,
+        Rect::new(r.x + 24, r.y + 21, 4, 16),
+        2,
+        Some(accent),
+        None,
+    );
+    text_at(hdc, r.x + 36, r.y + 18, title, 16, COL_TEXT, 700);
+}
+
+fn draw_label(hdc: HDC, x: i32, y: i32, text: &str) {
+    text_at(hdc, x, y, text, 12, COL_TEXT_DIM, 500);
+}
+
+fn draw_button(hdc: HDC, r: Rect, label: &str, primary: bool, accent: u32, hov: bool) {
+    if primary {
+        let fill = if hov {
+            crate::gdi::mix(accent, rgb(0xFFFFFF), 0.14)
+        } else {
+            accent
+        };
+        round_rect(hdc, r, 8, Some(fill), None);
+        text_in_rect(hdc, r, label, 13, rgb(0x0B0E14), 700, 1, 1, false);
+    } else {
+        let fill = if hov { COL_CHIP_HOVER } else { COL_CHIP };
+        round_rect(
+            hdc,
+            r,
+            8,
+            Some(fill),
+            Some((if hov { COL_BORDER } else { COL_CHIP_BORDER }, 1)),
+        );
+        text_in_rect(hdc, r, label, 13, COL_TEXT, 500, 1, 1, false);
+    }
+}
+
+fn draw_chip(hdc: HDC, r: Rect, label: &str, active: bool, accent: u32, hov: bool) {
+    if active {
+        round_rect(hdc, r, 7, Some(accent), None);
+        text_in_rect(hdc, r, label, 13, rgb(0x0B0E14), 700, 1, 1, false);
+    } else {
+        let fill = if hov { COL_CHIP_HOVER } else { COL_CHIP };
+        round_rect(
+            hdc,
+            r,
+            7,
+            Some(fill),
+            Some((if hov { COL_BORDER } else { COL_CHIP_BORDER }, 1)),
+        );
+        text_in_rect(hdc, r, label, 13, COL_TEXT, 500, 1, 1, false);
+    }
+}
+
+fn draw_check(hdc: HDC, x: i32, y: i32, on: bool, accent: u32) {
+    let r = Rect::new(x, y, 18, 18);
+    if on {
+        round_rect(hdc, r, 4, Some(accent), None);
+        draw_line(hdc, x + 4, y + 9, x + 8, y + 13, 2, rgb(0x0B0E14));
+        draw_line(hdc, x + 8, y + 13, x + 14, y + 5, 2, rgb(0x0B0E14));
+    } else {
+        round_rect(hdc, r, 4, Some(rgb(0x1D2534)), Some((rgb(0x4A5A78), 1)));
+    }
+}
+
+fn draw_toggle_row(hdc: HDC, r: Rect, label: &str, on: bool, accent: u32, hov: bool) {
+    if hov {
+        round_rect(hdc, r, 7, Some(rgb(0x1F2839)), None);
+    }
+    draw_check(hdc, r.x + 2, r.y + (r.h - 18) / 2, on, accent);
+    text_at(
+        hdc,
+        r.x + 30,
+        r.y + (r.h - 17) / 2,
+        label,
+        13,
+        COL_TEXT,
+        500,
+    );
+}
+
+fn short_display(text: &str) -> String {
+    let max = 160usize;
+    let count = text.chars().count();
+    if count <= max {
+        text.to_string()
+    } else {
+        let mut t: String = text.chars().take(max).collect();
+        t.push('…');
+        t
+    }
+}
+
+// ───────────────────────────── 弹窗布局 ─────────────────────────────
+
+const CHIP_H: i32 = 30;
+const BTN_H: i32 = 34;
+
+const GIF_FPS: [u32; 5] = [5, 10, 15, 20, 30];
+const VIDEO_FPS: [u32; 4] = [15, 24, 30, 60];
+
+struct GifLayout {
+    panel: Rect,
+    fps: [(u32, Rect); 5],
+    quality: [(Quality, Rect); 3],
+    cancel: Rect,
+    start: Rect,
+}
+
+impl GifLayout {
+    fn new(sw: i32, sh: i32) -> Self {
+        let pw = 384.min((sw - 16).max(240));
+        let ph = 270;
+        let p = Rect::new(((sw - pw) / 2).max(8), ((sh - ph) / 2).max(8), pw, ph);
+        let x0 = p.x + 24;
+        let mut fps = [(0u32, Rect::default()); 5];
+        for (i, v) in GIF_FPS.iter().enumerate() {
+            fps[i] = (*v, Rect::new(x0 + i as i32 * 64, p.y + 80, 56, CHIP_H));
+        }
+        let mut quality = [(Quality::Low, Rect::default()); 3];
+        for (i, q) in Quality::ALL.iter().enumerate() {
+            quality[i] = (*q, Rect::new(x0 + i as i32 * 96, p.y + 148, 88, CHIP_H));
+        }
+        let by = p.y + ph - 56;
+        let start = Rect::new(p.x + pw - 24 - 104, by, 104, BTN_H);
+        let cancel = Rect::new(start.x - 10 - 84, by, 84, BTN_H);
+        Self {
+            panel: p,
+            fps,
+            quality,
+            cancel,
+            start,
+        }
+    }
+}
+
+struct VideoLayout {
+    panel: Rect,
+    fps: [(u32, Rect); 4],
+    quality: [(Quality, Rect); 3],
+    sys: Rect,
+    mic: Rect,
+    toolbar: Rect,
+    cancel: Rect,
+    start: Rect,
+}
+
+impl VideoLayout {
+    fn new(sw: i32, sh: i32) -> Self {
+        let pw = 404.min((sw - 16).max(240));
+        let ph = 392;
+        let p = Rect::new(((sw - pw) / 2).max(8), ((sh - ph) / 2).max(8), pw, ph);
+        let x0 = p.x + 24;
+        let inner = pw - 48;
+        let mut fps = [(0u32, Rect::default()); 4];
+        for (i, v) in VIDEO_FPS.iter().enumerate() {
+            fps[i] = (*v, Rect::new(x0 + i as i32 * 82, p.y + 78, 74, CHIP_H));
+        }
+        let mut quality = [(Quality::Low, Rect::default()); 3];
+        for (i, q) in Quality::ALL.iter().enumerate() {
+            quality[i] = (*q, Rect::new(x0 + i as i32 * 96, p.y + 144, 88, CHIP_H));
+        }
+        let sys = Rect::new(x0, p.y + 190, inner, 30);
+        let mic = Rect::new(x0, p.y + 224, inner, 30);
+        let toolbar = Rect::new(x0, p.y + 258, inner, 30);
+        let by = p.y + ph - 56;
+        let start = Rect::new(p.x + pw - 24 - 104, by, 104, BTN_H);
+        let cancel = Rect::new(start.x - 10 - 84, by, 84, BTN_H);
+        Self {
+            panel: p,
+            fps,
+            quality,
+            sys,
+            mic,
+            toolbar,
+            cancel,
+            start,
+        }
+    }
+}
+
+struct SimpleLayout {
+    panel: Rect,
+    text: Rect,
+    wrap: Rect,
+    copy: Option<Rect>,
+    ok: Rect,
+}
+
+impl SimpleLayout {
+    fn new(sw: i32, sh: i32, pw: i32, ph: i32, with_copy: bool) -> Self {
+        let pw = pw.min((sw - 16).max(240));
+        let p = Rect::new(((sw - pw) / 2).max(8), ((sh - ph) / 2).max(8), pw, ph);
+        let text = Rect::new(p.x + 24, p.y + 54, pw - 48, 84);
+        let wrap = Rect::new(text.x + 8, text.y + 8, text.w - 16, text.h - 16);
+        let by = p.y + ph - 56;
+        let ok = Rect::new(p.x + pw - 24 - 84, by, 84, BTN_H);
+        let copy = if with_copy {
+            Some(Rect::new(ok.x - 10 - 96, by, 96, BTN_H))
+        } else {
+            None
+        };
+        Self {
+            panel: p,
+            text,
+            wrap,
+            copy,
+            ok,
+        }
+    }
+}
+
+// ───────────────────────────── 弹窗命中 ─────────────────────────────
+
+/// 返回覆盖层坐标 `(x, y)` 命中的弹窗控件；未命中返回 `None`（点击穿透无效，不关闭弹窗）。
+pub(crate) fn dialog_hit(
+    sw: i32,
+    sh: i32,
+    dialog: &Dialog,
+    x: i32,
+    y: i32,
+) -> Option<super::DlgHit> {
+    use super::DlgHit;
+    match dialog {
+        Dialog::Gif(_) => {
+            let l = GifLayout::new(sw, sh);
+            for (v, r) in l.fps.iter() {
+                if r.contains(x, y) {
+                    return Some(DlgHit::GifFps(*v));
+                }
+            }
+            for (q, r) in l.quality.iter() {
+                if r.contains(x, y) {
+                    return Some(DlgHit::GifQuality(*q));
+                }
+            }
+            if l.start.contains(x, y) {
+                return Some(DlgHit::Start);
+            }
+            if l.cancel.contains(x, y) {
+                return Some(DlgHit::Cancel);
+            }
+            None
+        }
+        Dialog::Video(_) => {
+            let l = VideoLayout::new(sw, sh);
+            for (v, r) in l.fps.iter() {
+                if r.contains(x, y) {
+                    return Some(DlgHit::VidFps(*v));
+                }
+            }
+            for (q, r) in l.quality.iter() {
+                if r.contains(x, y) {
+                    return Some(DlgHit::VidQuality(*q));
+                }
+            }
+            if l.sys.contains(x, y) {
+                return Some(DlgHit::VidSys);
+            }
+            if l.mic.contains(x, y) {
+                return Some(DlgHit::VidMic);
+            }
+            if l.toolbar.contains(x, y) {
+                return Some(DlgHit::VidToolbar);
+            }
+            if l.start.contains(x, y) {
+                return Some(DlgHit::Start);
+            }
+            if l.cancel.contains(x, y) {
+                return Some(DlgHit::Cancel);
+            }
+            None
+        }
+        Dialog::Qr { text, .. } => {
+            let l = SimpleLayout::new(sw, sh, 440, 244, text.is_some());
+            if l.ok.contains(x, y) {
+                return Some(DlgHit::Ok);
+            }
+            if let Some(c) = l.copy {
+                if c.contains(x, y) {
+                    return Some(DlgHit::CopyText);
+                }
+            }
+            None
+        }
+        Dialog::Message { .. } => {
+            let l = SimpleLayout::new(sw, sh, 400, 206, false);
+            if l.ok.contains(x, y) {
+                return Some(DlgHit::Ok);
+            }
+            None
+        }
+    }
+}
+
+// ───────────────────────────── 弹窗绘制 ─────────────────────────────
+
+pub(crate) fn paint_dialog(
+    hdc: HDC,
+    sw: i32,
+    sh: i32,
+    dialog: &Dialog,
+    accent: u32,
+    cursor: (i32, i32),
+) {
+    match dialog {
+        Dialog::Gif(d) => {
+            let l = GifLayout::new(sw, sh);
+            let p = l.panel;
+            draw_panel(hdc, p, accent, "录制 GIF");
+            draw_label(hdc, p.x + 24, p.y + 58, "帧率");
+            for (v, r) in l.fps.iter() {
+                draw_chip(
+                    hdc,
+                    *r,
+                    &format!("{v} FPS"),
+                    *v == d.fps,
+                    accent,
+                    hovered(*r, cursor),
+                );
+            }
+            draw_label(hdc, p.x + 24, p.y + 126, "图像质量");
+            for (q, r) in l.quality.iter() {
+                draw_chip(
+                    hdc,
+                    *r,
+                    q.label(),
+                    *q == d.quality,
+                    accent,
+                    hovered(*r, cursor),
+                );
+            }
+            draw_button(
+                hdc,
+                l.cancel,
+                "取消",
+                false,
+                accent,
+                hovered(l.cancel, cursor),
+            );
+            draw_button(
+                hdc,
+                l.start,
+                "开始录制",
+                true,
+                accent,
+                hovered(l.start, cursor),
+            );
+        }
+        Dialog::Video(d) => {
+            let l = VideoLayout::new(sw, sh);
+            let p = l.panel;
+            draw_panel(hdc, p, accent, "录制视频");
+            draw_label(hdc, p.x + 24, p.y + 56, "帧率");
+            for (v, r) in l.fps.iter() {
+                draw_chip(
+                    hdc,
+                    *r,
+                    &format!("{v} FPS"),
+                    *v == d.fps,
+                    accent,
+                    hovered(*r, cursor),
+                );
+            }
+            draw_label(hdc, p.x + 24, p.y + 122, "视频质量");
+            for (q, r) in l.quality.iter() {
+                draw_chip(
+                    hdc,
+                    *r,
+                    q.label(),
+                    *q == d.quality,
+                    accent,
+                    hovered(*r, cursor),
+                );
+            }
+            draw_toggle_row(
+                hdc,
+                l.sys,
+                "录制电脑音频（系统声音）",
+                d.sys_audio,
+                accent,
+                hovered(l.sys, cursor),
+            );
+            draw_toggle_row(
+                hdc,
+                l.mic,
+                "录制麦克风",
+                d.mic,
+                accent,
+                hovered(l.mic, cursor),
+            );
+            draw_toggle_row(
+                hdc,
+                l.toolbar,
+                "录制时显示工具栏",
+                d.show_toolbar,
+                accent,
+                hovered(l.toolbar, cursor),
+            );
+            text_at(
+                hdc,
+                p.x + 24,
+                p.y + 296,
+                "不显示工具栏时，可按 F9 或单击托盘图标停止录制",
+                11,
+                COL_TEXT_DIM,
+                400,
+            );
+            draw_button(
+                hdc,
+                l.cancel,
+                "取消",
+                false,
+                accent,
+                hovered(l.cancel, cursor),
+            );
+            draw_button(
+                hdc,
+                l.start,
+                "开始录制",
+                true,
+                accent,
+                hovered(l.start, cursor),
+            );
+        }
+        Dialog::Qr { text, copied } => {
+            let l = SimpleLayout::new(sw, sh, 440, 244, text.is_some());
+            let p = l.panel;
+            draw_panel(hdc, p, accent, "识别二维码");
+            match text {
+                Some(t) => {
+                    round_rect(
+                        hdc,
+                        l.text,
+                        8,
+                        Some(rgb(0x0F141F)),
+                        Some((COL_CHIP_BORDER, 1)),
+                    );
+                    text_block(hdc, l.wrap, &short_display(t), 13, COL_TEXT, 500);
+                    if *copied {
+                        text_at(hdc, p.x + 24, p.y + 158, "已复制到剪贴板", 12, accent, 600);
+                    }
+                    if let Some(c) = l.copy {
+                        draw_button(hdc, c, "复制文本", false, accent, hovered(c, cursor));
+                    }
+                }
+                None => {
+                    text_at(
+                        hdc,
+                        p.x + 24,
+                        p.y + 66,
+                        "未在当前截图中识别到二维码。",
+                        13,
+                        COL_TEXT_DIM,
+                        500,
+                    );
+                }
+            }
+            draw_button(hdc, l.ok, "确定", true, accent, hovered(l.ok, cursor));
+        }
+        Dialog::Message { title, text } => {
+            let l = SimpleLayout::new(sw, sh, 400, 206, false);
+            draw_panel(hdc, l.panel, accent, title);
+            if l.wrap.w > 0 && l.wrap.h > 0 {
+                text_block(hdc, l.wrap, &short_display(text), 13, COL_TEXT, 500);
+            }
+            draw_button(hdc, l.ok, "确定", true, accent, hovered(l.ok, cursor));
+        }
+    }
+}

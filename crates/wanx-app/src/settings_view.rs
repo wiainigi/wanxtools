@@ -2,8 +2,8 @@
 //! 全局界面与元素统一使用 8px 圆角；内容超出高度时支持上下滚动。
 
 use crate::host::{
-    HostEvent, HostWindows, hide_settings, mount_launcher, mount_mouse, mount_stats,
-    unmount_launcher, unmount_mouse, unmount_stats,
+    HostEvent, HostWindows, hide_settings, mount_launcher, mount_mouse, mount_shot, mount_stats,
+    unmount_launcher, unmount_mouse, unmount_shot, unmount_stats,
 };
 use gpui::{
     Animation, AnimationExt, AppContext, Bounds, ClickEvent, Context, Corners, DispatchPhase, Div,
@@ -28,6 +28,7 @@ use wanx_launcher::{
     CustomCommand, LaunchHistoryEntry, LauncherCommand, LauncherSettings, QuickLaunchItem,
     StartMenuApp,
 };
+use wanx_shot::ShotSettings;
 use wanx_stats::{
     ChartRange, MouseDayPoint, StatsSettings, axis_scale, format_axis_value, mouse_series,
     x_label_indices,
@@ -277,6 +278,8 @@ pub struct SettingsView {
     capture_focus: FocusHandle,
     capture_open: bool,
     capture_error: Option<String>,
+    /// 快捷键录制弹窗当前正在绑定快捷键的工具 ID。
+    capture_tool_id: String,
     max_results_input: Entity<TextInput>,
     placeholder_input: Entity<TextInput>,
     cache_dir_input: Entity<TextInput>,
@@ -379,6 +382,7 @@ impl SettingsView {
                 capture_focus,
                 capture_open: false,
                 capture_error: None,
+                capture_tool_id: wanx_launcher::TOOL_ID.to_string(),
                 max_results_input,
                 placeholder_input,
                 cache_dir_input,
@@ -441,6 +445,11 @@ impl SettingsView {
         // HUD 配色跟随主题：同步最新深色/强调色到鼠标叠加层。
         let _ = self.tx.send(HostEvent::SyncMouse {
             settings: mouse_settings(&self.config),
+        });
+        // 截图覆盖层主题色跟随主题强调色。
+        let _ = self.tx.send(HostEvent::SyncShot {
+            settings: shot_settings(&self.config),
+            accent: Some(self.palette.accent),
         });
     }
 
@@ -548,7 +557,13 @@ impl SettingsView {
     }
 
     /// 进入快捷键录制状态：显示小窗、聚焦捕获元素，并暂停全局热键拦截。
-    fn begin_shortcut_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_shortcut_capture(
+        &mut self,
+        tool_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_tool_id = tool_id.to_string();
         self.capture_open = true;
         self.capture_error = None;
         self.error = None;
@@ -620,7 +635,8 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        match self.apply_tool_shortcut(wanx_launcher::TOOL_ID, &canonical, cx) {
+        let target_tool = self.capture_tool_id.clone();
+        match self.apply_tool_shortcut(&target_tool, &canonical, cx) {
             Ok(()) => {
                 self.capture_open = false;
                 self.capture_error = None;
@@ -835,6 +851,18 @@ impl SettingsView {
                 unmount_stats(&self.host);
             }
         }
+        if id == wanx_shot::TOOL_ID {
+            if enabled {
+                mount_shot(
+                    &self.host,
+                    shot_settings(&self.config),
+                    self.palette.accent,
+                    self.tx.clone(),
+                );
+            } else {
+                unmount_shot(&self.host);
+            }
+        }
         self.persist(cx);
     }
 
@@ -896,6 +924,90 @@ impl SettingsView {
         self.config.set_tool(wanx_stats::TOOL_ID, tool);
         self.persist(cx);
         let _ = self.tx.send(HostEvent::SyncStats { settings: ss });
+    }
+
+    /// 提交截图工具配置：写盘并同步到已挂载的截图服务（运行时立即生效）。
+    fn commit_shot(&mut self, ss: ShotSettings, cx: &mut Context<Self>) {
+        let mut ss = ss;
+        ss.clamp();
+        let mut tool = self.config.tool(wanx_shot::TOOL_ID);
+        tool.settings = ss.to_value();
+        self.config.set_tool(wanx_shot::TOOL_ID, tool);
+        self.persist(cx);
+        let _ = self.tx.send(HostEvent::SyncShot {
+            settings: ss,
+            accent: Some(self.palette.accent),
+        });
+    }
+
+    /// 截图覆盖层内修改配置（Shift 切换颜色模式）后的落盘回调；只更新配置，不重置菜单/滚动。
+    pub fn persist_shot_settings(&mut self, ss: ShotSettings, cx: &mut Context<Self>) {
+        let mut ss = ss;
+        ss.clamp();
+        let mut tool = self.config.tool(wanx_shot::TOOL_ID);
+        tool.settings = ss.to_value();
+        self.config.set_tool(wanx_shot::TOOL_ID, tool);
+        self.config.ui.settings_menu = self.menu.clone();
+        self.saver.schedule(&self.config);
+        cx.notify();
+        self.repaint();
+    }
+
+    fn toggle_shot_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        match field {
+            "capture_enabled" => ss.capture_enabled = !ss.capture_enabled,
+            "record_system_audio" => ss.record_system_audio = !ss.record_system_audio,
+            "record_mic" => ss.record_mic = !ss.record_mic,
+            "show_video_toolbar" => ss.show_video_toolbar = !ss.show_video_toolbar,
+            _ => return,
+        }
+        self.commit_shot(ss, cx);
+    }
+
+    fn set_shot_color_mode(&mut self, mode: wanx_shot::ColorMode, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        if ss.color_mode == mode {
+            return;
+        }
+        ss.color_mode = mode;
+        self.commit_shot(ss, cx);
+    }
+
+    fn set_shot_gif_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        if ss.gif_fps == fps {
+            return;
+        }
+        ss.gif_fps = fps;
+        self.commit_shot(ss, cx);
+    }
+
+    fn set_shot_gif_quality(&mut self, q: wanx_shot::Quality, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        if ss.gif_quality == q {
+            return;
+        }
+        ss.gif_quality = q;
+        self.commit_shot(ss, cx);
+    }
+
+    fn set_shot_video_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        if ss.video_fps == fps {
+            return;
+        }
+        ss.video_fps = fps;
+        self.commit_shot(ss, cx);
+    }
+
+    fn set_shot_video_quality(&mut self, q: wanx_shot::Quality, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        if ss.video_quality == q {
+            return;
+        }
+        ss.video_quality = q;
+        self.commit_shot(ss, cx);
     }
 
     /// 切换鼠标 / 键盘统计开关。
@@ -1857,6 +1969,8 @@ impl SettingsView {
                 self.render_mouse(cx)
             } else if tool_id == wanx_stats::TOOL_ID {
                 self.render_stats(cx)
+            } else if tool_id == wanx_shot::TOOL_ID {
+                self.render_shot(cx)
             } else {
                 div().child("未知工具")
             }
@@ -2434,6 +2548,8 @@ impl SettingsView {
                             "滚轮手势触发"
                         } else if meta.id == wanx_stats::TOOL_ID {
                             "后台自动统计"
+                        } else if meta.id == wanx_shot::TOOL_ID {
+                            "按快捷键开始截图"
                         } else if meta.default_shortcut.is_none() {
                             "未设置快捷键"
                         } else {
@@ -3373,6 +3489,209 @@ impl SettingsView {
             .child(keyboard_card)
     }
 
+    fn render_shot(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let ss = shot_settings(&self.config);
+        let note = |text: &str| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(text.to_string())
+        };
+
+        // ── 屏幕截图 ──
+        let shortcut = self.config.tool(wanx_shot::TOOL_ID).shortcut.clone();
+        let shortcut_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(render_keycaps(&p, shortcut.as_deref()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(small_button(
+                        "shot-shortcut-default",
+                        "默认快捷键",
+                        &p,
+                        cx,
+                        |this, _w, cx| this.reset_default_shortcut(wanx_shot::TOOL_ID, cx),
+                    ))
+                    .child(small_button(
+                        "shot-shortcut-set",
+                        "设置快捷键",
+                        &p,
+                        cx,
+                        |this, window, cx| {
+                            this.begin_shortcut_capture(wanx_shot::TOOL_ID, window, cx)
+                        },
+                    )),
+            );
+
+        let mut color_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for mode in [wanx_shot::ColorMode::Hex, wanx_shot::ColorMode::Rgb] {
+            color_row = color_row.child(pill(
+                &format!("shot-color-{}", mode.label()),
+                mode.label(),
+                ss.color_mode == mode,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_color_mode(mode, cx),
+            ));
+        }
+
+        let capture_card = card(
+            &p,
+            "屏幕截图",
+            "按快捷键进入截图模式：自动高亮光标下的窗口，显示放大镜与像素颜色；单击拖动框选矩形区域",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(toggle_row(
+                    "shot-capture-enabled",
+                    "屏幕截图",
+                    "关闭后按快捷键不会进入截图模式",
+                    ss.capture_enabled,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_shot_bool("capture_enabled", cx),
+                ))
+                .child(shortcut_bar)
+                .child(section_label_small("放大镜颜色模式", &p))
+                .child(color_row)
+                .child(note(
+                    "· HEX 显示为 #RRGGBB，RGB 显示为 rgb(r, g, b)；框选阶段按 Shift 切换并自动保存为默认模式，按 C 复制当前像素色值。",
+                ))
+                .child(note(
+                    "· 框选后可绘制矩形 / 圆形 / 直线 / 荧光笔 / 马赛克 / 箭头 / 文字 / 序号并使用橡皮擦；对象可点击选中、拖动移动、拖动手柄缩放，Delete 删除，方向键微调（Shift+方向键加速）。",
+                ))
+                .child(note(
+                    "· 工具栏还提供长截图（滚轮向下滚动拼接）、钉图、录制 GIF、录制视频、识别二维码、下载（选择目录保存 PNG，文件名为时间戳）、关闭与确定（复制到剪贴板）。",
+                )),
+        );
+
+        // ── GIF 录制 ──
+        let mut gif_fps_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for v in [5u32, 10, 15, 20, 30] {
+            gif_fps_row = gif_fps_row.child(pill(
+                &format!("shot-gif-fps-{v}"),
+                &format!("{v} FPS"),
+                ss.gif_fps == v,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_gif_fps(v, cx),
+            ));
+        }
+        let mut gif_q_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for q in wanx_shot::Quality::ALL {
+            gif_q_row = gif_q_row.child(pill(
+                &format!("shot-gif-q-{}", q.label()),
+                q.label(),
+                ss.gif_quality == q,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_gif_quality(q, cx),
+            ));
+        }
+        let gif_card = card(
+            &p,
+            "GIF 录制",
+            "默认帧率与图像质量；开始录制前可在弹窗中临时调整",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(section_label_small("帧率", &p))
+                .child(gif_fps_row)
+                .child(section_label_small("图像质量", &p))
+                .child(gif_q_row),
+        );
+
+        // ── 视频录制 ──
+        let mut vid_fps_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for v in [15u32, 24, 30, 60] {
+            vid_fps_row = vid_fps_row.child(pill(
+                &format!("shot-video-fps-{v}"),
+                &format!("{v} FPS"),
+                ss.video_fps == v,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_video_fps(v, cx),
+            ));
+        }
+        let mut vid_q_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for q in wanx_shot::Quality::ALL {
+            vid_q_row = vid_q_row.child(pill(
+                &format!("shot-video-q-{}", q.label()),
+                q.label(),
+                ss.video_quality == q,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_video_quality(q, cx),
+            ));
+        }
+        let video_card = card(
+            &p,
+            "视频录制",
+            "默认帧率、画质与声音选项；通过 ffmpeg 编码为 H.264 MP4，开始录制前可在弹窗中临时调整",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(section_label_small("帧率", &p))
+                .child(vid_fps_row)
+                .child(section_label_small("视频质量", &p))
+                .child(vid_q_row)
+                .child(toggle_row(
+                    "shot-record-system-audio",
+                    "录制电脑音频",
+                    "录制系统播放的声音（WASAPI 回放采集）",
+                    ss.record_system_audio,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_shot_bool("record_system_audio", cx),
+                ))
+                .child(toggle_row(
+                    "shot-record-mic",
+                    "录制麦克风",
+                    "录制麦克风输入并混合到视频",
+                    ss.record_mic,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_shot_bool("record_mic", cx),
+                ))
+                .child(toggle_row(
+                    "shot-show-video-toolbar",
+                    "录制时显示工具栏",
+                    "悬浮工具栏含「停止」「取消」；关闭后可按 F9 或单击托盘图标停止录制",
+                    ss.show_video_toolbar,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_shot_bool("show_video_toolbar", cx),
+                ))
+                .child(note(
+                    "· 视频录制需要系统 PATH 中存在可用的 ffmpeg；若未安装，录制将提示失败。",
+                )),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("截图工具"),
+            )
+            .child(capture_card)
+            .child(gif_card)
+            .child(video_card)
+    }
+
     fn render_launcher(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let ls = &self.ls;
@@ -3402,7 +3721,9 @@ impl SettingsView {
                         "设置快捷键",
                         &p,
                         cx,
-                        |this, window, cx| this.begin_shortcut_capture(window, cx),
+                        |this, window, cx| {
+                            this.begin_shortcut_capture(wanx_launcher::TOOL_ID, window, cx)
+                        },
                     )),
             );
 
@@ -4065,6 +4386,12 @@ fn launcher_settings(config: &Config) -> LauncherSettings {
 
 fn stats_settings(config: &Config) -> wanx_stats::StatsSettings {
     wanx_stats::StatsSettings::from_value(&config.tool(wanx_stats::TOOL_ID).settings)
+}
+
+fn shot_settings(config: &Config) -> ShotSettings {
+    let mut ss = ShotSettings::from_value(&config.tool(wanx_shot::TOOL_ID).settings);
+    ss.clamp();
+    ss
 }
 
 fn mouse_settings(config: &Config) -> wanx_mouse::MouseSettings {
