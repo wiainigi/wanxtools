@@ -56,7 +56,7 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AnnoKind {
     Rect {
         p0: (i32, i32),
@@ -91,7 +91,7 @@ pub enum AnnoKind {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Anno {
     pub kind: AnnoKind,
     pub color: u32,

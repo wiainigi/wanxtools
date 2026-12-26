@@ -309,6 +309,95 @@ pub(crate) struct FrameMove {
     pub rect: Rect,
 }
 
+/// 单次编辑历史快照：标注对象列表与序号计数。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EditSnapshot {
+    objects: Vec<Anno>,
+    next_number: u32,
+}
+
+/// 撤销 / 重做历史栈，生命周期随宿主（截图编辑会话 / 贴图窗口）释放。
+#[derive(Default)]
+pub(crate) struct EditHistory {
+    undo: Vec<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
+    /// 当前操作开始前的快照：操作结束 `commit` 时若与当前状态不同才入栈，
+    /// 因此点击空白、未移动的拖动等无实际变化的操作不会污染历史或清空重做栈。
+    pending: Option<EditSnapshot>,
+}
+
+const HISTORY_LIMIT: usize = 100;
+
+impl EditHistory {
+    /// 记录一次操作开始前的状态（操作结束时需调用 `commit`）。
+    fn record(&mut self, before: EditSnapshot) {
+        // 异常中断（未正常 commit 的旧操作）先按已结束结算，避免丢失。
+        if let Some(prev) = self.pending.take() {
+            if prev != before {
+                self.push_undo(prev);
+                self.redo = Vec::new();
+            }
+        }
+        self.pending = Some(before);
+    }
+
+    /// 操作结束：有实际变化则入撤销栈并清空重做栈；无变化则丢弃本次记录。
+    fn commit(&mut self, current: &EditSnapshot) {
+        if let Some(prev) = self.pending.take() {
+            if prev != *current {
+                self.push_undo(prev);
+                self.redo = Vec::new();
+            }
+        }
+    }
+
+    fn push_undo(&mut self, snap: EditSnapshot) {
+        if self.undo.len() >= HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(snap);
+    }
+
+    fn undo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        self.pending = None;
+        let prev = self.undo.pop()?;
+        self.redo.push(current);
+        Some(prev)
+    }
+
+    fn redo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        self.pending = None;
+        let next = self.redo.pop()?;
+        self.undo.push(current);
+        Some(next)
+    }
+
+    /// 截图选区位置 / 尺寸变化时，所有历史快照中的标注对象同步平移，
+    /// 保持与当前底图坐标系一致（撤销 / 重做及转贴图后都不会错位）。
+    fn translate_all(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let snaps = self
+            .undo
+            .iter_mut()
+            .chain(self.redo.iter_mut())
+            .chain(self.pending.iter_mut());
+        for snap in snaps {
+            for obj in &mut snap.objects {
+                obj.translate(dx, dy);
+            }
+        }
+    }
+
+    /// 清除并释放全部历史快照（释放 Vec 底层内存）。
+    fn clear(&mut self) {
+        self.undo = Vec::new();
+        self.redo = Vec::new();
+        self.pending = None;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Edit {
     /// 选区左上角（覆盖层局部坐标）。
@@ -330,6 +419,29 @@ pub(crate) struct Edit {
     pub movable: bool,
     /// 正在整体拖动截图区域调整位置。
     pub frame_move: Option<FrameMove>,
+    /// 绘图撤销 / 重做历史（截图编辑结束后清除并释放）。
+    pub history: EditHistory,
+}
+
+impl Edit {
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            objects: self.objects.clone(),
+            next_number: self.next_number,
+        }
+    }
+
+    fn restore(&mut self, snap: EditSnapshot) {
+        self.objects = snap.objects;
+        self.next_number = snap.next_number;
+        self.comp_dirty = true;
+        self.selected = None;
+        self.text_edit = None;
+        self.drag = None;
+        self.movable = false;
+        self.frame_resize = None;
+        self.frame_move = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,6 +615,58 @@ impl Session {
         p & 0x00ff_ffff
     }
 
+    /// 取走贴图转场所需的编辑内容：合成图（备份/OCR）、底图、标注对象、序号与历史记录。
+    fn take_pin_edit(&mut self) -> Option<(ImageBuf, ImageBuf, Vec<Anno>, u32, EditHistory)> {
+        let edit = self.editing_mut()?;
+        if let Some(long) = &edit.long {
+            let img = long.stitched.clone();
+            return Some((img.clone(), img, Vec::new(), 1, EditHistory::default()));
+        }
+        let img = if edit.objects.is_empty() {
+            edit.base.clone()
+        } else {
+            compose(&edit.base, &edit.objects)
+                .map(|d| d.to_image())
+                .unwrap_or_else(|| edit.base.clone())
+        };
+        let objects = std::mem::take(&mut edit.objects);
+        let next_number = edit.next_number;
+        let history = std::mem::take(&mut edit.history);
+        edit.comp = None;
+        edit.comp_dirty = true;
+        Some((img, edit.base.clone(), objects, next_number, history))
+    }
+
+    /// 撤销上一次绘图编辑（文字编辑中先提交当前文字）。
+    fn history_undo(&mut self) {
+        self.commit_text_edit(true);
+        let Some(edit) = self.editing_mut() else {
+            return;
+        };
+        if edit.long.is_some() {
+            return;
+        }
+        let cur = edit.snapshot();
+        if let Some(prev) = edit.history.undo(cur) {
+            edit.restore(prev);
+        }
+    }
+
+    /// 重做上一次被撤销的绘图编辑。
+    fn history_redo(&mut self) {
+        self.commit_text_edit(true);
+        let Some(edit) = self.editing_mut() else {
+            return;
+        };
+        if edit.long.is_some() {
+            return;
+        }
+        let cur = edit.snapshot();
+        if let Some(next) = edit.history.redo(cur) {
+            edit.restore(next);
+        }
+    }
+
     /// 提交当前文字编辑：`commit=false` 或空白文本时删除对象。
     fn commit_text_edit(&mut self, commit: bool) {
         let Some(edit) = self.editing_mut() else {
@@ -511,23 +675,24 @@ impl Session {
         let Some(index) = edit.text_edit.take() else {
             return;
         };
-        if index >= edit.objects.len() {
-            return;
-        }
-        let keep = commit
-            && match &edit.objects[index].kind {
-                AnnoKind::Text { text, .. } => !text.trim().is_empty(),
-                _ => true,
-            };
-        if keep {
-            // 新建文字不显示包围框；仅双击进入编辑时保留点选状态
-        } else {
-            edit.objects.remove(index);
-            if edit.selected == Some(index) {
-                edit.selected = None;
+        if index < edit.objects.len() {
+            let keep = commit
+                && match &edit.objects[index].kind {
+                    AnnoKind::Text { text, .. } => !text.trim().is_empty(),
+                    _ => true,
+                };
+            if keep {
+                // 新建文字不显示包围框；仅双击进入编辑时保留点选状态
+            } else {
+                edit.objects.remove(index);
+                if edit.selected == Some(index) {
+                    edit.selected = None;
+                }
             }
+            edit.comp_dirty = true;
         }
-        edit.comp_dirty = true;
+        let cur = edit.snapshot();
+        edit.history.commit(&cur);
     }
 
     fn frame_handle_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -857,6 +1022,8 @@ impl Session {
         let inside = ix >= 0 && iy >= 0 && ix < edit.base.w && iy < edit.base.h;
         if edit.tool == Tool::Eraser {
             edit.movable = false;
+            let before = edit.snapshot();
+            edit.history.record(before);
             if inside && erase_at(edit, ix, iy) {
                 edit.comp_dirty = true;
             }
@@ -890,6 +1057,8 @@ impl Session {
                     for (k, (px, py)) in pts.iter().enumerate() {
                         if (x - px).abs() <= 7 && (y - py).abs() <= 7 {
                             let orig = edit.objects[index].clone();
+                            let before = edit.snapshot();
+                            edit.history.record(before);
                             edit.drag = Some(ObjDrag::Resize {
                                 index,
                                 handle: k,
@@ -903,6 +1072,8 @@ impl Session {
             }
             // 命中对象（最上层优先）
             if let Some(index) = hit_object(edit, x, y, 4) {
+                let before = edit.snapshot();
+                edit.history.record(before);
                 edit.selected = Some(index);
                 edit.drag = Some(ObjDrag::Move {
                     index,
@@ -917,6 +1088,9 @@ impl Session {
             return None;
         }
         edit.movable = false;
+        // 绘制工具创建对象前记录历史（覆盖新对象、序号、文字等）
+        let before = edit.snapshot();
+        edit.history.record(before);
         // 绘制工具：创建对象（保留当前工具，绘制后不自动退出）
         let (_index, drag) = match edit.tool {
             Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
@@ -977,6 +1151,8 @@ impl Session {
                     .push(Anno::with_style(kind, &draw_style, self.accent));
                 edit.selected = None;
                 edit.comp_dirty = true;
+                let cur = edit.snapshot();
+                edit.history.commit(&cur);
                 return None;
             }
             _ => return None,
@@ -1050,6 +1226,7 @@ impl Session {
                                 obj.translate(dx, dy);
                             }
                         }
+                        edit.history.translate_all(dx, dy);
                         edit.origin = (new.x, new.y);
                         edit.base = self.shot.crop(new.x, new.y, new.w, new.h);
                         edit.comp = None;
@@ -1071,6 +1248,7 @@ impl Session {
                                 obj.translate(dx, dy);
                             }
                         }
+                        edit.history.translate_all(dx, dy);
                         edit.origin = (new.x, new.y);
                         edit.base = self.shot.crop(new.x, new.y, new.w, new.h);
                         edit.comp = None;
@@ -1125,6 +1303,8 @@ impl Session {
                             edit.comp_dirty = true;
                         }
                     }
+                    let cur = edit.snapshot();
+                    edit.history.commit(&cur);
                 }
                 unsafe {
                     ReleaseCapture();
@@ -1154,6 +1334,10 @@ impl Session {
                         }
                     }
                     if let Mode::Editing(edit) = &mut self.mode {
+                        if edit.text_edit != Some(index) {
+                            let before = edit.snapshot();
+                            edit.history.record(before);
+                        }
                         edit.selected = Some(index);
                         edit.text_edit = Some(index);
                         edit.tool = Tool::Pointer;
@@ -1257,6 +1441,19 @@ impl Session {
                 _ => return None,
             }
         }
+        // Ctrl+Z 撤销 / Ctrl+Y（或 Ctrl+Shift+Z）重做绘图编辑
+        if vk == 0x5A || vk == 0x59 {
+            let ctrl = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
+            if ctrl {
+                let shift = (unsafe { GetKeyState(0x10) } as u16 & 0x8000) != 0;
+                if vk == 0x5A && !shift {
+                    self.history_undo();
+                } else {
+                    self.history_redo();
+                }
+                return None;
+            }
+        }
         // 文字编辑状态：Esc 取消，其余由 WM_CHAR 处理
         if let Mode::Editing(edit) = &self.mode {
             if edit.text_edit.is_some() {
@@ -1293,6 +1490,8 @@ impl Session {
                         return None;
                     }
                     if edit.selected.is_some() || edit.tool != Tool::Pointer {
+                        let cur = edit.snapshot();
+                        edit.history.commit(&cur);
                         edit.selected = None;
                         edit.tool = Tool::Pointer;
                         edit.drag = None;
@@ -1330,8 +1529,12 @@ impl Session {
                     }
                     if let Some(index) = edit.selected.take() {
                         if index < edit.objects.len() {
+                            let before = edit.snapshot();
+                            edit.history.record(before);
                             edit.objects.remove(index);
                             edit.comp_dirty = true;
+                            let cur = edit.snapshot();
+                            edit.history.commit(&cur);
                         }
                     }
                 }
@@ -1352,9 +1555,15 @@ impl Session {
                 };
                 if let Some(edit) = self.editing_mut() {
                     if let Some(index) = edit.selected {
-                        if let Some(obj) = edit.objects.get_mut(index) {
-                            obj.translate(dx, dy);
+                        if index < edit.objects.len() {
+                            let before = edit.snapshot();
+                            edit.history.record(before);
+                            if let Some(obj) = edit.objects.get_mut(index) {
+                                obj.translate(dx, dy);
+                            }
                             edit.comp_dirty = true;
+                            let cur = edit.snapshot();
+                            edit.history.commit(&cur);
                         }
                     }
                 }
@@ -2251,9 +2460,29 @@ struct Pin {
     translate_hint: bool,
     /// 截图翻译贴图的备份文件名主干：原贴图已保存为 `<stem>-s`，翻译完成后另存 `<stem>-t`。
     backup_stem: Option<String>,
+    /// 绘图撤销 / 重做历史（截图转贴图时接手原会话历史；贴图关闭后清除并释放）。
+    history: EditHistory,
 }
 
 impl Pin {
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            objects: self.objects.clone(),
+            next_number: self.next_number,
+        }
+    }
+
+    fn restore(&mut self, snap: EditSnapshot) {
+        self.objects = snap.objects;
+        self.next_number = snap.next_number;
+        self.comp_dirty = true;
+        self.selected = None;
+        self.text_edit = None;
+        self.drag_obj = None;
+        self.ocr_sel = None;
+        self.ocr_dragging = false;
+    }
+
     fn ensure_comp(&mut self) {
         if self.comp_dirty {
             self.comp = if self.objects.is_empty() {
@@ -3624,6 +3853,11 @@ impl Engine {
         self.stop_long_hook();
         self.long_poll_on = false;
         self.long_rgn_key = None;
+        if let Some(s) = self.session.as_mut() {
+            if let Mode::Editing(edit) = &mut s.mode {
+                edit.history.clear();
+            }
+        }
         if !self.overlay.is_null() {
             unsafe {
                 DestroyWindow(self.overlay);
@@ -4246,15 +4480,21 @@ impl Engine {
     }
 
     fn do_pin(&mut self, translate: bool) {
-        let Some(img) = self.current_image() else {
+        let Some((origin_x, origin_y, screen)) = self.session.as_ref().and_then(|s| {
+            s.editing()
+                .map(|e| (e.origin.0, e.origin.1, s.screen))
+        }) else {
             return;
         };
-        let (origin_x, origin_y) = self
+        // 取走当前编辑画面与标注对象、序号及历史记录：贴图窗口接手历史，
+        // 之后在贴图上仍可撤销 / 重做截图编辑阶段的绘图，关闭贴图时统一释放。
+        let Some((img, base, objects, next_number, history)) = self
             .session
-            .as_ref()
-            .and_then(|s| s.editing().map(|e| e.origin))
-            .unwrap_or((0, 0));
-        let screen = self.session.as_ref().map(|s| s.screen).unwrap_or_default();
+            .as_mut()
+            .and_then(|s| s.take_pin_edit())
+        else {
+            return;
+        };
         let sx = screen.x + origin_x;
         let sy = screen.y + origin_y;
         let settings = self.shared.settings();
@@ -4282,10 +4522,20 @@ impl Engine {
                 );
             }
         }
-        self.create_pin(image_or(&img), sx, sy, translate, backup_stem);
+        self.create_pin(
+            base,
+            sx,
+            sy,
+            translate,
+            backup_stem,
+            objects,
+            next_number,
+            history,
+        );
         self.close_overlay();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_pin(
         &mut self,
         image: ImageBuf,
@@ -4293,13 +4543,24 @@ impl Engine {
         y: i32,
         translate: bool,
         backup_stem: Option<String>,
+        objects: Vec<Anno>,
+        next_number: u32,
+        history: EditHistory,
     ) -> bool {
         if image.w <= 0 || image.h <= 0 || image.w > 12000 || image.h > 12000 {
             return false;
         }
         let settings = self.shared.settings();
         let border_w = settings.border_width.clamp(1, 8) as i32;
-        let ocr_image = image.clone();
+        // 贴图显示沿用原截图叠加标注后的画面；OCR 对所见画面识别
+        let ocr_image = if objects.is_empty() {
+            image.clone()
+        } else {
+            compose(&image, &objects)
+                .map(|d| d.to_image())
+                .unwrap_or_else(|| image.clone())
+        };
+        let has_objects = !objects.is_empty();
         let mut pin = Pin {
             hwnd: ptr::null_mut(),
             tb_hwnd: ptr::null_mut(),
@@ -4315,13 +4576,13 @@ impl Engine {
             show_border: true,
             show_toolbar: false,
             tool: Tool::Pointer,
-            objects: Vec::new(),
+            objects,
             comp: None,
-            comp_dirty: false,
+            comp_dirty: has_objects,
             drag_obj: None,
             selected: None,
             text_edit: None,
-            next_number: 1,
+            next_number,
             hover_tb: None,
             ocr: None,
             ocr_visible: !translate || crate::translate::model_ready(),
@@ -4332,6 +4593,7 @@ impl Engine {
             translate_ocr: None,
             translate_hint: translate && !crate::translate::model_ready(),
             backup_stem,
+            history,
         };
         let g = pin_geometry(&pin);
         let class = wide(PIN_CLASS);
@@ -4709,6 +4971,26 @@ impl Engine {
         }
     }
 
+    fn pin_history_undo(&mut self, hwnd: HWND) {
+        let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) else {
+            return;
+        };
+        let cur = pin.snapshot();
+        if let Some(prev) = pin.history.undo(cur) {
+            pin.restore(prev);
+        }
+    }
+
+    fn pin_history_redo(&mut self, hwnd: HWND) {
+        let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) else {
+            return;
+        };
+        let cur = pin.snapshot();
+        if let Some(next) = pin.history.redo(cur) {
+            pin.restore(next);
+        }
+    }
+
     fn pin_toggle_toolbar(&mut self, pin_hwnd: HWND) {
         if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
             pin.show_toolbar = !pin.show_toolbar;
@@ -4742,6 +5024,8 @@ impl Engine {
             }
         }
         pin.comp_dirty = true;
+        let cur = pin.snapshot();
+        pin.history.commit(&cur);
         invalidate(hwnd);
     }
 
@@ -4798,6 +5082,9 @@ impl Engine {
         let px = ((ix as f32) / self.pins[idx].scale).round() as i32;
         let py = ((iy as f32) / self.pins[idx].scale).round() as i32;
         let pin = &mut self.pins[idx];
+        // 贴图标注绘制 / 擦除前记录历史
+        let before = pin.snapshot();
+        pin.history.record(before);
         match tool {
             Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
                 let key = tool.key().unwrap_or("rect");
@@ -4881,6 +5168,8 @@ impl Engine {
                 ));
                 pin.selected = None;
                 pin.comp_dirty = true;
+                let cur = pin.snapshot();
+                pin.history.commit(&cur);
             }
             Tool::Eraser => {
                 let mut hit = None;
@@ -5291,7 +5580,11 @@ impl Engine {
                     if pin.focused {
                         pin.focused = false;
                         pin.drag = None;
-                        pin.drag_obj = None;
+                        if pin.drag_obj.take().is_some() {
+                            pin.comp_dirty = true;
+                            let cur = pin.snapshot();
+                            pin.history.commit(&cur);
+                        }
                         pin.ocr_dragging = false;
                         invalidate(hwnd);
                     }
@@ -5327,6 +5620,8 @@ impl Engine {
                         pin.drag = None;
                         if pin.drag_obj.take().is_some() {
                             pin.comp_dirty = true;
+                            let cur = pin.snapshot();
+                            pin.history.commit(&cur);
                         }
                     }
                 }
@@ -5345,7 +5640,11 @@ impl Engine {
             WM_CAPTURECHANGED => {
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
                     pin.drag = None;
-                    pin.drag_obj = None;
+                    if pin.drag_obj.take().is_some() {
+                        pin.comp_dirty = true;
+                        let cur = pin.snapshot();
+                        pin.history.commit(&cur);
+                    }
                     pin.ocr_dragging = false;
                 }
                 0
@@ -5357,6 +5656,19 @@ impl Engine {
             }
             WM_KEYDOWN => {
                 let vk = wp as u32;
+                let ctrl = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
+                if ctrl && (vk == 0x5A || vk == 0x59) {
+                    // 文字编辑中先提交当前文字，再执行撤销 / 重做
+                    self.pin_commit_text(hwnd, true);
+                    let shift = (unsafe { GetKeyState(0x10) } as u16 & 0x8000) != 0;
+                    if vk == 0x5A && !shift {
+                        self.pin_history_undo(hwnd);
+                    } else {
+                        self.pin_history_redo(hwnd);
+                    }
+                    invalidate(hwnd);
+                    return 0;
+                }
                 let editing_text = self
                     .pins
                     .iter()
@@ -5368,7 +5680,6 @@ impl Engine {
                     self.sync_pin_ime_position(hwnd);
                     return 0;
                 }
-                let ctrl = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
                 match vk {
                     0x1B => {
                         let mut cleared = false;
@@ -5445,6 +5756,10 @@ impl Engine {
                     }
                 }
                 if !self.shutting_down {
+                    // 关闭贴图：清除并释放该贴图的编辑历史，再从列表移除（drop 其余内容）
+                    for p in self.pins.iter_mut().filter(|p| p.hwnd == hwnd) {
+                        p.history.clear();
+                    }
                     self.pins.retain(|p| p.hwnd != hwnd);
                 }
                 0
@@ -6486,6 +6801,11 @@ impl Engine {
         self.stop_long_hook();
         self.long_poll_on = false;
         self.long_rgn_key = None;
+        if let Some(s) = self.session.as_mut() {
+            if let Mode::Editing(edit) = &mut s.mode {
+                edit.history.clear();
+            }
+        }
         if !self.overlay.is_null() {
             unsafe {
                 DestroyWindow(self.overlay);
@@ -6493,17 +6813,18 @@ impl Engine {
             self.overlay = ptr::null_mut();
         }
         self.session = None;
-        let pins: Vec<Pin> = self.pins.drain(..).collect();
-        for p in pins {
+        let mut pins: Vec<Pin> = self.pins.drain(..).collect();
+        for p in pins.iter_mut() {
+            p.history.clear();
             unsafe {
                 DestroyWindow(p.hwnd);
+                if !p.tb_hwnd.is_null() {
+                    DestroyWindow(p.tb_hwnd);
+                    p.tb_hwnd = ptr::null_mut();
+                }
             }
         }
     }
-}
-
-fn image_or(img: &ImageBuf) -> ImageBuf {
-    img.clone()
 }
 
 fn rect_stop() -> Rect {
@@ -6821,6 +7142,115 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn history_anno(n: u32) -> Anno {
+        let style = DrawStyle {
+            width: 3.0,
+            style: LineStyle::Solid,
+            opacity: 100,
+            color: 0xFF0000,
+        };
+        Anno::with_style(
+            AnnoKind::Number {
+                pos: (n as i32, 0),
+                n,
+            },
+            &style,
+            0xFF0000,
+        )
+    }
+
+    #[test]
+    fn edit_history_undo_redo_and_release() {
+        let s0 = EditSnapshot {
+            objects: Vec::new(),
+            next_number: 1,
+        };
+        let s1 = EditSnapshot {
+            objects: vec![history_anno(1)],
+            next_number: 2,
+        };
+        let s2 = EditSnapshot {
+            objects: vec![history_anno(1), history_anno(2)],
+            next_number: 3,
+        };
+        let mut h = EditHistory::default();
+        // 第一次绘制
+        h.record(s0.clone());
+        h.commit(&s1);
+        // 无实际变化（点击未移动 / 未擦到）：不产生撤销步骤，也不清空重做栈
+        h.record(s1.clone());
+        h.commit(&s1);
+        assert_eq!(h.undo.len(), 1);
+        // 第二次绘制
+        h.record(s1.clone());
+        h.commit(&s2);
+        assert_eq!(h.undo.len(), 2);
+        assert!(h.redo.is_empty());
+        // 撤销两次回到初始
+        let u1 = h.undo(s2.clone()).unwrap();
+        assert_eq!(u1, s1);
+        let u0 = h.undo(u1.clone()).unwrap();
+        assert_eq!(u0, s0);
+        assert!(h.undo(u0.clone()).is_none());
+        // 重做两次回到最终
+        let r1 = h.redo(u0).unwrap();
+        assert_eq!(r1, s1);
+        let r2 = h.redo(r1).unwrap();
+        assert_eq!(r2, s2);
+        assert!(h.redo(r2.clone()).is_none());
+        // 撤销后执行无变化操作，重做栈仍保留
+        let u = h.undo(s2).unwrap();
+        h.record(u.clone());
+        h.commit(&u);
+        assert_eq!(h.redo.len(), 1);
+        // 清除后释放全部历史快照内存
+        assert!(h.undo.capacity() > 0);
+        h.clear();
+        assert_eq!(h.undo.capacity(), 0);
+        assert_eq!(h.redo.capacity(), 0);
+        assert!(h.pending.is_none());
+    }
+
+    #[test]
+    fn edit_history_translates_snapshots_with_frame_changes() {
+        let s0 = EditSnapshot {
+            objects: Vec::new(),
+            next_number: 1,
+        };
+        let s1 = EditSnapshot {
+            objects: vec![history_anno(1)],
+            next_number: 2,
+        };
+        let s2 = EditSnapshot {
+            objects: vec![history_anno(1), history_anno(2)],
+            next_number: 3,
+        };
+        let mut h = EditHistory::default();
+        h.record(s0.clone());
+        h.commit(&s1);
+        h.record(s1.clone());
+        h.commit(&s2);
+        // 选区位置 / 尺寸变化：撤销栈快照同步平移
+        h.translate_all(10, -5);
+        let AnnoKind::Number { pos, .. } = h.undo[1].objects[0].kind else {
+            panic!("expected number");
+        };
+        assert_eq!(pos, (11, -5));
+        // 撤销后重做栈快照也参与同步平移
+        let prev = h.undo(s2).unwrap();
+        let AnnoKind::Number { pos, .. } = prev.objects[0].kind else {
+            panic!("expected number");
+        };
+        assert_eq!(pos, (11, -5));
+        h.translate_all(3, 4);
+        let AnnoKind::Number { pos, .. } = h.redo[0].objects[0].kind else {
+            panic!("expected number");
+        };
+        assert_eq!(pos, (4, 4));
+        h.clear();
+        assert!(h.undo.capacity() == 0 && h.redo.capacity() == 0);
+    }
 
     #[test]
     fn move_rect_translates_and_clamps_to_screen() {
@@ -7298,6 +7728,7 @@ mod tests {
             translate_ocr: None,
             translate_hint: false,
             backup_stem: None,
+            history: EditHistory::default(),
         }
     }
 
