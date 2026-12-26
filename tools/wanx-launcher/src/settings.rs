@@ -1,0 +1,387 @@
+//! 快速启动器私有配置。
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherTab {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommand {
+    pub name: String,
+    pub keyword: String,
+    pub target: String,
+    /// 所属选项卡 id：commands / files；为空则归入 commands。
+    #[serde(default)]
+    pub tab: String,
+}
+
+/// 「快速启动」选项卡中的固定项：来自开始菜单或用户自选应用程序。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickLaunchItem {
+    pub name: String,
+    pub target: String,
+    /// start_menu | custom
+    #[serde(default = "default_source")]
+    pub source: String,
+}
+
+fn default_source() -> String {
+    "custom".into()
+}
+
+/// 启动历史最多保留的条目数（超出后丢弃最早的记录）。
+pub const HISTORY_MAX: usize = 100;
+
+/// 单条启动历史：记录启动时的显示名称、启动目标与时间戳（Unix 秒）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchHistoryEntry {
+    pub title: String,
+    pub target: String,
+    #[serde(default)]
+    pub launched_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherSettings {
+    /// 最多显示的结果数。
+    #[serde(default = "default_max_results")]
+    pub max_results: usize,
+    /// 是否扫描 Windows 开始菜单快捷方式。
+    #[serde(default = "default_true")]
+    pub scan_start_menu: bool,
+    /// 大输入框占位文案。
+    #[serde(default = "default_placeholder")]
+    pub placeholder: String,
+    /// 底部快捷键提示。
+    #[serde(default = "default_true")]
+    pub show_hint: bool,
+    /// 胶囊选项卡：第一项固定为「快速启动」。
+    #[serde(default = "default_tabs")]
+    pub tabs: Vec<LauncherTab>,
+    /// 用户自定义命令 / 常用路径。
+    #[serde(default)]
+    pub custom_commands: Vec<CustomCommand>,
+    /// 启动器窗口不透明度（0.35 - 1.00）。
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    /// 搜索范围：应用程序。
+    #[serde(default = "default_true")]
+    pub search_apps: bool,
+    /// 搜索范围：文件名。
+    #[serde(default = "default_true")]
+    pub search_filenames: bool,
+    /// 搜索范围：文件内容（仅文本类文件）。
+    #[serde(default)]
+    pub search_contents: bool,
+    /// 文件名 / 文件内容搜索目录。
+    #[serde(default = "default_search_dirs")]
+    pub search_dirs: Vec<String>,
+    /// 快速启动固定项：开始菜单项目或自选应用程序。
+    #[serde(default)]
+    pub quick_items: Vec<QuickLaunchItem>,
+    /// 启动历史：最近启动的条目（新的在前）。
+    #[serde(default)]
+    pub history: Vec<LaunchHistoryEntry>,
+}
+
+fn default_max_results() -> usize {
+    8
+}
+fn default_true() -> bool {
+    true
+}
+fn default_opacity() -> f32 {
+    0.94
+}
+/// 大输入框默认提示文案；用户可在设置中自行修改，留空时回退到该默认值。
+pub fn default_placeholder() -> String {
+    "搜索应用、文件，或输入命令…".into()
+}
+fn default_tabs() -> Vec<LauncherTab> {
+    vec![
+        LauncherTab {
+            id: "quick".into(),
+            label: "快速启动".into(),
+        },
+        LauncherTab {
+            id: "search".into(),
+            label: "搜索".into(),
+        },
+        LauncherTab {
+            id: "history".into(),
+            label: "历史记录".into(),
+        },
+    ]
+}
+
+fn default_search_dirs() -> Vec<String> {
+    let Ok(home) = std::env::var("USERPROFILE") else {
+        return Vec::new();
+    };
+    let root = std::path::PathBuf::from(home);
+    ["Desktop", "Documents", "Downloads"]
+        .iter()
+        .map(|name| root.join(name))
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
+}
+
+impl Default for LauncherSettings {
+    fn default() -> Self {
+        Self {
+            max_results: default_max_results(),
+            scan_start_menu: true,
+            placeholder: default_placeholder(),
+            show_hint: true,
+            tabs: default_tabs(),
+            custom_commands: vec![
+                CustomCommand {
+                    name: "打开下载文件夹".into(),
+                    keyword: "downloads 下载".into(),
+                    target: "shell:Downloads".into(),
+                    tab: "files".into(),
+                },
+                CustomCommand {
+                    name: "打开桌面".into(),
+                    keyword: "desktop 桌面".into(),
+                    target: "shell:Desktop".into(),
+                    tab: "files".into(),
+                },
+            ],
+            opacity: default_opacity(),
+            search_apps: true,
+            search_filenames: true,
+            search_contents: false,
+            search_dirs: default_search_dirs(),
+            quick_items: Vec::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl LauncherSettings {
+    pub fn from_value(v: &serde_json::Value) -> Self {
+        if v.is_null() {
+            return Self::default();
+        }
+        // 优先一次性反序列化，避免构造默认值时重复访问文件系统。
+        if let Ok(mut parsed) = serde_json::from_value::<Self>(v.clone()) {
+            parsed.normalize();
+            return parsed;
+        }
+        // 配置结构损坏时，逐字段合并默认值。
+        let mut base = Self::default();
+        if let Some(obj) = v.as_object() {
+            if let Some(n) = obj.get("max_results").and_then(|x| x.as_u64()) {
+                base.max_results = (n as usize).clamp(1, 30);
+            }
+            if let Some(b) = obj.get("scan_start_menu").and_then(|x| x.as_bool()) {
+                base.scan_start_menu = b;
+            }
+            if let Some(s) = obj.get("placeholder").and_then(|x| x.as_str()) {
+                base.placeholder = s.to_string();
+            }
+            if let Some(b) = obj.get("show_hint").and_then(|x| x.as_bool()) {
+                base.show_hint = b;
+            }
+            if let Some(n) = obj.get("opacity").and_then(|x| x.as_f64()) {
+                base.opacity = (n as f32).clamp(0.35, 1.0);
+            }
+            if let Some(b) = obj.get("search_apps").and_then(|x| x.as_bool()) {
+                base.search_apps = b;
+            }
+            if let Some(b) = obj.get("search_filenames").and_then(|x| x.as_bool()) {
+                base.search_filenames = b;
+            }
+            if let Some(b) = obj.get("search_contents").and_then(|x| x.as_bool()) {
+                base.search_contents = b;
+            }
+            if let Some(dirs) = obj.get("search_dirs").and_then(|x| x.as_array()) {
+                base.search_dirs = dirs
+                    .iter()
+                    .filter_map(|d| d.as_str().map(str::to_string))
+                    .filter(|d| !d.trim().is_empty())
+                    .collect();
+            }
+            if let Some(tabs) = obj.get("tabs").and_then(|x| x.as_array()) {
+                let parsed: Vec<LauncherTab> = tabs
+                    .iter()
+                    .filter_map(|t| serde_json::from_value(t.clone()).ok())
+                    .collect();
+                if !parsed.is_empty() {
+                    base.tabs = parsed;
+                }
+            }
+            if let Some(cmds) = obj.get("custom_commands").and_then(|x| x.as_array()) {
+                base.custom_commands = cmds
+                    .iter()
+                    .filter_map(|c| serde_json::from_value(c.clone()).ok())
+                    .collect();
+            }
+            if let Some(items) = obj.get("quick_items").and_then(|x| x.as_array()) {
+                base.quick_items = items
+                    .iter()
+                    .filter_map(|i| serde_json::from_value(i.clone()).ok())
+                    .collect();
+            }
+            if let Some(items) = obj.get("history").and_then(|x| x.as_array()) {
+                base.history = items
+                    .iter()
+                    .filter_map(|i| serde_json::from_value(i.clone()).ok())
+                    .collect();
+            }
+        }
+        base.normalize();
+        base
+    }
+
+    /// 选项卡固定为「快速启动」「搜索」两项，统一旧配置中的自定义选项卡。
+    fn normalize(&mut self) {
+        self.tabs = default_tabs();
+        if self.max_results == 0 {
+            self.max_results = default_max_results();
+        }
+        self.max_results = self.max_results.clamp(1, 30);
+        if !self.opacity.is_finite() {
+            self.opacity = default_opacity();
+        }
+        self.opacity = self.opacity.clamp(0.35, 1.0);
+        // 输入框提示文案不允许为空，留空时回退到默认文案（仍允许用户修改）。
+        if self.placeholder.trim().is_empty() {
+            self.placeholder = default_placeholder();
+        }
+        // 历史记录：清理空目标、规范名称与上限。
+        self.history.retain(|h| !h.target.trim().is_empty());
+        for h in &mut self.history {
+            h.target = h.target.trim().to_string();
+            let title = h.title.trim().to_string();
+            h.title = if title.is_empty() {
+                h.target.clone()
+            } else {
+                title
+            };
+        }
+        self.history.truncate(HISTORY_MAX);
+    }
+
+    /// 记录一次启动：同一目标去重并置于最前，超出上限时丢弃最早记录。
+    pub fn record_launch(&mut self, entry: LaunchHistoryEntry) {
+        let target = entry.target.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let title = entry.title.trim().to_string();
+        let title = if title.is_empty() {
+            target.clone()
+        } else {
+            title
+        };
+        self.history
+            .retain(|h| !h.target.trim().eq_ignore_ascii_case(&target));
+        self.history.insert(
+            0,
+            LaunchHistoryEntry {
+                title,
+                target,
+                launched_at: entry.launched_at,
+            },
+        );
+        self.history.truncate(HISTORY_MAX);
+    }
+
+    /// 清空启动历史。
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
+    /// 影响基础索引内容的字段签名：只有这些字段变化时才需要重建索引。
+    pub fn index_signature(
+        &self,
+    ) -> (
+        bool,
+        bool,
+        bool,
+        bool,
+        Vec<String>,
+        usize,
+        Vec<LauncherTab>,
+        Vec<CustomCommand>,
+        Vec<QuickLaunchItem>,
+    ) {
+        (
+            self.scan_start_menu,
+            self.search_apps,
+            self.search_filenames,
+            self.search_contents,
+            self.search_dirs.clone(),
+            self.max_results,
+            self.tabs.clone(),
+            self.custom_commands.clone(),
+            self.quick_items.clone(),
+        )
+    }
+
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(title: &str, target: &str, at: u64) -> LaunchHistoryEntry {
+        LaunchHistoryEntry {
+            title: title.into(),
+            target: target.into(),
+            launched_at: at,
+        }
+    }
+
+    #[test]
+    fn default_tabs_include_history() {
+        let tabs = LauncherSettings::from_value(&serde_json::json!({})).tabs;
+        let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["quick", "search", "history"]);
+        assert_eq!(tabs[2].label, "历史记录");
+    }
+
+    #[test]
+    fn record_launch_dedupes_and_moves_to_front() {
+        let mut s = LauncherSettings::default();
+        s.record_launch(entry("A", r"C:\a.exe", 1));
+        s.record_launch(entry("B", r"C:\b.exe", 2));
+        s.record_launch(entry("A2", r"c:\A.EXE", 3));
+        let titles: Vec<&str> = s.history.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["A2", "B"]);
+        assert_eq!(s.history[0].launched_at, 3);
+    }
+
+    #[test]
+    fn record_launch_caps_and_clears() {
+        let mut s = LauncherSettings::default();
+        for i in 0..(HISTORY_MAX + 5) {
+            s.record_launch(entry(
+                &format!("app{i}"),
+                &format!(r"C:\app{i}.exe"),
+                i as u64,
+            ));
+        }
+        assert_eq!(s.history.len(), HISTORY_MAX);
+        assert_eq!(s.history[0].title, format!("app{}", HISTORY_MAX + 4));
+        s.clear_history();
+        assert!(s.history.is_empty());
+    }
+
+    #[test]
+    fn history_round_trips_through_json() {
+        let mut s = LauncherSettings::default();
+        s.record_launch(entry("记事本", "notepad.exe", 42));
+        let restored = LauncherSettings::from_value(&s.to_value());
+        assert_eq!(restored.history, s.history);
+    }
+}

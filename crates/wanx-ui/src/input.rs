@@ -1,0 +1,1266 @@
+use std::ops::Range;
+
+use gpui::{
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+actions!(
+    text_input,
+    [
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectAll,
+        Home,
+        End,
+        ShowCharacterPalette,
+        Paste,
+        Cut,
+        Copy,
+        Quit,
+        InsertNewline,
+    ]
+);
+
+/// 多行布局中的一条逻辑行（按 `\n` 切分，内部可能因宽度换行成多行）。
+struct MultiLineCache {
+    /// 在完整内容中的字节范围（不含换行符）。
+    start: usize,
+    end: usize,
+    /// 该逻辑行的整形结果（含自动换行）。
+    line: WrappedLine,
+    /// 视觉行数（自动换行后）。
+    rows: usize,
+    /// 相对内容顶部的 y 偏移。
+    top: Pixels,
+    /// 每一视觉行的起始字节偏移（相对逻辑行起点），长度 = rows + 1。
+    row_breaks: Vec<usize>,
+}
+
+/// 多行输入的布局缓存。
+struct MultiLayout {
+    lines: Vec<MultiLineCache>,
+    total_rows: usize,
+}
+
+pub struct TextInput {
+    focus_handle: FocusHandle,
+    content: SharedString,
+    placeholder: SharedString,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    marked_range: Option<Range<usize>>,
+    last_layout: Option<ShapedLine>,
+    last_bounds: Option<Bounds<Pixels>>,
+    is_selecting: bool,
+    // ── 多行支持 ──
+    multiline: bool,
+    max_lines: usize,
+    line_height: Pixels,
+    multi: Option<MultiLayout>,
+    measured_rows: usize,
+    scroll_y: Pixels,
+    max_scroll: Pixels,
+}
+
+impl TextInput {
+    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        } else {
+            self.move_to(self.selected_range.start, window, cx)
+        }
+    }
+
+    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.next_boundary(self.selected_range.end), window, cx);
+        } else {
+            self.move_to(self.selected_range.end, window, cx)
+        }
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+        self.select_to(self.content.len(), window, cx)
+    }
+
+    fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline {
+            self.move_to(0, window, cx);
+            return;
+        }
+        let cur = self.cursor_offset();
+        let start = self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        self.move_to(start, window, cx);
+    }
+
+    fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline {
+            self.move_to(self.content.len(), window, cx);
+            return;
+        }
+        let cur = self.cursor_offset();
+        let end = self.content[cur..]
+            .find('\n')
+            .map(|i| cur + i)
+            .unwrap_or(self.content.len());
+        self.move_to(end, window, cx);
+    }
+
+    /// 上下键在多行输入中按逻辑行移动，尽量保持列偏移。
+    fn move_vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline {
+            return;
+        }
+        let cur = self.cursor_offset();
+        let line_start = self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = self.content[cur..]
+            .find('\n')
+            .map(|i| cur + i)
+            .unwrap_or(self.content.len());
+        let col = cur - line_start;
+        let target = if down {
+            if line_end >= self.content.len() {
+                return;
+            }
+            let start = line_end + 1;
+            let end = self.content[start..]
+                .find('\n')
+                .map(|i| start + i)
+                .unwrap_or(self.content.len());
+            (start, end)
+        } else {
+            if line_start == 0 {
+                return;
+            }
+            let end = line_start - 1;
+            let start = self.content[..end].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            (start, end)
+        };
+        let pos = (target.0 + col).min(target.1);
+        self.move_to(pos, window, cx);
+    }
+
+    fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_vertical(false, window, cx);
+    }
+
+    fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_vertical(true, window, cx);
+    }
+
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let prev = self.previous_boundary(self.cursor_offset());
+            if self.cursor_offset() == prev {
+                window.play_system_bell();
+                return;
+            }
+            self.select_to(prev, window, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let next = self.next_boundary(self.cursor_offset());
+            if self.cursor_offset() == next {
+                window.play_system_bell();
+                return;
+            }
+            self.select_to(next, window, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = true;
+        window.request_virtual_keyboard();
+
+        if event.modifiers.shift {
+            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        } else {
+            self.move_to(self.index_for_mouse_position(event.position), window, cx)
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_selecting {
+            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        }
+    }
+
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.multiline || self.max_scroll <= px(0.) {
+            return;
+        }
+        let dy = match event.delta {
+            ScrollDelta::Pixels(p) => p.y,
+            ScrollDelta::Lines(p) => px(p.y * 24.),
+        };
+        // 内容向上滚动时 delta.y 为负。
+        let next = (self.scroll_y + dy).clamp(px(0.), self.max_scroll);
+        if next != self.scroll_y {
+            self.scroll_y = next;
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn show_character_palette(
+        &mut self,
+        _: &ShowCharacterPalette,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.show_character_palette();
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            let text = if self.multiline {
+                text
+            } else {
+                text.replace('\n', " ")
+            };
+            self.replace_text_in_range(None, &text, window, cx);
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+        }
+    }
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+            self.replace_text_in_range(None, "", window, cx)
+        }
+    }
+
+    /// Shift/Ctrl + Enter：插入换行（仅多行输入）。
+    fn insert_newline(&mut self, _: &InsertNewline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline {
+            self.replace_text_in_range(None, "\n", window, cx);
+        }
+    }
+
+    fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.selected_range = offset..offset;
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify()
+    }
+
+    fn cursor_offset(&self) -> usize {
+        if self.selection_reversed {
+            self.selected_range.start
+        } else {
+            self.selected_range.end
+        }
+    }
+
+    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+        if self.content.is_empty() {
+            return 0;
+        }
+
+        let Some(bounds) = self.last_bounds.as_ref() else {
+            return 0;
+        };
+
+        if self.multiline {
+            let Some(layout) = self.multi.as_ref() else {
+                return self.content.len();
+            };
+            let local_y = position.y - bounds.top() + self.scroll_y;
+            for line in &layout.lines {
+                let height = self.line_height * line.rows as f32;
+                if local_y >= line.top && local_y < line.top + height {
+                    let row = (((local_y - line.top) / self.line_height) as usize)
+                        .min(line.rows.saturating_sub(1));
+                    let row_y = self.line_height * row as f32 + self.line_height * 0.5;
+                    let x = position.x - bounds.left();
+                    let local = match line
+                        .line
+                        .closest_index_for_position(point(x, row_y), self.line_height)
+                    {
+                        Ok(i) | Err(i) => i,
+                    }
+                    .min(line.end - line.start);
+                    return (line.start + local).min(self.content.len());
+                }
+            }
+            return if local_y < px(0.) {
+                0
+            } else {
+                self.content.len()
+            };
+        }
+
+        let Some(line) = self.last_layout.as_ref() else {
+            return 0;
+        };
+        if position.y < bounds.top() {
+            return 0;
+        }
+        if position.y > bounds.bottom() {
+            return self.content.len();
+        }
+        line.closest_index_for_x(position.x - bounds.left())
+    }
+
+    fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        if self.selection_reversed {
+            self.selected_range.start = offset
+        } else {
+            self.selected_range.end = offset
+        };
+        if self.selected_range.end < self.selected_range.start {
+            self.selection_reversed = !self.selection_reversed;
+            self.selected_range = self.selected_range.end..self.selected_range.start;
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify()
+    }
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let mut utf8_offset = 0;
+        let mut utf16_count = 0;
+
+        for ch in self.content.chars() {
+            if utf16_count >= offset {
+                break;
+            }
+            utf16_count += ch.len_utf16();
+            utf8_offset += ch.len_utf8();
+        }
+
+        utf8_offset
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let mut utf16_offset = 0;
+        let mut utf8_count = 0;
+
+        for ch in self.content.chars() {
+            if utf8_count >= offset {
+                break;
+            }
+            utf8_count += ch.len_utf8();
+            utf16_offset += ch.len_utf16();
+        }
+
+        utf16_offset
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
+        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+    }
+
+    fn previous_boundary(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .rev()
+            .find_map(|(idx, _)| (idx < offset).then_some(idx))
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .find_map(|(idx, _)| (idx > offset).then_some(idx))
+            .unwrap_or(self.content.len())
+    }
+
+    fn reset(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.content = "".into();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.last_layout = None;
+        self.last_bounds = None;
+        self.is_selecting = false;
+        self.multi = None;
+        self.measured_rows = 1;
+        self.scroll_y = px(0.);
+        self.max_scroll = px(0.);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+}
+
+impl EntityInputHandler for TextInput {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        actual_range.replace(self.range_to_utf16(&range));
+        Some(self.content[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&self.selected_range),
+            reversed: self.selection_reversed,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_range = self.range_from_utf16(&range_utf16);
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.content.encode_utf16().count())
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.marked_range
+            .as_ref()
+            .map(|range| self.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|range_utf16| self.range_from_utf16(range_utf16))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+
+        self.content =
+            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                .into();
+        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        self.selection_reversed = false;
+        self.marked_range.take();
+        window.notify_text_input_changed(&self.focus_handle);
+        // 内容变化后光标位置随之改变，立即通知平台刷新输入法候选窗位置。
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|range_utf16| self.range_from_utf16(range_utf16))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+
+        self.content =
+            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
+                .into();
+        if !new_text.is_empty() {
+            self.marked_range = Some(range.start..range.start + new_text.len());
+        } else {
+            self.marked_range = None;
+        }
+        let insertion_start_utf16 = self.offset_to_utf16(range.start);
+        let inserted_length_utf16 = new_text.encode_utf16().count();
+        self.selected_range = new_selected_range_utf16
+            .map(|selected| {
+                self.range_from_utf16(
+                    &(insertion_start_utf16 + selected.start.min(inserted_length_utf16)
+                        ..insertion_start_utf16 + selected.end.min(inserted_length_utf16)),
+                )
+            })
+            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selection_reversed = false;
+
+        window.notify_text_input_changed(&self.focus_handle);
+        // 组合输入每次更新都重新定位 IME 候选窗，避免其停留在旧位置或闪烁消失。
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let range = self.range_from_utf16(&range_utf16);
+        let start = range.start.min(self.content.len());
+        let end = range.end.min(self.content.len());
+
+        if !self.multiline {
+            // 优先复用上一帧排版；若文本已变化（输入法组合中、占位符状态等）布局尚未更新，
+            // 则按当前样式即时排版，确保 IME 候选窗始终取得准确的光标位置，不漂移不闪烁。
+            if let Some(line) = self
+                .last_layout
+                .as_ref()
+                .filter(|line| line.text == self.content)
+            {
+                return Some(Bounds::from_corners(
+                    point(bounds.left() + line.x_for_index(start), bounds.top()),
+                    point(bounds.left() + line.x_for_index(end), bounds.bottom()),
+                ));
+            }
+            let style = window.text_style();
+            let base_run = TextRun {
+                len: self.content.len(),
+                font: style.font(),
+                color: style.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let line =
+                window
+                    .text_system()
+                    .shape_line(self.content.clone(), font_size, &[base_run], None);
+            return Some(Bounds::from_corners(
+                point(bounds.left() + line.x_for_index(start), bounds.top()),
+                point(bounds.left() + line.x_for_index(end), bounds.bottom()),
+            ));
+        }
+
+        // 多行输入：基于最近一次布局定位光标所在的逻辑行。
+        let layout = self.multi.as_ref()?;
+        let line = layout
+            .lines
+            .iter()
+            .find(|line| start >= line.start && start <= line.end)
+            .or_else(|| layout.lines.last())?;
+        let y = bounds.top() + line.top - self.scroll_y;
+        let line_start = line.start;
+        let line_len = line.end - line.start;
+        let local_start = start.saturating_sub(line_start).min(line_len);
+        let local_end = end.saturating_sub(line_start).min(line_len);
+        let p1 = line
+            .line
+            .position_for_index(local_start, self.line_height)
+            .unwrap_or(point(px(0.), px(0.)));
+        let p2 = line
+            .line
+            .position_for_index(local_end, self.line_height)
+            .unwrap_or(point(px(0.), px(0.)));
+        Some(Bounds::from_corners(
+            point(bounds.left() + p1.x, y + p1.y),
+            point(bounds.left() + p2.x, y + p2.y + self.line_height),
+        ))
+    }
+
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        self.bounds_for_range(range_utf16, bounds, window, cx)
+            .into_iter()
+            .collect()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let line_point = self.last_bounds?.localize(&point)?;
+        let last_layout = self.last_layout.as_ref()?;
+
+        if last_layout.text != self.content {
+            return None;
+        }
+        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        Some(self.offset_to_utf16(utf8_index))
+    }
+}
+
+struct TextElement {
+    input: Entity<TextInput>,
+}
+
+enum PrepaintState {
+    Single {
+        line: Option<ShapedLine>,
+        cursor: Option<PaintQuad>,
+        selection: Option<PaintQuad>,
+    },
+    Multi {
+        layout: MultiLayout,
+        scroll_y: Pixels,
+        max_scroll: Pixels,
+        cursor: Option<PaintQuad>,
+        selection: Vec<PaintQuad>,
+    },
+}
+
+/// 为某条逻辑行生成 run（仅处理输入法组合的下划线）。
+fn line_runs(
+    base: &TextRun,
+    line_start: usize,
+    line_end: usize,
+    marked: Option<&Range<usize>>,
+) -> Vec<TextRun> {
+    let len = line_end - line_start;
+    if len == 0 {
+        return Vec::new();
+    }
+    if let Some(m) = marked {
+        let ms = m.start.max(line_start);
+        let me = m.end.min(line_end);
+        if ms < me {
+            let mut out = Vec::new();
+            if ms > line_start {
+                out.push(TextRun {
+                    len: ms - line_start,
+                    ..base.clone()
+                });
+            }
+            out.push(TextRun {
+                len: me - ms,
+                underline: Some(UnderlineStyle {
+                    color: Some(base.color),
+                    thickness: px(1.0),
+                    wavy: false,
+                }),
+                ..base.clone()
+            });
+            if me < line_end {
+                out.push(TextRun {
+                    len: line_end - me,
+                    ..base.clone()
+                });
+            }
+            return out;
+        }
+    }
+    vec![TextRun {
+        len,
+        ..base.clone()
+    }]
+}
+
+impl Element for TextElement {
+    type RequestLayoutState = ();
+    type PrepaintState = PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let input = self.input.read(cx);
+        let line_height = input.line_height;
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        if input.multiline {
+            let rows = input.measured_rows.clamp(1, input.max_lines.max(1));
+            style.size.height = (line_height * rows as f32).into();
+        } else {
+            style.size.height = line_height.into();
+        }
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let input = self.input.read(cx);
+        let content = input.content.clone();
+        let selected_range = input.selected_range.clone();
+        let cursor = input.cursor_offset();
+        let style = window.text_style();
+
+        let (display_text, text_color) = if content.is_empty() {
+            (
+                input.placeholder.clone(),
+                hsla(220.0 / 360.0, 0.10, 0.50, 0.95),
+            )
+        } else {
+            (content, style.color)
+        };
+
+        let base_run = TextRun {
+            len: display_text.len(),
+            font: style.font(),
+            color: text_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let font_size = style.font_size.to_pixels(window.rem_size());
+
+        if !input.multiline {
+            let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+                vec![
+                    TextRun {
+                        len: marked_range.start,
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: marked_range.end - marked_range.start,
+                        underline: Some(UnderlineStyle {
+                            color: Some(base_run.color),
+                            thickness: px(1.0),
+                            wavy: false,
+                        }),
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: display_text.len() - marked_range.end,
+                        ..base_run.clone()
+                    },
+                ]
+                .into_iter()
+                .filter(|run| run.len > 0)
+                .collect()
+            } else {
+                vec![base_run.clone()]
+            };
+
+            let line = window
+                .text_system()
+                .shape_line(display_text, font_size, &runs, None);
+
+            let cursor_pos = line.x_for_index(cursor);
+            let (selection, cursor) = if selected_range.is_empty() {
+                (
+                    None,
+                    Some(fill(
+                        Bounds::new(
+                            point(bounds.left() + cursor_pos, bounds.top()),
+                            size(px(2.), bounds.bottom() - bounds.top()),
+                        ),
+                        rgb(crate::theme::active_accent()),
+                    )),
+                )
+            } else {
+                (
+                    Some(fill(
+                        Bounds::from_corners(
+                            point(
+                                bounds.left() + line.x_for_index(selected_range.start),
+                                bounds.top(),
+                            ),
+                            point(
+                                bounds.left() + line.x_for_index(selected_range.end),
+                                bounds.bottom(),
+                            ),
+                        ),
+                        rgba((crate::theme::active_accent() << 8) | 0x48),
+                    )),
+                    None,
+                )
+            };
+            return PrepaintState::Single {
+                line: Some(line),
+                cursor,
+                selection,
+            };
+        }
+
+        // ───────────── 多行布局 ─────────────
+        let line_height = input.line_height;
+        let max_lines = input.max_lines.max(1);
+        let wrap_width = bounds.size.width.max(px(40.));
+        let marked = input.marked_range.clone();
+
+        // 按 '\n' 切分逻辑行（同时记录在完整文本中的字节范围）。
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        for (i, ch) in display_text.char_indices() {
+            if ch == '\n' {
+                spans.push((start, i));
+                start = i + 1;
+            }
+        }
+        spans.push((start, display_text.len()));
+
+        let mut lines: Vec<MultiLineCache> = Vec::new();
+        let mut total_rows = 0usize;
+        let mut total_height = px(0.);
+        let mut cursor_line: Option<(usize, usize)> = None; // (line index, local byte)
+        let mut cursor_xy: Option<Point<Pixels>> = None;
+
+        for (line_start, line_end) in spans {
+            let text: SharedString = display_text[line_start..line_end].to_string().into();
+            let runs = line_runs(&base_run, line_start, line_end, marked.as_ref());
+            let line = window
+                .text_system()
+                .shape_text(text, font_size, &runs, Some(wrap_width), None)
+                .ok()
+                .and_then(|mut v| {
+                    if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.remove(0))
+                    }
+                })
+                .unwrap_or_default();
+            let rows = line.wrap_boundaries().len() + 1;
+            let line_len = line_end - line_start;
+            let mut row_breaks: Vec<usize> = Vec::with_capacity(rows + 1);
+            row_breaks.push(0);
+            for b in line.wrap_boundaries() {
+                let idx = line
+                    .runs()
+                    .get(b.run_ix)
+                    .and_then(|r| r.glyphs.get(b.glyph_ix))
+                    .map(|g| g.index)
+                    .unwrap_or(line_len)
+                    .min(line_len);
+                row_breaks.push(idx);
+            }
+            row_breaks.push(line_len);
+
+            // 光标定位：优先选择光标所在逻辑行（含行尾、换行符前）。
+            if cursor_xy.is_none() && cursor >= line_start && cursor <= line_end {
+                let local = (cursor - line_start).min(line_len);
+                let pos = line
+                    .position_for_index(local, line_height)
+                    .unwrap_or(point(px(0.), px(0.)));
+                cursor_xy = Some(point(
+                    bounds.left() + pos.x,
+                    bounds.top() + total_height + pos.y,
+                ));
+                cursor_line = Some((lines.len(), local));
+            }
+
+            let top = total_height;
+            total_height += line_height * rows as f32;
+            total_rows += rows;
+            lines.push(MultiLineCache {
+                start: line_start,
+                end: line_end,
+                line,
+                rows,
+                top,
+                row_breaks,
+            });
+        }
+        // 光标在末尾或越界时兜底到最后一行末尾。
+        if cursor_xy.is_none() {
+            if let Some(last) = lines.last() {
+                let local = last.end - last.start;
+                let pos = last
+                    .line
+                    .position_for_index(local, line_height)
+                    .unwrap_or(point(px(0.), px(0.)));
+                cursor_xy = Some(point(
+                    bounds.left() + pos.x,
+                    bounds.top() + last.top + pos.y,
+                ));
+            }
+        }
+        let _ = cursor_line;
+
+        let visible_rows = total_rows.min(max_lines).max(1);
+        let visible_height = line_height * visible_rows as f32;
+        let max_scroll = (total_height - visible_height).max(px(0.));
+        let mut scroll_y = input.scroll_y.clamp(px(0.), max_scroll);
+        if let Some(pos) = cursor_xy {
+            let cy = pos.y - bounds.top();
+            if cy < scroll_y {
+                scroll_y = cy;
+            } else if cy + line_height > scroll_y + visible_height {
+                scroll_y = cy + line_height - visible_height;
+            }
+            scroll_y = scroll_y.clamp(px(0.), max_scroll);
+        }
+
+        // 选区高亮（按视觉行拆分）。
+        let mut selection = Vec::new();
+        if !selected_range.is_empty() {
+            for line in &lines {
+                let s = selected_range.start.max(line.start);
+                let e = selected_range.end.min(line.end);
+                if s >= e {
+                    continue;
+                }
+                let ls = s - line.start;
+                let le = e - line.start;
+                for row in 0..line.rows {
+                    let rs = line.row_breaks[row];
+                    let re = line.row_breaks[row + 1];
+                    let a = ls.max(rs);
+                    let b = le.min(re);
+                    if a >= b {
+                        continue;
+                    }
+                    let pa = line
+                        .line
+                        .position_for_index(a, line_height)
+                        .unwrap_or(point(px(0.), px(0.)));
+                    let pb = line
+                        .line
+                        .position_for_index(b, line_height)
+                        .unwrap_or(point(px(0.), px(0.)));
+                    let y = bounds.top() + line.top - scroll_y + line_height * row as f32;
+                    let x1 = bounds.left() + pa.x;
+                    let x2 = bounds.left() + pb.x;
+                    if x2 > x1 {
+                        selection.push(fill(
+                            Bounds::from_corners(point(x1, y), point(x2, y + line_height)),
+                            rgba((crate::theme::active_accent() << 8) | 0x48),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let cursor = cursor_xy.map(|pos| {
+            fill(
+                Bounds::new(point(pos.x, pos.y - scroll_y), size(px(2.), line_height)),
+                rgb(crate::theme::active_accent()),
+            )
+        });
+
+        PrepaintState::Multi {
+            layout: MultiLayout { lines, total_rows },
+            scroll_y,
+            max_scroll,
+            cursor,
+            selection,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.input.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.input.clone()),
+            cx,
+        );
+
+        match prepaint {
+            PrepaintState::Single {
+                line,
+                cursor,
+                selection,
+            } => {
+                if let Some(selection) = selection.take() {
+                    window.paint_quad(selection)
+                }
+                let line = line.take().unwrap();
+                line.paint(
+                    bounds.origin,
+                    window.line_height(),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap();
+
+                if focus_handle.is_focused(window)
+                    && let Some(cursor) = cursor.take()
+                {
+                    window.paint_quad(cursor);
+                }
+
+                self.input.update(cx, |input, _cx| {
+                    input.last_layout = Some(line);
+                    input.last_bounds = Some(bounds);
+                });
+            }
+            PrepaintState::Multi {
+                layout,
+                scroll_y,
+                max_scroll,
+                cursor,
+                selection,
+            } => {
+                let line_height = self.input.read(cx).line_height;
+                let focused = focus_handle.is_focused(window);
+                let scroll = *scroll_y;
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    for quad in selection.drain(..) {
+                        window.paint_quad(quad);
+                    }
+                    for line in &layout.lines {
+                        let origin = point(bounds.left(), bounds.top() + line.top - scroll);
+                        let _ = line.line.paint(
+                            origin,
+                            line_height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    if focused && let Some(cursor) = cursor.take() {
+                        window.paint_quad(cursor);
+                    }
+                });
+
+                let total_rows = layout.total_rows;
+                let scroll_y = *scroll_y;
+                let max_scroll = *max_scroll;
+                let layout = std::mem::replace(
+                    layout,
+                    MultiLayout {
+                        lines: Vec::new(),
+                        total_rows: 0,
+                    },
+                );
+                self.input.update(cx, |input, cx| {
+                    input.last_layout = None;
+                    input.last_bounds = Some(bounds);
+                    input.multi = Some(layout);
+                    input.scroll_y = scroll_y;
+                    input.max_scroll = max_scroll;
+                    if input.measured_rows != total_rows {
+                        input.measured_rows = total_rows;
+                        cx.notify();
+                    }
+                });
+            }
+        }
+    }
+}
+
+impl Render for TextInput {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let multiline = self.multiline;
+        let line_height = self.line_height;
+        let root = div()
+            .flex()
+            .key_context("TextInput")
+            .track_focus(&self.focus_handle(cx))
+            .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::insert_newline))
+            .on_action(cx.listener(Self::show_character_palette))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::copy))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
+            .line_height(line_height)
+            .text_size(px(14.))
+            .text_color(rgb(0xe6e8ee));
+
+        if multiline {
+            root.w_full().child(TextElement { input: cx.entity() })
+        } else {
+            root.child(
+                div()
+                    .h(px(24. + 4. * 2.))
+                    .w_full()
+                    .p(px(4.))
+                    .child(TextElement { input: cx.entity() }),
+            )
+        }
+    }
+}
+
+impl Focusable for TextInput {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl TextInput {
+    /// 创建一个单行输入框（支持中文输入法组合、选择、剪贴板）。
+    pub fn new(cx: &mut Context<Self>, placeholder: &str) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            content: "".into(),
+            placeholder: placeholder.to_string().into(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            last_layout: None,
+            last_bounds: None,
+            is_selecting: false,
+            multiline: false,
+            max_lines: 1,
+            line_height: px(24.),
+            multi: None,
+            measured_rows: 1,
+            scroll_y: px(0.),
+            max_scroll: px(0.),
+        }
+    }
+
+    /// 创建多行输入框：Enter 发送、Shift/Ctrl+Enter 换行；高度自适应，最多显示 `max_lines` 行，超出可滚动。
+    pub fn new_multiline(cx: &mut Context<Self>, placeholder: &str, max_lines: usize) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            content: "".into(),
+            placeholder: placeholder.to_string().into(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            last_layout: None,
+            last_bounds: None,
+            is_selecting: false,
+            multiline: true,
+            max_lines: max_lines.max(1),
+            line_height: px(22.),
+            multi: None,
+            measured_rows: 1,
+            scroll_y: px(0.),
+            max_scroll: px(0.),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.content.to_string()
+    }
+
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = if self.multiline {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            text.replace(['\r', '\n'], " ")
+        };
+        self.content = text.into();
+        let end = self.content.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_y = px(0.);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset(window, cx);
+    }
+
+    /// 更新占位文案（例如启动器设置中的提示文案变更）。
+    pub fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
+        if self.placeholder.as_ref() != placeholder {
+            self.placeholder = placeholder.to_string().into();
+            cx.notify();
+        }
+    }
+}

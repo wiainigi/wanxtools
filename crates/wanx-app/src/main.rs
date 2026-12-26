@@ -1,0 +1,344 @@
+//! WanxTools 主进程（Rust + GPUI）。
+//!
+//! 架构：
+//! - 无边框窗口 + 自实现顶栏；全局界面与元素统一 8px 圆角；
+//! - 主进程持有全局键盘钩子；启用的工具挂载到主进程，带快捷键的工具注册到钩子路由；
+//! - 全部配置（系统 / 主题 / 每个工具）保存在单个 config.json 中；
+//! - 工具按启用状态在主进程内挂载或销毁，不使用独立进程。
+
+// Windows GUI 子系统：启动时不额外弹出控制台（CMD）窗口。
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod host;
+mod settings_view;
+mod tray;
+
+use gpui::{
+    App, AppContext, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+use gpui_platform::application;
+use host::{HostEvent, HostWindows, SETTINGS_HEIGHT, SETTINGS_WIDTH};
+use settings_view::SettingsView;
+use std::sync::mpsc;
+use std::time::Duration;
+use wanx_core::{Config, ConfigSaver, parse_hotkey};
+use wanx_hotkey::{HookEvent, HotkeyHook};
+use wanx_launcher::LauncherCommand;
+use wanx_launcher::view::{
+    Confirm, Dismiss, MoveDown, MoveLeft, MoveRight, MoveUp, NextTab, PrevTab, QuickLaunch1,
+    QuickLaunch2, QuickLaunch3, QuickLaunch4, QuickLaunch5, QuickLaunch6, QuickLaunch7,
+    QuickLaunch8, QuickLaunch9,
+};
+use wanx_ui::input::{
+    Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
+    SelectRight, ShowCharacterPalette,
+};
+use wanx_ui::{Palette, win32};
+
+fn main() {
+    // 会话内单例：已有实例运行时静默退出，不做任何提示，也不触发配置/钩子/托盘初始化。
+    if !win32::acquire_single_instance_lock() {
+        return;
+    }
+    let config = Config::load();
+    // 应用缓存位置：默认运行目录的 cache；旧版配置目录缓存会自动迁移一次。
+    config.init_cache();
+    // 同步开机启动注册表项：开启时指向当前 exe，关闭时清除残留记录。
+    if let Err(e) = wanx_core::autostart::apply(config.general.auto_start) {
+        eprintln!("[WanxTools] 同步开机启动项失败：{e}");
+    }
+    let hook = match HotkeyHook::start() {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("[WanxTools] 键盘钩子启动失败：{e}");
+            return;
+        }
+    };
+    let initial_routes: Vec<_> = config
+        .active_shortcuts()
+        .into_iter()
+        .filter_map(|(s, id)| parse_hotkey(&s).ok().map(|h| (h, id)))
+        .collect();
+    hook.set_routes(initial_routes);
+    let routes = hook.routes();
+
+    let (tx, rx) = mpsc::channel::<HostEvent>();
+    let (launcher_tx, launcher_rx) = mpsc::channel::<LauncherCommand>();
+    let saver = ConfigSaver::spawn();
+    let windows = HostWindows::default();
+    let start_minimized = config.general.start_minimized;
+    let close_to_tray = config.general.close_to_tray;
+    let show_tray_icon = config.general.show_tray_icon;
+    // 托盘图标线程：图标与窗口/托盘共用 exe 嵌入的 Logo 资源。
+    tray::start(tx.clone(), show_tray_icon);
+
+    application().run(move |cx: &mut App| {
+        let secondary = |keys: &str, action: Box<dyn gpui::Action>| {
+            KeyBinding::load(keys, action, None, false, None, cx).expect("invalid key binding")
+        };
+        cx.bind_keys([
+            KeyBinding::new("backspace", Backspace, None),
+            KeyBinding::new("delete", Delete, None),
+            KeyBinding::new("left", Left, None),
+            KeyBinding::new("right", Right, None),
+            KeyBinding::new("shift-left", SelectLeft, None),
+            KeyBinding::new("shift-right", SelectRight, None),
+            secondary("secondary-a", Box::new(SelectAll)),
+            secondary("secondary-v", Box::new(Paste)),
+            secondary("secondary-c", Box::new(Copy)),
+            secondary("secondary-x", Box::new(Cut)),
+            KeyBinding::new("home", Home, None),
+            KeyBinding::new("end", End, None),
+            KeyBinding::new("ctrl-shift-space", ShowCharacterPalette, None),
+            // 启动器导航与确认；设置界面不监听这些动作
+            KeyBinding::new("up", MoveUp, None),
+            KeyBinding::new("down", MoveDown, None),
+            KeyBinding::new("enter", Confirm, None),
+            KeyBinding::new("escape", Dismiss, None),
+            KeyBinding::new("tab", NextTab, None),
+            KeyBinding::new("shift-tab", PrevTab, None),
+            // 左右方向键：无上下文绑定后注册，优先级高于输入框的 Left/Right；
+            // 仅启动器「快速启动」选项卡注册对应处理器，其余场景自动回落到输入框光标移动。
+            KeyBinding::new("left", MoveLeft, None),
+            KeyBinding::new("right", MoveRight, None),
+            // 快速启动项 Ctrl+1-9：绑定到启动器上下文，避免中文输入法选字（裸数字）误触发。
+            KeyBinding::new("ctrl-1", QuickLaunch1, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-2", QuickLaunch2, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-3", QuickLaunch3, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-4", QuickLaunch4, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-5", QuickLaunch5, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-6", QuickLaunch6, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-7", QuickLaunch7, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-8", QuickLaunch8, Some("WanxLauncher")),
+            KeyBinding::new("ctrl-9", QuickLaunch9, Some("WanxLauncher")),
+        ]);
+
+        // ── 主设置窗口：无边框 + 自绘顶栏 ──
+        let settings_bounds =
+            Bounds::centered(None, size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT)), cx);
+        let win_settings = windows.clone();
+        let tx_settings = tx.clone();
+        let tx_close = tx.clone();
+        let cfg_settings = config.clone();
+        let routes_settings = routes.clone();
+        let launcher_tx_settings = launcher_tx.clone();
+        let saver_settings = saver.clone();
+        let settings_open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(settings_bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("WanxTools".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(860.), px(560.))),
+                // 开启「启动时最小化到系统托盘」时窗口创建即保持隐藏，避免闪现。
+                show: !start_minimized,
+                ..Default::default()
+            },
+            move |window, cx| {
+                if let Some(hwnd) = win32::window_hwnd(window) {
+                    win32::apply_round_borderless(hwnd);
+                    win32::set_window_icon(hwnd);
+                    if let Ok(mut g) = win_settings.settings_hwnd.lock() {
+                        *g = Some(hwnd as isize);
+                    }
+                }
+                let wh = win_settings.clone();
+                let tx_close = tx_close.clone();
+                window.on_window_should_close(cx, move |_w, _cx| {
+                    if close_to_tray {
+                        host::hide_settings(&wh);
+                    } else {
+                        // 不隐藏到托盘时关闭主窗口即退出进程（走统一退出路径清理托盘）。
+                        let _ = tx_close
+                            .send(HostEvent::Launcher(wanx_launcher::LauncherCommand::QuitApp));
+                    }
+                    false
+                });
+                cx.new(SettingsView::new(
+                    cfg_settings,
+                    win_settings,
+                    tx_settings,
+                    routes_settings,
+                    launcher_tx_settings,
+                    saver_settings,
+                ))
+            },
+        );
+
+        // ── 仅挂载已启用的工具 ──
+        if config.is_enabled(wanx_launcher::TOOL_ID) {
+            let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+            let launcher_settings = wanx_launcher::LauncherSettings::from_value(
+                &config.tool(wanx_launcher::TOOL_ID).settings,
+            );
+            host::mount_launcher(&windows, cx, launcher_settings, palette, launcher_tx);
+        }
+        if config.is_enabled(wanx_mouse::TOOL_ID) {
+            let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+            let mut mouse_settings =
+                wanx_mouse::MouseSettings::from_value(&config.tool(wanx_mouse::TOOL_ID).settings);
+            mouse_settings.theme_dark = palette.bg < 0x800000;
+            mouse_settings.theme_accent = format!("{:06x}", palette.accent);
+            host::mount_mouse(&windows, mouse_settings);
+        }
+
+        // ── 登记窗口句柄并应用初始显隐 ──
+        let win_init = windows.clone();
+        cx.spawn(async move |cx| {
+            let Ok(s_view) = settings_open.await else {
+                return;
+            };
+            let _ = cx.update(|cx| {
+                win_init.set_settings(s_view, win_init.settings_hwnd());
+                host::hide_launcher(&win_init);
+                if start_minimized {
+                    host::hide_settings(&win_init);
+                }
+                host::tick_repaint(&win_init);
+                cx.activate(true);
+            });
+        })
+        .detach();
+
+        // ── 合并键盘钩子与工具事件到主循环 ──
+        let win_loop = windows.clone();
+        cx.spawn(async move |cx| {
+            let _hook_guard = hook;
+            let mut ticks: u32 = 0;
+            let mut system_light = win32::system_uses_light_theme();
+            // 复用事件批次缓冲，避免每 50ms 轮询都分配新 Vec。
+            let mut batch: Vec<HostEvent> = Vec::new();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                ticks = ticks.wrapping_add(1);
+                batch.clear();
+                while let Some(ev) = _hook_guard.try_recv() {
+                    match ev {
+                        HookEvent::Hotkey { tool_id, .. } => {
+                            batch.push(HostEvent::Hotkey { tool_id })
+                        }
+                        HookEvent::ClickOutside => batch.push(HostEvent::ClickOutside),
+                    }
+                }
+                while let Ok(cmd) = launcher_rx.try_recv() {
+                    batch.push(HostEvent::Launcher(cmd));
+                }
+                while let Ok(ev) = rx.try_recv() {
+                    batch.push(ev);
+                }
+                // 空闲时跳过 GPUI 更新调度：仅在有事件、主题检查周期、待处理重绘、
+                // 后台文件搜索或图标更新时进入主线程更新，避免每 50ms 空转。
+                let theme_tick = ticks % 40 == 0;
+                let need_update = theme_tick
+                    || !batch.is_empty()
+                    || win_loop.repaint_pending()
+                    || wanx_launcher::file_work_pending()
+                    || wanx_launcher::icons_dirty_pending();
+                if !need_update {
+                    continue;
+                }
+                let _ = cx.update(|cx| {
+                    // 每约 2 秒检测一次系统深浅色切换，供「跟随系统」实时响应用户设置。
+                    if theme_tick {
+                        let light = win32::system_uses_light_theme();
+                        if light != system_light {
+                            system_light = light;
+                            host::refresh_system_theme(&win_loop, cx);
+                        }
+                    }
+                    for ev in batch.drain(..) {
+                        match ev {
+                            HostEvent::Hotkey { tool_id } => {
+                                if tool_id == wanx_launcher::TOOL_ID {
+                                    // 已打开时再次按快捷键则关闭窗口。
+                                    host::toggle_launcher(&win_loop, cx);
+                                }
+                            }
+                            HostEvent::ClickOutside => host::hide_launcher(&win_loop),
+                            HostEvent::Launcher(cmd) => match cmd {
+                                LauncherCommand::HideLauncher => host::hide_launcher(&win_loop),
+                                LauncherCommand::OpenSettings => {
+                                    host::hide_launcher(&win_loop);
+                                    host::show_settings(&win_loop);
+                                }
+                                LauncherCommand::QuitApp => {
+                                    saver.flush();
+                                    tray::shutdown();
+                                    std::process::exit(0);
+                                }
+                                LauncherCommand::OpenConfigFile => {
+                                    host::hide_launcher(&win_loop);
+                                    let p = Config::path().to_string_lossy().to_string();
+                                    // 后台线程执行 ShellExecute，避免其内部消息泵重入 GPUI 主循环。
+                                    std::thread::spawn(move || {
+                                        let _ = win32::launch_target(&p);
+                                    });
+                                }
+                                LauncherCommand::OpenConfigDir => {
+                                    host::hide_launcher(&win_loop);
+                                    if let Some(dir) = Config::path().parent() {
+                                        let dir = dir.to_string_lossy().to_string();
+                                        std::thread::spawn(move || {
+                                            let _ = win32::launch_target(&dir);
+                                        });
+                                    }
+                                }
+                                LauncherCommand::ShowError(e) => eprintln!("[WanxTools] {e}"),
+                                LauncherCommand::ReorderQuick(order) => {
+                                    host::reorder_quick_items(&win_loop, cx, order);
+                                }
+                                LauncherCommand::AddQuick(item) => {
+                                    host::add_quick_item(&win_loop, cx, item);
+                                }
+                                LauncherCommand::RecordHistory(entry) => {
+                                    host::record_launch_history(&win_loop, cx, entry);
+                                }
+                                LauncherCommand::ClearHistory => {
+                                    host::clear_launch_history(&win_loop, cx);
+                                }
+                            },
+                            HostEvent::UpdateAppearance { palette, opacity } => {
+                                host::set_opacity(&win_loop, opacity);
+                                host::update_appearance(&win_loop, cx, palette);
+                            }
+                            HostEvent::SetOpacity(opacity) => {
+                                host::set_opacity(&win_loop, opacity);
+                            }
+                            HostEvent::SyncLauncher {
+                                settings,
+                                palette,
+                                reindex,
+                            } => {
+                                host::sync_launcher(&win_loop, cx, settings, palette, reindex);
+                            }
+                            HostEvent::TrayShowMain => {
+                                host::show_settings(&win_loop);
+                                cx.activate(true);
+                            }
+                            HostEvent::TrayQuit => {
+                                saver.flush();
+                                tray::shutdown();
+                                std::process::exit(0);
+                            }
+                            HostEvent::SetTrayVisible(visible) => tray::set_visible(visible),
+                            HostEvent::SyncMouse { settings } => {
+                                host::sync_mouse(&win_loop, settings);
+                            }
+                        }
+                    }
+                    host::poll_launcher_files(&win_loop, cx);
+                    // 后台图标提取有新结果时通知可见窗口重绘，使已就绪图标及时显示。
+                    if wanx_launcher::take_icons_dirty() {
+                        host::notify_icons_updated(&win_loop, cx);
+                    }
+                    host::tick_repaint(&win_loop);
+                });
+            }
+        })
+        .detach();
+    });
+}

@@ -1,0 +1,18 @@
+[package]
+name = "wanx-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Quick launcher tool plugin for WanX (Alt+Space centered palette)"
+
+[lib]
+name = "wanx_launcher"
+path = "src/lib.rs"
+
+[dependencies]
+gpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pinyin.workspace = true
+wanx-core.workspace = true
+wanx-ui.workspace = true

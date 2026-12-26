@@ -1,0 +1,37 @@
+[package]
+name = "wanx-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WanX main process: borderless GPUI shell, settings and tool host"
+
+[[bin]]
+name = "WanxTools"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+raw-window-handle.workspace = true
+unicode-segmentation.workspace = true
+wanx-core.workspace = true
+wanx-hotkey.workspace = true
+wanx-ui.workspace = true
+wanx-launcher.workspace = true
+wanx-mouse.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+image.workspace = true
