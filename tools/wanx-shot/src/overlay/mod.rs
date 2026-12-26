@@ -51,14 +51,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[link(name = "winmm")]
@@ -1675,26 +1675,59 @@ fn frame_handle_hit(session: &Session, x: i32, y: i32) -> Option<usize> {
     None
 }
 
-/// 录制边框窗口几何：外沿边框与选区所在显示器范围的交集；选区贴满屏幕时无需显示边框。
-pub(crate) fn rec_border_view(region: Rect, bw: i32, bounds: Rect) -> Option<(Rect, Rect)> {
-    let ring = Rect::new(
-        region.x - bw,
-        region.y - bw,
-        region.w + bw * 2,
-        region.h + bw * 2,
-    );
-    let visible = region.x > bounds.x
-        || region.y > bounds.y
-        || region.right() < bounds.right()
-        || region.bottom() < bounds.bottom();
-    if !visible {
+/// 录制边框几何（屏幕坐标）：窗口包围盒与上、下、左、右四条边。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecBorderGeom {
+    pub view: Rect,
+    pub bars: [Rect; 4],
+}
+
+/// 计算录制边框几何：某条边在屏幕内还有空间时画在录制区域外侧；贴屏幕边
+/// （含全屏录制）时改为画在屏幕内侧同一位置，保证四条边都完整可见。
+/// 边框窗口通过 WDA_EXCLUDEFROMCAPTURE 排除在录制画面与截屏之外。
+pub(crate) fn rec_border_view(region: Rect, bw: i32, bounds: Rect) -> Option<RecBorderGeom> {
+    if region.w <= 0 || region.h <= 0 || bounds.w <= 0 || bounds.h <= 0 {
         return None;
     }
-    let view = ring.intersect(&bounds);
-    if view.w <= 0 || view.h <= 0 {
+    let region = region.intersect(&bounds);
+    if region.w <= 0 || region.h <= 0 {
         return None;
     }
-    Some((view, ring))
+    // 边框厚度不超过录制区域短边的一半，避免贴边内缩时左右/上下边重叠。
+    let bw = bw
+        .max(1)
+        .min((region.w / 2).max(1))
+        .min((region.h / 2).max(1));
+    let left_out = region.x - bw >= bounds.x;
+    let right_out = region.right() + bw <= bounds.right();
+    let top_out = region.y - bw >= bounds.y;
+    let bottom_out = region.bottom() + bw <= bounds.bottom();
+    let lx = if left_out { region.x - bw } else { region.x };
+    let rx = if right_out {
+        region.right()
+    } else {
+        region.right() - bw
+    };
+    let ty = if top_out { region.y - bw } else { region.y };
+    let by = if bottom_out {
+        region.bottom()
+    } else {
+        region.bottom() - bw
+    };
+    let frame_w = rx + bw - lx;
+    let frame_h = by + bw - ty;
+    if frame_w <= 0 || frame_h <= 0 {
+        return None;
+    }
+    Some(RecBorderGeom {
+        view: Rect::new(lx, ty, frame_w, frame_h),
+        bars: [
+            Rect::new(lx, ty, frame_w, bw),
+            Rect::new(lx, by, frame_w, bw),
+            Rect::new(lx, ty, bw, frame_h),
+            Rect::new(rx, ty, bw, frame_h),
+        ],
+    })
 }
 
 /// 整体拖动截图区域：按鼠标位移平移选区并限制在屏幕内。
@@ -2071,9 +2104,8 @@ struct RecState {
     started_ms: u64,
     bar: HWND,
     border: HWND,
-    /// 录制边框外沿矩形（屏幕坐标，画在录制区域外侧，不参与录制画面）。
-    border_ring: Rect,
-    border_w: i32,
+    /// 录制边框四条边（屏幕坐标）。优先画在录制区域外侧，贴屏幕边时改画在屏幕内侧。
+    border_bars: [Rect; 4],
     hotkey: bool,
 }
 
@@ -4208,8 +4240,7 @@ impl Engine {
             started_ms: now_ms(),
             bar: ptr::null_mut(),
             border: ptr::null_mut(),
-            border_ring: Rect::default(),
-            border_w: settings.border_width as i32,
+            border_bars: [Rect::default(); 4],
             hotkey: false,
         });
         self.shared.set_recording(true);
@@ -4277,8 +4308,7 @@ impl Engine {
             started_ms: now_ms(),
             bar: ptr::null_mut(),
             border: ptr::null_mut(),
-            border_ring: Rect::default(),
-            border_w: settings.border_width as i32,
+            border_bars: [Rect::default(); 4],
             hotkey: false,
         });
         self.shared.set_recording(true);
@@ -4347,6 +4377,7 @@ impl Engine {
         }
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.self_ptr());
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(
                 hwnd,
@@ -4363,14 +4394,14 @@ impl Engine {
         }
     }
 
-    /// 创建始终显示在录制区域外沿的矩形边框（点击穿透，不参与录制画面）。
-    /// 边框窗口限制在选区所在显示器范围内，贴边或全屏录制时不越过屏幕外沿。
+    /// 创建始终显示在录制区域边沿的矩形边框（点击穿透，不参与录制画面）。
+    /// 贴边或全屏录制时边框改画在屏幕内侧，并用 WDA_EXCLUDEFROMCAPTURE 排除出录制画面。
     fn create_rec_border(&mut self, region: Rect, border_w: i32) {
-        let bw = border_w.max(1);
         let bounds = crate::gdi::region_monitor_bounds(region);
-        let Some((view, ring)) = rec_border_view(region, bw, bounds) else {
+        let Some(geom) = rec_border_view(region, border_w, bounds) else {
             return;
         };
+        let view = geom.view;
         let x = view.x;
         let y = view.y;
         let w = view.w;
@@ -4402,6 +4433,7 @@ impl Engine {
         }
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.self_ptr());
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             SetLayeredWindowAttributes(hwnd, KEY_COLOR, 255, LWA_COLORKEY);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(
@@ -4416,13 +4448,16 @@ impl Engine {
         }
         if let Some(rec) = self.rec.as_mut() {
             rec.border = hwnd;
-            rec.border_ring = ring;
+            rec.border_bars = geom.bars;
         }
     }
 
     fn paint_rec_border(&self, hwnd: HWND) {
-        let bw = self.rec.as_ref().map(|r| r.border_w).unwrap_or(2).max(1);
-        let ring = self.rec.as_ref().map(|r| r.border_ring).unwrap_or_default();
+        let bars = self
+            .rec
+            .as_ref()
+            .map(|r| r.border_bars)
+            .unwrap_or([Rect::default(); 4]);
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -4432,22 +4467,15 @@ impl Engine {
             GetWindowRect(hwnd, &mut wr);
             let w = rc.right;
             let h = rc.bottom;
-            let ox = ring.x - wr.left;
-            let oy = ring.y - wr.top;
             let accent = self.accent | 0xFF00_0000;
             crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, h), rgb(0xFF00FF));
-            crate::gdi::fill_rect(hdc, Rect::new(ox, oy, ring.w, bw), accent);
-            crate::gdi::fill_rect(hdc, Rect::new(ox, oy + ring.h - bw, ring.w, bw), accent);
-            crate::gdi::fill_rect(
-                hdc,
-                Rect::new(ox, oy + bw, bw, (ring.h - 2 * bw).max(0)),
-                accent,
-            );
-            crate::gdi::fill_rect(
-                hdc,
-                Rect::new(ox + ring.w - bw, oy + bw, bw, (ring.h - 2 * bw).max(0)),
-                accent,
-            );
+            for bar in bars {
+                if bar.w <= 0 || bar.h <= 0 {
+                    continue;
+                }
+                let r = Rect::new(bar.x - wr.left, bar.y - wr.top, bar.w, bar.h);
+                crate::gdi::fill_rect(hdc, r, accent);
+            }
             EndPaint(hwnd, &ps);
         }
     }
@@ -5176,18 +5204,83 @@ mod tests {
     #[test]
     fn rec_border_stays_inside_monitor_bounds() {
         let bounds = Rect::new(0, 0, 1920, 1080);
-        // 全屏录制：边框没有可显示的屏幕外区域，不创建边框窗口
-        assert_eq!(rec_border_view(bounds, 2, bounds), None);
-        // 选区贴左上角：上/左两条边裁掉，窗口从屏幕原点开始
-        let (view, ring) = rec_border_view(Rect::new(0, 0, 600, 400), 2, bounds).unwrap();
-        assert_eq!(view, Rect::new(0, 0, 602, 402));
-        assert_eq!(ring, Rect::new(-2, -2, 604, 404));
-        // 选区贴右下角：窗口右/下不超出屏幕
-        let (view, _) = rec_border_view(Rect::new(1320, 680, 600, 400), 2, bounds).unwrap();
-        assert_eq!(view, Rect::new(1318, 678, 602, 402));
-        // 内部选区：完整边框窗口包含在屏幕内
-        let (view, ring) = rec_border_view(Rect::new(100, 100, 500, 300), 3, bounds).unwrap();
-        assert_eq!(view, ring);
-        assert_eq!(view, Rect::new(97, 97, 506, 306));
+        let assert_inside = |g: &RecBorderGeom| {
+            for b in std::iter::once(g.view).chain(g.bars) {
+                assert!(
+                    b.x >= bounds.x
+                        && b.y >= bounds.y
+                        && b.right() <= bounds.right()
+                        && b.bottom() <= bounds.bottom(),
+                    "bar {:?} outside {:?}",
+                    b,
+                    bounds
+                );
+            }
+        };
+        // 全屏录制：四条边都画在屏幕内侧，完整可见且不超出屏幕
+        let full = rec_border_view(bounds, 2, bounds).unwrap();
+        assert_inside(&full);
+        assert_eq!(full.view, bounds);
+        assert_eq!(
+            full.bars,
+            [
+                Rect::new(0, 0, 1920, 2),
+                Rect::new(0, 1078, 1920, 2),
+                Rect::new(0, 0, 2, 1080),
+                Rect::new(1918, 0, 2, 1080),
+            ]
+        );
+        // 选区贴左上角：上/左两条边改画在屏幕内侧，右/下仍在外侧
+        let tl = rec_border_view(Rect::new(0, 0, 600, 400), 2, bounds).unwrap();
+        assert_inside(&tl);
+        assert_eq!(tl.view, Rect::new(0, 0, 602, 402));
+        assert_eq!(
+            tl.bars,
+            [
+                Rect::new(0, 0, 602, 2),
+                Rect::new(0, 400, 602, 2),
+                Rect::new(0, 0, 2, 402),
+                Rect::new(600, 0, 2, 402),
+            ]
+        );
+        // 选区贴右下角：右/下改画在屏幕内侧，左/上仍在外侧
+        let br = rec_border_view(Rect::new(1320, 680, 600, 400), 2, bounds).unwrap();
+        assert_inside(&br);
+        assert_eq!(br.view, Rect::new(1318, 678, 602, 402));
+        assert_eq!(
+            br.bars,
+            [
+                Rect::new(1318, 678, 602, 2),
+                Rect::new(1318, 1078, 602, 2),
+                Rect::new(1318, 678, 2, 402),
+                Rect::new(1918, 678, 2, 402),
+            ]
+        );
+        // 内部选区：四条边都在录制区域外侧，窗口包含在屏幕内
+        let inner = rec_border_view(Rect::new(100, 100, 500, 300), 3, bounds).unwrap();
+        assert_inside(&inner);
+        assert_eq!(inner.view, Rect::new(97, 97, 506, 306));
+        assert_eq!(
+            inner.bars,
+            [
+                Rect::new(97, 97, 506, 3),
+                Rect::new(97, 400, 506, 3),
+                Rect::new(97, 97, 3, 306),
+                Rect::new(600, 97, 3, 306),
+            ]
+        );
+        // 极小区域时边框厚度自动收窄，左右/上下边不越出屏幕
+        let tiny = rec_border_view(Rect::new(0, 0, 4, 4), 8, bounds).unwrap();
+        assert_inside(&tiny);
+        assert_eq!(tiny.view, Rect::new(0, 0, 6, 6));
+        assert_eq!(
+            tiny.bars,
+            [
+                Rect::new(0, 0, 6, 2),
+                Rect::new(0, 4, 6, 2),
+                Rect::new(0, 0, 2, 6),
+                Rect::new(4, 0, 2, 6),
+            ]
+        );
     }
 }
