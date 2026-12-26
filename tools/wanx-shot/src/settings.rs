@@ -198,6 +198,8 @@ pub struct ShotSettings {
     pub save_quality: u32,
     /// 截图标记边框粗细（选区 / 录制 / 钉图共同使用）。
     pub border_width: u32,
+    /// 截图状态遮罩透明度百分比（20–100，步进 5）：值越大遮罩越透明，保留的画面亮度越高。
+    pub mask_transparency: u32,
     /// GIF 录制帧率。
     pub gif_fps: u32,
     /// GIF 录制图像质量。
@@ -230,6 +232,7 @@ impl Default for ShotSettings {
             save_format: SaveFormat::Png,
             save_quality: 80,
             border_width: 2,
+            mask_transparency: 60,
             gif_fps: 10,
             gif_quality: Quality::Medium,
             video_fps: 24,
@@ -262,6 +265,8 @@ impl ShotSettings {
         self.save_quality = self.save_quality.clamp(50, 100);
         self.save_quality = ((self.save_quality + 2) / 5 * 5).clamp(50, 100);
         self.border_width = self.border_width.clamp(1, 8);
+        self.mask_transparency =
+            ((self.mask_transparency.clamp(20, 100) + 2) / 5 * 5).clamp(20, 100);
         for style in self.draw_tools.values_mut() {
             *style = (*style).clamped();
         }

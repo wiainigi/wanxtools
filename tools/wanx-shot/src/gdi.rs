@@ -4,9 +4,12 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE, SYSTEMTIME};
+use windows_sys::Win32::Foundation::{
+    COLORREF, HWND, LPARAM, POINT, RECT, SIZE, SYSTEMTIME, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS, GetDC, MONITORINFO,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS, GetDC,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
@@ -20,7 +23,9 @@ use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock,
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    WM_INITDIALOG,
 };
 
 // ───────────────────────────── 颜色与几何 ─────────────────────────────
@@ -392,10 +397,46 @@ pub fn open_clipboard_retry(owner: HWND) -> bool {
     false
 }
 
+/// 颜色对话框初始化时将其移动到光标所在显示器的工作区中央，避免出现在屏幕/窗口左上角。
+unsafe extern "system" fn center_color_dialog(
+    hwnd: HWND,
+    msg: u32,
+    _wp: WPARAM,
+    _lp: LPARAM,
+) -> usize {
+    if msg == WM_INITDIALOG {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut pt);
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let mut wr: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut wr) != 0 && GetMonitorInfoW(mon, &mut mi) != 0 {
+                let w = wr.right - wr.left;
+                let h = wr.bottom - wr.top;
+                let work = mi.rcWork;
+                let x = work.left + ((work.right - work.left - w) / 2).max(0);
+                let y = work.top + ((work.bottom - work.top - h) / 2).max(0);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    0
+}
+
 /// 打开系统颜色选择对话框，返回 0xRRGGBB；取消返回 None。
 pub fn choose_color(owner: HWND, initial: u32) -> Option<u32> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
+        CC_ANYCOLOR, CC_ENABLEHOOK, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
     };
     let mut custom = [0u32; 16];
     let mut cc = CHOOSECOLORW {
@@ -404,9 +445,9 @@ pub fn choose_color(owner: HWND, initial: u32) -> Option<u32> {
         hInstance: ptr::null_mut(),
         rgbResult: colorref(initial),
         lpCustColors: custom.as_mut_ptr(),
-        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR | CC_ENABLEHOOK,
         lCustData: 0,
-        lpfnHook: None,
+        lpfnHook: Some(center_color_dialog),
         lpTemplateName: ptr::null(),
     };
     let ok = unsafe { ChooseColorW(&mut cc) };

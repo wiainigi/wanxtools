@@ -2,7 +2,9 @@
 
 mod paint;
 
-use crate::annot::{Anno, AnnoKind, Icon, TEXT_SIZE, Tool, compose, draw_icon};
+use crate::annot::{
+    Anno, AnnoKind, Icon, Tool, compose, draw_icon, text_caret_offset, text_size_for_width,
+};
 use crate::gdi::{
     Dib, ImageBuf, Rect, capture_region, capture_virtual_screen, copy_text_to_clipboard, now_ms,
     rgb, timestamp_name, virtual_screen,
@@ -21,13 +23,17 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmFlush, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, MapWindowPoints, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::Ime::{
+    CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_FORCE_POSITION, CFS_POINT, COMPOSITIONFORM, ImmGetContext,
+    ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
 };
@@ -39,13 +45,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA,
     LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub(crate) const OVERLAY_CLASS: &str = "WanxShotOverlay";
@@ -673,11 +681,29 @@ impl Session {
         }
         // 工具栏 / 绘制设置栏（在进入编辑分支的可变借用前处理，避免借用冲突）
         if matches!(&self.mode, Mode::Editing(e) if e.long.is_none()) {
-            if let Some(hit) = paint::draw_hit(&self.draw_bar, x, y) {
-                return self.handle_draw_hit(hit);
+            let draw_hit = paint::draw_hit(&self.draw_bar, x, y);
+            let tb_hit = self.toolbar_at(x, y);
+            if draw_hit.is_some() || tb_hit.is_some() {
+                self.commit_text_edit(true);
+                if let Some(hit) = draw_hit {
+                    return self.handle_draw_hit(hit);
+                }
+                if let Some((_, action)) = tb_hit {
+                    return self.toolbar_action(action);
+                }
             }
-            if let Some((_, action)) = self.toolbar_at(x, y) {
-                return self.toolbar_action(action);
+        }
+        // 文字输入中点击文本框以外区域：完成本次文字输入；本次点击仅用于结束，不再创建新对象
+        if let Mode::Editing(edit) = &self.mode {
+            if let Some(index) = edit.text_edit {
+                let inside_text = edit.objects.get(index).is_some_and(|o| {
+                    let b = o.bounds();
+                    Rect::new(edit.origin.0 + b.x, edit.origin.1 + b.y, b.w, b.h).contains(x, y)
+                });
+                if !inside_text {
+                    self.commit_text_edit(true);
+                }
+                return None;
             }
         }
         if self.num_edit.is_some() {
@@ -688,16 +714,9 @@ impl Session {
             self.mode = Mode::Dragging { start: (x, y) };
             return None;
         }
-        let (is_long, has_text) = match &self.mode {
-            Mode::Editing(e) => (e.long.is_some(), e.text_edit.is_some()),
-            _ => return None,
-        };
+        let is_long = matches!(&self.mode, Mode::Editing(e) if e.long.is_some());
         if is_long {
             return None;
-        }
-        // 文字编辑中点击别处：先提交
-        if has_text {
-            self.commit_text_edit(true);
         }
         let draw_tool = match &self.mode {
             Mode::Editing(e) => e.tool,
@@ -812,7 +831,7 @@ impl Session {
                 let kind = AnnoKind::Text {
                     pos: (ix, iy),
                     text: String::new(),
-                    size: TEXT_SIZE,
+                    size: text_size_for_width(draw_style.width),
                 };
                 edit.objects
                     .push(Anno::with_style(kind, &draw_style, self.accent));
@@ -1260,8 +1279,12 @@ impl Session {
             8 => {
                 text.pop();
             }
-            13 | 27 => {
-                // 回车提交 / Esc 取消由按键消息处理
+            13 => {
+                // 回车换行；点击其他位置或点击其他工具才完成文字绘制
+                text.push('\n');
+            }
+            27 => {
+                // Esc 取消由按键消息处理
                 return false;
             }
             c if c < 32 => {
@@ -1712,6 +1735,36 @@ unsafe fn deepest_child(top: HWND, sx: i32, sy: i32) -> HWND {
     }
 }
 
+/// 设置输入法组合/候选窗口到指定插入符位置（窗口客户区坐标 + 屏幕坐标）。
+fn set_ime_caret(hwnd: HWND, client_x: i32, client_y: i32, screen_x: i32, screen_y: i32) {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return;
+        }
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT | CFS_FORCE_POSITION,
+            ptCurrentPos: POINT {
+                x: client_x,
+                y: client_y,
+            },
+            rcArea: std::mem::zeroed(),
+        };
+        ImmSetCompositionWindow(himc, &form);
+        let cand = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: POINT {
+                x: screen_x,
+                y: screen_y,
+            },
+            rcArea: std::mem::zeroed(),
+        };
+        ImmSetCandidateWindow(himc, &cand);
+        ImmReleaseContext(hwnd, himc);
+    }
+}
+
 fn forward_wheel(sx: i32, sy: i32, delta: i32) {
     if let Some(target) = find_target_at(sx, sy) {
         let wp = ((delta as i32 & 0xffff) as usize) << 16;
@@ -1757,6 +1810,7 @@ enum PinCmd {
     SaveAs,
     ResetSize,
     Toolbar,
+    Border,
     Topmost,
     Close,
 }
@@ -1772,6 +1826,7 @@ struct PinMenuState {
     items: Vec<PinMenuItem>,
     hover: Option<usize>,
     toolbar_on: bool,
+    border_on: bool,
     topmost_on: bool,
 }
 
@@ -1794,6 +1849,7 @@ struct Pin {
     focused: bool,
     topmost: bool,
     border_w: i32,
+    show_border: bool,
     show_toolbar: bool,
     tool: Tool,
     objects: Vec<Anno>,
@@ -1843,7 +1899,12 @@ fn pin_disp(pin: &Pin) -> (i32, i32) {
 }
 
 fn pin_geometry(pin: &Pin) -> PinGeom {
-    let bw = if pin.focused { pin.border_w.max(1) } else { 0 };
+    // 边框始终按配置粗细占位（显示与否由右键菜单控制），未聚焦时仅颜色变灰
+    let bw = if pin.show_border {
+        pin.border_w.max(1)
+    } else {
+        0
+    };
     let (dw, dh) = pin_disp(pin);
     let bar_w = PIN_TOOLBAR_BAR_W;
     let need_w = dw + 2 * bw;
@@ -1876,7 +1937,24 @@ fn pin_geometry(pin: &Pin) -> PinGeom {
     }
 }
 
+/// 仅同步大小/位置（不改变 Z 序，避免缩放/拖动时因重排层级产生闪烁）。
 fn pin_sync_window(pin: &Pin) {
+    let g = pin_geometry(pin);
+    unsafe {
+        SetWindowPos(
+            pin.hwnd,
+            ptr::null_mut(),
+            g.win.x,
+            g.win.y,
+            g.win.w,
+            g.win.h,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+}
+
+/// 切换置顶状态时才调整 Z 序。
+fn pin_apply_zorder(pin: &Pin) {
     let g = pin_geometry(pin);
     unsafe {
         SetWindowPos(
@@ -1929,6 +2007,7 @@ fn pin_cmd_meta(cmd: PinCmd, m: &PinMenuState) -> (&'static str, &'static str, O
         PinCmd::SaveAs => ("另存为", "", None),
         PinCmd::ResetSize => ("重置大小", "", None),
         PinCmd::Toolbar => ("工具栏", "Space", Some(m.toolbar_on)),
+        PinCmd::Border => ("边框", "", Some(m.border_on)),
         PinCmd::Topmost => ("置顶显示", "", Some(m.topmost_on)),
         PinCmd::Close => ("关闭", "ESC", None),
     }
@@ -1959,6 +2038,8 @@ pub(crate) struct Engine {
     pending: Option<PendingSave>,
     accent: u32,
     shutting_down: bool,
+    /// 右键退出进行中：等到右键抬起再关闭，并吞掉本次右键避免传递给下层窗口。
+    right_exit: bool,
 }
 
 impl Engine {
@@ -1975,6 +2056,7 @@ impl Engine {
             pending: None,
             accent,
             shutting_down: false,
+            right_exit: false,
         }
     }
 
@@ -2005,20 +2087,11 @@ impl Engine {
         let Some(shot_dib) = Dib::from_image(&shot) else {
             return;
         };
-        // 暗化副本（背景遮罩 80% 透明度 = 20% 不透明度 → 保留 80% 像素亮度），直接在 DIB 上处理避免额外拷贝
+        // 暗化副本：按配置的遮罩透明度保留对应比例的原始亮度（默认 60%），直接在 DIB 上处理避免额外拷贝
         let Some(mut dim_dib) = Dib::from_image(&shot) else {
             return;
         };
-        {
-            let px = dim_dib.px_mut();
-            for p in px.iter_mut() {
-                let r = ((*p >> 16) & 0xff) * 80 / 100;
-                let g = ((*p >> 8) & 0xff) * 80 / 100;
-                let b = (*p & 0xff) * 80 / 100;
-                *p = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-            }
-        }
-        dim_dib.flush();
+        dim_pixels(&mut dim_dib, &shot, settings.mask_transparency);
         let Some(back) = Dib::new(screen.w, screen.h) else {
             return;
         };
@@ -2061,7 +2134,7 @@ impl Engine {
             let class = wide(OVERLAY_CLASS);
             let title = wide("WanxTools Screenshot");
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 class.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
@@ -2095,6 +2168,8 @@ impl Engine {
                 screen.h,
                 SWP_SHOWWINDOW,
             );
+            // 分层窗口：长截图抓取时可临时把整层透明度调为 0 以抓取下方窗口内容
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         }
         force_foreground(hwnd);
         unsafe {
@@ -2108,6 +2183,7 @@ impl Engine {
     }
 
     fn close_overlay(&mut self) {
+        self.right_exit = false;
         unsafe {
             KillTimer(self.ctrl, T_ANIM);
             KillTimer(self.ctrl, T_LONG);
@@ -2162,6 +2238,7 @@ impl Engine {
         if let Some(s) = self.session.as_mut() {
             s.settings = settings.clone();
             s.accent = self.accent;
+            dim_pixels(&mut s.dim_dib, &s.shot, settings.mask_transparency);
             // 若正在选区阶段且未手动更改，颜色模式随配置同步
             if matches!(s.mode, Mode::Hover | Mode::Dragging { .. }) && s.dialog.is_none() {
                 s.color_mode = settings.color_mode;
@@ -2175,9 +2252,7 @@ impl Engine {
             pin.accent = self.accent;
             if pin.border_w != bw {
                 pin.border_w = bw;
-                if pin.focused {
-                    pin_sync_window(pin);
-                }
+                pin_sync_window(pin);
             }
             invalidate(pin.hwnd);
         }
@@ -2317,6 +2392,53 @@ impl Engine {
         }
     }
 
+    /// 将输入法组合窗口与候选窗口定位到当前文字光标下方（覆盖层坐标换算为屏幕坐标）。
+    fn sync_ime_position(&self, hwnd: HWND) {
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        let Some(edit) = s.editing() else {
+            return;
+        };
+        let Some(index) = edit.text_edit else {
+            return;
+        };
+        let Some(obj) = edit.objects.get(index) else {
+            return;
+        };
+        let AnnoKind::Text { pos, text, size } = &obj.kind else {
+            return;
+        };
+        let (cx, cy) = text_caret_offset(text, *size);
+        let line_h = ((*size as f32) * 1.35).round() as i32;
+        let px = edit.origin.0 + pos.0 + cx;
+        let py = edit.origin.1 + pos.1 + cy + line_h + 2;
+        set_ime_caret(hwnd, px, py, s.screen.x + px, s.screen.y + py);
+    }
+
+    /// 将输入法窗口定位到钉图中正在编辑的文字光标下方。
+    fn sync_pin_ime_position(&self, hwnd: HWND) {
+        let Some(pin) = self.pins.iter().find(|p| p.hwnd == hwnd) else {
+            return;
+        };
+        let Some(index) = pin.text_edit else {
+            return;
+        };
+        let Some(obj) = pin.objects.get(index) else {
+            return;
+        };
+        let AnnoKind::Text { pos, text, size } = &obj.kind else {
+            return;
+        };
+        let g = pin_geometry(pin);
+        let (cx, cy) = text_caret_offset(text, *size);
+        let sc = pin.scale;
+        let line_h = ((*size as f32) * 1.35).round() as i32;
+        let px = g.img_x + ((pos.0 as f32 + cx as f32) * sc).round() as i32;
+        let py = g.img_y + ((pos.1 as f32 + cy as f32 + line_h as f32) * sc).round() as i32 + 2;
+        set_ime_caret(hwnd, px, py, g.win.x + px, g.win.y + py);
+    }
+
     fn on_overlay_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => MA_ACTIVATE as LRESULT,
@@ -2363,6 +2485,7 @@ impl Engine {
                 if let Some(a) = act {
                     self.handle_action(a);
                 }
+                self.sync_ime_position(hwnd);
                 0
             }
             WM_LBUTTONUP => {
@@ -2389,10 +2512,31 @@ impl Engine {
                 0
             }
             WM_RBUTTONDOWN => {
-                // 进入截图状态后按右键直接退出
-                self.handle_action(Action::Close);
+                // 右键退出：先捕获鼠标，等抬起时再关闭并吞掉本次右键，避免系统把右键传给下层窗口
+                self.right_exit = true;
+                unsafe {
+                    SetCapture(hwnd);
+                }
                 0
             }
+            WM_RBUTTONUP => {
+                if self.right_exit {
+                    self.right_exit = false;
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                    self.handle_action(Action::Close);
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if self.right_exit {
+                    self.right_exit = false;
+                    self.handle_action(Action::Close);
+                }
+                0
+            }
+            WM_CONTEXTMENU => 0,
             WM_MOUSEWHEEL => {
                 let delta = ((wp >> 16) & 0xffff) as i16 as i32;
                 let (schedule, act) = if let Some(s) = self.session.as_mut() {
@@ -2424,6 +2568,7 @@ impl Engine {
                 if let Some(a) = act {
                     self.handle_action(a);
                 }
+                self.sync_ime_position(hwnd);
                 0
             }
             WM_CHAR => {
@@ -2434,34 +2579,19 @@ impl Engine {
                         s.on_char(code);
                         act = s.pending_action.take();
                     } else {
-                        match code {
-                            13 => s.commit_text_edit(true),
-                            8 => {
-                                if let Some(edit) = s.editing_mut() {
-                                    if edit.text_edit.is_some() {
-                                        let idx = edit.text_edit;
-                                        if let Some(obj) = idx.and_then(|i| edit.objects.get_mut(i))
-                                        {
-                                            if let AnnoKind::Text { text, .. } = &mut obj.kind {
-                                                text.pop();
-                                            }
-                                        }
-                                        edit.comp_dirty = true;
-                                    }
-                                }
-                            }
-                            c if c >= 32 => {
-                                let _ = s.on_char(c);
-                            }
-                            _ => {}
-                        }
+                        let _ = s.on_char(code);
                     }
                 }
                 invalidate(hwnd);
                 if let Some(a) = act {
                     self.handle_action(a);
                 }
+                self.sync_ime_position(hwnd);
                 0
+            }
+            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+                self.sync_ime_position(hwnd);
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
             }
             WM_HOTKEY => {
                 if wp as i32 == HOTKEY_STOP && self.rec.is_some() {
@@ -2650,6 +2780,7 @@ impl Engine {
             focused: false,
             topmost: true,
             border_w,
+            show_border: true,
             show_toolbar: false,
             tool: Tool::Pointer,
             objects: Vec::new(),
@@ -2718,15 +2849,17 @@ impl Engine {
 
     fn open_pin_menu(&mut self, pin_hwnd: HWND, screen_pt: (i32, i32)) {
         self.close_pin_menu();
-        let (toolbar_on, topmost_on) = match self.pins.iter().find(|p| p.hwnd == pin_hwnd) {
-            Some(p) => (p.show_toolbar, p.topmost),
-            None => return,
-        };
+        let (toolbar_on, border_on, topmost_on) =
+            match self.pins.iter().find(|p| p.hwnd == pin_hwnd) {
+                Some(p) => (p.show_toolbar, p.show_border, p.topmost),
+                None => return,
+            };
         let defs = [
             PinCmd::Copy,
             PinCmd::SaveAs,
             PinCmd::ResetSize,
             PinCmd::Toolbar,
+            PinCmd::Border,
             PinCmd::Topmost,
             PinCmd::Close,
         ];
@@ -2743,7 +2876,7 @@ impl Engine {
                 ),
             });
             y += PIN_MENU_ITEM_H;
-            if i == 4 {
+            if i + 2 == defs.len() {
                 items.push(PinMenuItem {
                     cmd: None,
                     rect: Rect::new(PIN_MENU_PAD, y + 4, PIN_MENU_W - PIN_MENU_PAD * 2, 1),
@@ -2807,6 +2940,7 @@ impl Engine {
             items,
             hover: None,
             toolbar_on,
+            border_on,
             topmost_on,
         });
     }
@@ -2850,10 +2984,17 @@ impl Engine {
                 }
             }
             PinCmd::Toolbar => self.pin_toggle_toolbar(pin_hwnd),
+            PinCmd::Border => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.show_border = !pin.show_border;
+                    pin_sync_window(pin);
+                    invalidate(pin.hwnd);
+                }
+            }
             PinCmd::Topmost => {
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
                     pin.topmost = !pin.topmost;
-                    pin_sync_window(pin);
+                    pin_apply_zorder(pin);
                 }
             }
             PinCmd::Close => unsafe {
@@ -3004,7 +3145,7 @@ impl Engine {
                     AnnoKind::Text {
                         pos: (px, py),
                         text: String::new(),
-                        size: TEXT_SIZE,
+                        size: text_size_for_width(st.width),
                     },
                     &st,
                     accent,
@@ -3197,7 +3338,11 @@ impl Engine {
                     text.pop();
                     changed = true;
                 }
-                13 | 27 => {}
+                13 => {
+                    text.push('\n');
+                    changed = true;
+                }
+                27 => {}
                 c if c < 32 => {}
                 c => {
                     if let Some(ch) = char::from_u32(c) {
@@ -3403,10 +3548,10 @@ impl Engine {
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
                     if !pin.focused {
                         pin.focused = true;
-                        pin_sync_window(pin);
                         invalidate(hwnd);
                     }
                 }
+                self.sync_pin_ime_position(hwnd);
                 0
             }
             WM_KILLFOCUS => {
@@ -3415,7 +3560,6 @@ impl Engine {
                         pin.focused = false;
                         pin.drag = None;
                         pin.drag_obj = None;
-                        pin_sync_window(pin);
                         invalidate(hwnd);
                     }
                 }
@@ -3425,6 +3569,7 @@ impl Engine {
                 let (x, y) = (lxor(lp), lyor(lp));
                 self.close_pin_menu();
                 self.pin_lbutton_down(hwnd, x, y);
+                self.sync_pin_ime_position(hwnd);
                 0
             }
             WM_MOUSEMOVE => {
@@ -3457,11 +3602,10 @@ impl Engine {
                     .iter()
                     .any(|p| p.hwnd == hwnd && p.text_edit.is_some());
                 if editing_text {
-                    match vk {
-                        0x1B => self.pin_commit_text(hwnd, false),
-                        0x0D => self.pin_commit_text(hwnd, true),
-                        _ => {}
+                    if vk == 0x1B {
+                        self.pin_commit_text(hwnd, false);
                     }
+                    self.sync_pin_ime_position(hwnd);
                     return 0;
                 }
                 let ctrl = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
@@ -3480,7 +3624,12 @@ impl Engine {
                 if self.pin_on_char(hwnd, code) {
                     invalidate(hwnd);
                 }
+                self.sync_pin_ime_position(hwnd);
                 0
+            }
+            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
+                self.sync_pin_ime_position(hwnd);
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
             }
             WM_RBUTTONUP => {
                 self.close_pin_menu();
@@ -3527,64 +3676,75 @@ impl Engine {
         self.pins[idx].ensure_comp();
         let pin = &self.pins[idx];
         let g = pin_geometry(pin);
+        if g.win.w <= 0 || g.win.h <= 0 {
+            return;
+        }
+        // 双缓冲离屏绘制后一次性 BitBlt 到窗口，避免缩放/重绘时逐块刷新造成闪烁
+        let Some(buf) = Dib::new(g.win.w, g.win.h) else {
+            return;
+        };
+        let hdc = buf.hdc;
+        let accent = pin.accent | 0xFF00_0000;
+        crate::gdi::fill_rect(hdc, Rect::new(0, 0, g.win.w, g.win.h), rgb(0x0B0E14));
+        let img = pin.comp.as_ref().unwrap_or(&pin.image);
+        crate::gdi::stretch_dib(
+            hdc, g.img_x, g.img_y, g.disp_w, g.disp_h, img, 0, 0, img.w, img.h,
+        );
+        // 边框：聚焦时主题色，未聚焦时灰色；显示与否及粗细由右键菜单与设置控制
+        if g.bw > 0 {
+            let b = g.bw;
+            let w = g.win.w;
+            let h = g.win.h;
+            let bc = if pin.focused { accent } else { rgb(0x9AA0A6) };
+            crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, b), bc);
+            crate::gdi::fill_rect(hdc, Rect::new(0, h - b, w, b), bc);
+            crate::gdi::fill_rect(hdc, Rect::new(0, b, b, (h - 2 * b).max(0)), bc);
+            crate::gdi::fill_rect(hdc, Rect::new(w - b, b, b, (h - 2 * b).max(0)), bc);
+        }
+        // 文字编辑光标（支持多行，光标位于最后一行末尾）
+        if let Some(oi) = pin.text_edit {
+            if let Some(obj) = pin.objects.get(oi) {
+                if let AnnoKind::Text { pos, text, size } = &obj.kind {
+                    let sc = pin.scale;
+                    let tx = g.img_x + (pos.0 as f32 * sc).round() as i32;
+                    let ty = g.img_y + (pos.1 as f32 * sc).round() as i32;
+                    let (cx_off, cy_off) = text_caret_offset(text, *size);
+                    let cx = tx + (cx_off as f32 * sc).round() as i32 + 1;
+                    let cy = ty + (cy_off as f32 * sc).round() as i32;
+                    let ch = ((*size as f32 * 1.35 * sc).round() as i32).max(8);
+                    crate::gdi::fill_rect(hdc, Rect::new(cx, cy, 2, ch), accent);
+                    if text.is_empty() {
+                        let fs = ((*size as f32 * sc).round() as i32).max(8);
+                        crate::gdi::text_at(hdc, tx, ty, "输入文字…", fs, rgb(0x9AA6BB), 500);
+                    }
+                }
+            }
+        }
+        // 钉图工具栏
+        if let Some((bar, items)) = pin_toolbar_layout(pin, &g) {
+            crate::gdi::round_rect(hdc, bar.offset(0, 3), 11, Some(rgb(0x05070C)), None);
+            crate::gdi::round_rect(hdc, bar, 9, Some(rgb(0x161C28)), Some((rgb(0x2F3C54), 1)));
+            let actions = pin_toolbar_actions();
+            for (i, (act, icon, _)) in actions.iter().enumerate() {
+                let r = items[i];
+                let active =
+                    matches!(act, TbAction::Tool(t) if *t == pin.tool && *t != Tool::Pointer);
+                let hov = pin.hover_tb == Some(i);
+                if active {
+                    crate::gdi::round_rect(hdc, r, 7, Some(accent), None);
+                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0x0B0E14));
+                } else if hov {
+                    crate::gdi::round_rect(hdc, r, 7, Some(rgb(0x2C374D)), None);
+                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xFFFFFF));
+                } else {
+                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xD5DBE7));
+                }
+            }
+        }
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let accent = pin.accent | 0xFF00_0000;
-            crate::gdi::fill_rect(hdc, Rect::new(0, 0, g.win.w, g.win.h), rgb(0x0B0E14));
-            let img = pin.comp.as_ref().unwrap_or(&pin.image);
-            crate::gdi::stretch_dib(
-                hdc, g.img_x, g.img_y, g.disp_w, g.disp_h, img, 0, 0, img.w, img.h,
-            );
-            // 仅聚焦时显示边框
-            if g.bw > 0 {
-                let b = g.bw;
-                let w = g.win.w;
-                let h = g.win.h;
-                crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, b), accent);
-                crate::gdi::fill_rect(hdc, Rect::new(0, h - b, w, b), accent);
-                crate::gdi::fill_rect(hdc, Rect::new(0, b, b, (h - 2 * b).max(0)), accent);
-                crate::gdi::fill_rect(hdc, Rect::new(w - b, b, b, (h - 2 * b).max(0)), accent);
-            }
-            // 文字编辑光标
-            if let Some(oi) = pin.text_edit {
-                if let Some(obj) = pin.objects.get(oi) {
-                    if let AnnoKind::Text { pos, text, size } = &obj.kind {
-                        let sc = pin.scale;
-                        let tx = g.img_x + (pos.0 as f32 * sc).round() as i32;
-                        let ty = g.img_y + (pos.1 as f32 * sc).round() as i32;
-                        let (tw, _) = crate::annot::text_layout(text, *size);
-                        let cx = tx + (tw as f32 * sc).round() as i32 + 1;
-                        let ch = ((*size as f32 * 1.15 * sc).round() as i32).max(8);
-                        crate::gdi::fill_rect(hdc, Rect::new(cx, ty, 2, ch), accent);
-                        if text.is_empty() {
-                            let fs = ((*size as f32 * sc).round() as i32).max(8);
-                            crate::gdi::text_at(hdc, tx, ty, "输入文字…", fs, rgb(0x9AA6BB), 500);
-                        }
-                    }
-                }
-            }
-            // 钉图工具栏
-            if let Some((bar, items)) = pin_toolbar_layout(pin, &g) {
-                crate::gdi::round_rect(hdc, bar.offset(0, 3), 11, Some(rgb(0x05070C)), None);
-                crate::gdi::round_rect(hdc, bar, 9, Some(rgb(0x161C28)), Some((rgb(0x2F3C54), 1)));
-                let actions = pin_toolbar_actions();
-                for (i, (act, icon, _)) in actions.iter().enumerate() {
-                    let r = items[i];
-                    let active =
-                        matches!(act, TbAction::Tool(t) if *t == pin.tool && *t != Tool::Pointer);
-                    let hov = pin.hover_tb == Some(i);
-                    if active {
-                        crate::gdi::round_rect(hdc, r, 7, Some(accent), None);
-                        draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0x0B0E14));
-                    } else if hov {
-                        crate::gdi::round_rect(hdc, r, 7, Some(rgb(0x2C374D)), None);
-                        draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xFFFFFF));
-                    } else {
-                        draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xD5DBE7));
-                    }
-                }
-            }
+            let real = BeginPaint(hwnd, &mut ps);
+            crate::gdi::blit_dib(real, 0, 0, g.win.w, g.win.h, &buf, 0, 0);
             EndPaint(hwnd, &ps);
         }
     }
@@ -4156,6 +4316,7 @@ impl Engine {
     }
 
     fn do_long_stitch(&mut self) {
+        let overlay = self.overlay;
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -4166,7 +4327,21 @@ impl Engine {
             return;
         };
         let (sx, sy, w, h) = long.region;
-        if let Some(next) = capture_region(sx, sy, w, h) {
+        // 覆盖层是分层窗口：抓取前临时把整层透明度设为 0 并等待桌面合成，避免截到覆盖层自己的旧画面
+        let next = if !overlay.is_null() {
+            unsafe {
+                SetLayeredWindowAttributes(overlay, 0, 0, LWA_ALPHA);
+                DwmFlush();
+            }
+            let frame = capture_region(sx, sy, w, h);
+            unsafe {
+                SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
+            }
+            frame
+        } else {
+            capture_region(sx, sy, w, h)
+        };
+        if let Some(next) = next {
             if let Some(dy) =
                 crate::stitch::stitch_append(&mut long.stitched, &long.last_frame, &next)
             {
@@ -4175,7 +4350,7 @@ impl Engine {
                 }
             }
         }
-        invalidate(self.overlay);
+        invalidate(overlay);
     }
 
     fn shutdown(&mut self) {
@@ -4225,6 +4400,19 @@ fn lxor(lp: LPARAM) -> i32 {
 
 fn lyor(lp: LPARAM) -> i32 {
     (((lp >> 16) & 0xffff) as i16) as i32
+}
+
+/// 依据遮罩透明度（保留的亮度百分比）从原始截图生成暗化背景。
+fn dim_pixels(dim: &mut Dib, shot: &ImageBuf, transparency: u32) {
+    let b = transparency.clamp(20, 100);
+    let px = dim.px_mut();
+    for (dst, &src) in px.iter_mut().zip(shot.px.iter()) {
+        let r = (((src >> 16) & 0xff) * b + 50) / 100;
+        let g = (((src >> 8) & 0xff) * b + 50) / 100;
+        let bl = ((src & 0xff) * b + 50) / 100;
+        *dst = 0xFF00_0000 | (r << 16) | (g << 8) | bl;
+    }
+    dim.flush();
 }
 
 fn backup_dir(category: &str) -> PathBuf {

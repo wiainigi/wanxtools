@@ -3,7 +3,7 @@
 use super::{
     Dialog, Edit, Mode, NumEdit, NumField, Session, TOOLBAR_ACTIONS, TbAction, ToolbarLayout,
 };
-use crate::annot::{AnnoKind, Tool, draw_icon, draw_style_sample, text_layout};
+use crate::annot::{AnnoKind, Tool, draw_icon, draw_style_sample};
 use crate::gdi::{
     Dib, ImageBuf, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_ellipse, fill_rect,
     measure_text, now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block,
@@ -61,6 +61,7 @@ pub(crate) enum DrawHit {
 pub(crate) struct DrawBarLayout {
     pub bar: Rect,
     pub valid: bool,
+    pub show_styles: bool,
     pub width_dec: Rect,
     pub width_input: Rect,
     pub width_inc: Rect,
@@ -77,6 +78,7 @@ impl Default for DrawBarLayout {
         Self {
             bar: Rect::default(),
             valid: false,
+            show_styles: false,
             width_dec: Rect::default(),
             width_input: Rect::default(),
             width_inc: Rect::default(),
@@ -103,9 +105,11 @@ pub(crate) fn draw_hit(dl: &DrawBarLayout, x: i32, y: i32) -> Option<DrawHit> {
     if dl.width_inc.contains(x, y) {
         return Some(DrawHit::WidthInc);
     }
-    for (st, r) in dl.styles.iter() {
-        if r.contains(x, y) {
-            return Some(DrawHit::Style(*st));
+    if dl.show_styles {
+        for (st, r) in dl.styles.iter() {
+            if r.contains(x, y) {
+                return Some(DrawHit::Style(*st));
+            }
         }
     }
     if dl.opacity_dec.contains(x, y) {
@@ -128,14 +132,50 @@ pub(crate) fn draw_hit(dl: &DrawBarLayout, x: i32, y: i32) -> Option<DrawHit> {
     None
 }
 
-fn draw_bar_layout(sw: i32, sh: i32, sel: Rect, tb: &ToolbarLayout, active: bool) -> DrawBarLayout {
+fn draw_bar_layout(
+    sw: i32,
+    sh: i32,
+    sel: Rect,
+    tb: &ToolbarLayout,
+    active: bool,
+    show_styles: bool,
+) -> DrawBarLayout {
     if !active || !tb.valid || sw < 220 || sh < 120 {
         return DrawBarLayout::default();
     }
-    const W: i32 = 676;
     const H: i32 = 42;
     const PAD: i32 = 10;
-    let bw = W.min(sw - 16);
+    // 先在局部坐标排布（0 为内容起点），再按实际内容宽度整体居中对齐工具栏
+    let mut cur = 0;
+    cur += 28; // “粗细”标签
+    let width_dec_x = cur;
+    cur += 24 + 2;
+    let width_input_x = cur;
+    cur += 42 + 2;
+    let width_inc_x = cur;
+    cur += 24 + 8;
+    let mut style_x = [0i32; 5];
+    if show_styles {
+        for (i, sx) in style_x.iter_mut().enumerate() {
+            *sx = cur + i as i32 * 32;
+        }
+        cur += 5 * 32 - 2 + 20;
+    } else {
+        cur += 12;
+    }
+    cur += 28; // “透明”标签
+    let opacity_dec_x = cur;
+    cur += 24 + 2;
+    let opacity_input_x = cur;
+    cur += 42 + 2;
+    let opacity_inc_x = cur;
+    cur += 24 + 20;
+    let colors_x = cur;
+    cur += 7 * 26;
+    let custom_x = cur;
+    cur += 24;
+
+    let bw = (cur + PAD * 2).min(sw - 16).max(220);
     let x = (tb.bar.x + (tb.bar.w - bw) / 2).clamp(8, (sw - bw - 8).max(8));
     let tb_above = tb.bar.bottom() <= sel.y + 6;
     let mut y;
@@ -153,44 +193,32 @@ fn draw_bar_layout(sw: i32, sh: i32, sel: Rect, tb: &ToolbarLayout, active: bool
     y = y.clamp(8, (sh - H - 8).max(8));
     let bar = Rect::new(x, y, bw, H);
     let cy = y + (H - 28) / 2;
-    let mut cur = x + PAD;
-    cur += 28;
-    let width_dec = Rect::new(cur, cy, 24, 28);
-    cur += 26;
-    let width_input = Rect::new(cur, cy, 42, 28);
-    cur += 44;
-    let width_inc = Rect::new(cur, cy, 24, 28);
-    cur += 24 + 8;
+    let ox = x + PAD;
+    let btn = |lx: i32| Rect::new(ox + lx, cy, 24, 28);
+    let input = |lx: i32| Rect::new(ox + lx, cy, 42, 28);
     let mut styles = [(LineStyle::Solid, Rect::default()); 5];
-    for (i, st) in LineStyle::ALL.iter().enumerate() {
-        styles[i] = (*st, Rect::new(cur + i as i32 * 32, cy, 30, 28));
+    if show_styles {
+        for (i, st) in LineStyle::ALL.iter().enumerate() {
+            styles[i] = (*st, Rect::new(ox + style_x[i], cy, 30, 28));
+        }
     }
-    cur += 5 * 32 - 2 + 20;
-    cur += 28;
-    let opacity_dec = Rect::new(cur, cy, 24, 28);
-    cur += 26;
-    let opacity_input = Rect::new(cur, cy, 42, 28);
-    cur += 44;
-    let opacity_inc = Rect::new(cur, cy, 24, 28);
-    cur += 24 + 20;
     let mut colors = [(0u32, Rect::default()); 7];
     for (i, c) in PRESET_COLORS.iter().enumerate() {
-        colors[i] = (*c, Rect::new(cur + i as i32 * 26, cy + 2, 22, 24));
+        colors[i] = (*c, Rect::new(ox + colors_x + i as i32 * 26, cy + 2, 22, 24));
     }
-    cur += 7 * 26;
-    let custom = Rect::new(cur, cy + 2, 24, 24);
     DrawBarLayout {
         bar,
         valid: true,
-        width_dec,
-        width_input,
-        width_inc,
+        show_styles,
+        width_dec: btn(width_dec_x),
+        width_input: input(width_input_x),
+        width_inc: btn(width_inc_x),
         styles,
-        opacity_dec,
-        opacity_input,
-        opacity_inc,
+        opacity_dec: btn(opacity_dec_x),
+        opacity_input: input(opacity_input_x),
+        opacity_inc: btn(opacity_inc_x),
         colors,
-        custom,
+        custom: Rect::new(ox + custom_x, cy + 2, 24, 24),
     }
 }
 
@@ -267,22 +295,24 @@ fn draw_draw_bar(
     );
     draw_step_button(hdc, dl.width_inc, "+", is_hover(&DrawHit::WidthInc));
 
-    // 样式
-    for (st, r) in dl.styles.iter() {
-        let active = style.style == *st;
-        let hov = hov_style(*st);
-        if active {
-            round_rect(
-                hdc,
-                *r,
-                7,
-                Some(crate::gdi::mix(COL_PANEL, accent, 0.22)),
-                Some((accent, 1)),
-            );
-        } else if hov {
-            round_rect(hdc, *r, 7, Some(COL_CHIP), Some((COL_BORDER, 1)));
+    // 样式（文字 / 序号 / 荧光笔不显示线条样式）
+    if dl.show_styles {
+        for (st, r) in dl.styles.iter() {
+            let active = style.style == *st;
+            let hov = hov_style(*st);
+            if active {
+                round_rect(
+                    hdc,
+                    *r,
+                    7,
+                    Some(crate::gdi::mix(COL_PANEL, accent, 0.22)),
+                    Some((accent, 1)),
+                );
+            } else if hov {
+                round_rect(hdc, *r, 7, Some(COL_CHIP), Some((COL_BORDER, 1)));
+            }
+            draw_style_sample(hdc, *r, *st, color);
         }
-        draw_style_sample(hdc, *r, *st, color);
     }
 
     // 透明度
@@ -755,14 +785,14 @@ fn paint_edit_scene(s: &mut Session) {
         }
     }
 
-    // 文字编辑光标 / 占位提示
+    // 文字编辑光标 / 占位提示（多行时光标位于最后一行末尾）
     if let Some(index) = edit.text_edit {
         if let Some(obj) = edit.objects.get(index) {
             if let AnnoKind::Text { pos, text, size } = &obj.kind {
-                let (tw, _th) = text_layout(text, *size);
-                let cx = ox + pos.0 + tw + 1;
-                let cy = oy + pos.1;
-                let caret_h = ((*size as f32) * 1.15).round() as i32;
+                let (cx_off, cy_off) = crate::annot::text_caret_offset(text, *size);
+                let cx = ox + pos.0 + cx_off + 1;
+                let cy = oy + pos.1 + cy_off;
+                let caret_h = ((*size as f32) * 1.35).round() as i32;
                 fill_rect(hdc, Rect::new(cx, cy, 2, caret_h.max(8)), accent);
                 if text.is_empty() {
                     text_at(
@@ -788,7 +818,7 @@ fn paint_edit_scene(s: &mut Session) {
     };
     let active_key = edit.tool.key();
     let dl = match active_key {
-        Some(_) => draw_bar_layout(sw, sh, sel, &layout, true),
+        Some(_) => draw_bar_layout(sw, sh, sel, &layout, true, edit.tool.supports_line_style()),
         None => DrawBarLayout::default(),
     };
     let dh = draw_hit(&dl, cursor.0, cursor.1);

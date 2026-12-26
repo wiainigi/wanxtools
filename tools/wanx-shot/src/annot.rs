@@ -11,8 +11,6 @@ use windows_sys::Win32::Graphics::Gdi::HDC;
 pub const STROKE_WIDTH: f32 = 3.0;
 pub const HIGHLIGHT_WIDTH: f32 = 18.0;
 pub const MOSAIC_WIDTH: f32 = 26.0;
-pub const TEXT_SIZE: i32 = 24;
-pub const NUMBER_RADIUS: i32 = 14;
 const TEXT_LINE_FACTOR: f32 = 1.35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +34,11 @@ impl Tool {
             Tool::Mosaic => MOSAIC_WIDTH,
             _ => STROKE_WIDTH,
         }
+    }
+
+    /// 是否需要在绘制设置栏中显示线条样式选择（文字 / 序号 / 荧光笔不需要）。
+    pub fn supports_line_style(self) -> bool {
+        matches!(self, Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow)
     }
 
     /// 拥有独立绘制设置栏的工具键名（除马赛克与橡皮擦外的 7 种绘制工具）。
@@ -121,6 +124,25 @@ pub fn text_layout(text: &str, size: i32) -> (i32, i32) {
     let w = max_w.ceil().max(sz * 0.5) as i32;
     let h = (lines as f32 * sz * TEXT_LINE_FACTOR).ceil() as i32;
     (w, h)
+}
+
+/// 根据“粗细”值推导文字像素字号（默认粗细 3 → 24px）。
+pub fn text_size_for_width(width: f32) -> i32 {
+    ((12.0 + width.clamp(1.0, 60.0) * 4.0).round() as i32).clamp(14, 160)
+}
+
+/// 根据“粗细”值推导序号圆圈半径（默认粗细 3 → 14px）。
+pub fn number_radius_for_width(width: f32) -> i32 {
+    ((8.0 + width.clamp(1.0, 60.0) * 2.0).round() as i32).clamp(8, 64)
+}
+
+/// 多行文字光标相对文本左上角的偏移（位于最后一行末尾）。
+pub fn text_caret_offset(text: &str, size: i32) -> (i32, i32) {
+    let lines = text.split('\n').count().max(1) as i32;
+    let last = text.rsplit('\n').next().unwrap_or("");
+    let (lw, _) = text_layout(last, size);
+    let line_h = ((size.max(6) as f32) * TEXT_LINE_FACTOR).round() as i32;
+    (lw, (lines - 1) * line_h)
 }
 
 fn point_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -235,7 +257,7 @@ impl Anno {
                 Rect::new(pos.0 - 3, pos.1 - 3, w + 6, h + 6)
             }
             AnnoKind::Number { pos, .. } => {
-                let rad = NUMBER_RADIUS + 3;
+                let rad = number_radius_for_width(self.width) + 3;
                 Rect::new(pos.0 - rad, pos.1 - rad, rad * 2, rad * 2)
             }
         }
@@ -287,7 +309,7 @@ impl Anno {
             AnnoKind::Number { pos, .. } => {
                 let dx = x - pos.0;
                 let dy = y - pos.1;
-                let r = NUMBER_RADIUS + tol;
+                let r = number_radius_for_width(self.width) + tol;
                 dx * dx + dy * dy <= r * r
             }
         }
@@ -470,13 +492,7 @@ impl Anno {
             }
             AnnoKind::Text { pos, text, size } => {
                 let size = *size;
-                let weight = if self.width >= 5.0 {
-                    700
-                } else if self.width >= 3.0 {
-                    600
-                } else {
-                    500
-                };
+                let weight = if self.width >= 4.0 { 700 } else { 500 };
                 let line_h = ((size as f32) * TEXT_LINE_FACTOR).round() as i32;
                 for (i, line) in text.split('\n').enumerate() {
                     let y = pos.1 + oy + line_h * i as i32;
@@ -496,20 +512,17 @@ impl Anno {
             AnnoKind::Number { pos, n } => {
                 let cx = pos.0 + ox;
                 let cy = pos.1 + oy;
-                let r = Rect::new(
-                    cx - NUMBER_RADIUS,
-                    cy - NUMBER_RADIUS,
-                    NUMBER_RADIUS * 2,
-                    NUMBER_RADIUS * 2,
-                );
+                let rad = number_radius_for_width(self.width);
+                let r = Rect::new(cx - rad, cy - rad, rad * 2, rad * 2);
                 fill_ellipse(hdc, r, color);
-                stroke_ellipse(hdc, r, 2, rgb(0xffffff));
+                let ring = ((self.width * 0.6).round() as i32).clamp(2, 8);
+                stroke_ellipse(hdc, r, ring, rgb(0xffffff));
                 let label = n.to_string();
                 text_in_rect(
                     hdc,
                     Rect::new(r.x, r.y - 1, r.w, r.h),
                     &label,
-                    (NUMBER_RADIUS as f32 * 1.15) as i32,
+                    (rad as f32 * 1.15) as i32,
                     rgb(0xffffff),
                     700,
                     1,
@@ -1071,18 +1084,11 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
             draw_line(hdc, x0 + 6, y0 + 14, x0 + 12, y0 + 14, lw, color);
         }
         Icon::Number => {
-            fill_ellipse(hdc, rect(2, 2, 14, 14), color);
-            text_in_rect(
-                hdc,
-                rect(2, 1, 14, 14),
-                "1",
-                11,
-                rgb(0xffffff),
-                700,
-                1,
-                1,
-                false,
-            );
+            // 镂空圆圈 + 几何数字 1
+            stroke_ellipse(hdc, rect(1, 1, 16, 16), 2, color);
+            draw_line(hdc, x0 + 9, y0 + 5, x0 + 9, y0 + 13, 2, color);
+            draw_line(hdc, x0 + 6, y0 + 7, x0 + 9, y0 + 5, 2, color);
+            draw_line(hdc, x0 + 6, y0 + 13, x0 + 12, y0 + 13, 2, color);
         }
         Icon::Eraser => {
             // 斜放橡皮：主体线框 + 中部分隔线 + 底部擦除线
@@ -1094,36 +1100,64 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
             draw_line(hdc, x0 + 3, y0 + 15, x0 + 15, y0 + 15, lw, color);
         }
         Icon::LongShot => {
-            // 长页面 + 向下滚动箭头
-            round_rect(hdc, rect(4, 1, 10, 16), 2, None, Some((color, 2)));
-            draw_line(hdc, x0 + 7, y0 + 5, x0 + 11, y0 + 5, 1, color);
-            draw_line(hdc, x0 + 7, y0 + 7, x0 + 11, y0 + 7, 1, color);
-            draw_line(hdc, x0 + 9, y0 + 9, x0 + 9, y0 + 13, 2, color);
-            let pts = [
+            // 上层窗口（当前画面）+ 下方实心向下箭头，表示向下延展的长截图
+            round_rect(hdc, rect(2, 2, 14, 9), 3, None, Some((color, 2)));
+            let arrow = [
                 POINT {
-                    x: x0 + 6,
-                    y: y0 + 11,
+                    x: x0 + 5,
+                    y: y0 + 12,
                 },
                 POINT {
-                    x: x0 + 12,
-                    y: y0 + 11,
+                    x: x0 + 13,
+                    y: y0 + 12,
                 },
                 POINT {
                     x: x0 + 9,
-                    y: y0 + 14,
+                    y: y0 + 16,
                 },
             ];
-            fill_polygon(hdc, &pts, color);
+            fill_polygon(hdc, &arrow, color);
         }
         Icon::Pin => {
-            // 图钉：圆形钉帽 + 横梁 + 针尖
-            fill_ellipse(hdc, rect(5, 1, 9, 9), color);
-            draw_line(hdc, x0 + 4, y0 + 10, x0 + 15, y0 + 10, lw, color);
-            draw_line(hdc, x0 + 10, y0 + 10, x0 + 9, y0 + 17, lw, color);
+            // 图钉：宽平钉帽 + 收窄钉身 + 竖直针尖
+            round_rect(hdc, rect(3, 1, 12, 4), 2, Some(color), None);
+            let body = [
+                POINT {
+                    x: x0 + 6,
+                    y: y0 + 5,
+                },
+                POINT {
+                    x: x0 + 12,
+                    y: y0 + 5,
+                },
+                POINT {
+                    x: x0 + 10,
+                    y: y0 + 11,
+                },
+                POINT {
+                    x: x0 + 8,
+                    y: y0 + 11,
+                },
+            ];
+            fill_polygon(hdc, &body, color);
+            draw_line(hdc, x0 + 9, y0 + 10, x0 + 9, y0 + 17, lw, color);
         }
         Icon::Gif => {
-            round_rect(hdc, rect(1, 3, 16, 12), 3, None, Some((color, 2)));
-            text_in_rect(hdc, rect(1, 2, 16, 13), "GIF", 9, color, 700, 1, 1, false);
+            // 用加粗几何笔画直接绘制 GIF 三个字母，避免小字号在 18px 画布上糊成一团
+            // G
+            draw_line(hdc, x0 + 2, y0 + 6, x0 + 2, y0 + 4, lw, color);
+            draw_line(hdc, x0 + 2, y0 + 4, x0 + 5, y0 + 4, lw, color);
+            draw_line(hdc, x0 + 5, y0 + 4, x0 + 5, y0 + 6, lw, color);
+            draw_line(hdc, x0 + 2, y0 + 4, x0 + 2, y0 + 14, lw, color);
+            draw_line(hdc, x0 + 2, y0 + 14, x0 + 5, y0 + 14, lw, color);
+            draw_line(hdc, x0 + 5, y0 + 14, x0 + 5, y0 + 9, lw, color);
+            draw_line(hdc, x0 + 5, y0 + 9, x0 + 3, y0 + 9, lw, color);
+            // I
+            draw_line(hdc, x0 + 8, y0 + 4, x0 + 8, y0 + 14, lw, color);
+            // F
+            draw_line(hdc, x0 + 11, y0 + 4, x0 + 15, y0 + 4, lw, color);
+            draw_line(hdc, x0 + 11, y0 + 4, x0 + 11, y0 + 14, lw, color);
+            draw_line(hdc, x0 + 11, y0 + 9, x0 + 14, y0 + 9, lw, color);
         }
         Icon::Video => {
             round_rect(hdc, rect(1, 4, 11, 10), 2, Some(color), None);

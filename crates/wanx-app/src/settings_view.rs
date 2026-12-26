@@ -301,6 +301,9 @@ pub struct SettingsView {
     opacity_drag: Option<f32>,
     /// 透明度轨道绘制时记录的原点 x 与宽度，用于鼠标位置换算。
     opacity_geom: Rc<Cell<(f32, f32)>>,
+    /// 截图遮罩透明度滑块拖动状态与轨道几何。
+    shot_mask_drag: bool,
+    shot_mask_geom: Rc<Cell<(f32, f32)>>,
     /// 设置页快速启动宫格拖动中的实时排序预览。
     quick_drag_state: Option<QuickDragState>,
     /// 每个快速启动项（按 target）的补位动画。
@@ -401,6 +404,8 @@ impl SettingsView {
                 start_menu_open: false,
                 opacity_drag: None,
                 opacity_geom: Rc::new(Cell::new((0.0, 0.0))),
+                shot_mask_drag: false,
+                shot_mask_geom: Rc::new(Cell::new((0.0, 0.0))),
                 quick_drag_state: None,
                 quick_slide_anims: HashMap::new(),
                 quick_anim_seq: 0,
@@ -810,6 +815,71 @@ impl SettingsView {
             } else {
                 cx.notify();
             }
+        }
+    }
+
+    // ── 截图遮罩透明度滑块 ──
+
+    fn shot_mask_from_x(&self, x: f32) -> Option<u32> {
+        let (x0, w) = self.shot_mask_geom.get();
+        if w <= 18.0 {
+            return None;
+        }
+        let ratio = ((x - x0 - 9.0) / (w - 18.0)).clamp(0.0, 1.0);
+        let raw = 20.0 + ratio * 80.0;
+        Some(((raw / 5.0).round() * 5.0).clamp(20.0, 100.0) as u32)
+    }
+
+    fn set_shot_mask_preview(&mut self, value: u32, cx: &mut Context<Self>) {
+        let value = ((value.clamp(20, 100) + 2) / 5 * 5).clamp(20, 100);
+        let mut ss = shot_settings(&self.config);
+        if ss.mask_transparency != value {
+            ss.mask_transparency = value;
+            let mut tool = self.config.tool(wanx_shot::TOOL_ID);
+            tool.settings = ss.to_value();
+            self.config.set_tool(wanx_shot::TOOL_ID, tool);
+            cx.notify();
+        }
+    }
+
+    fn on_shot_mask_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button == MouseButton::Left {
+            self.shot_mask_drag = true;
+            if let Some(v) = self.shot_mask_from_x(event.position.x.into()) {
+                self.set_shot_mask_preview(v, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_shot_mask_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shot_mask_drag {
+            if let Some(v) = self.shot_mask_from_x(event.position.x.into()) {
+                self.set_shot_mask_preview(v, cx);
+            }
+        }
+    }
+
+    fn on_shot_mask_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shot_mask_drag {
+            self.shot_mask_drag = false;
+            let ss = shot_settings(&self.config);
+            self.commit_shot(ss, cx);
         }
     }
 
@@ -2853,6 +2923,110 @@ impl SettingsView {
             )
     }
 
+    fn render_shot_mask_slider(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let val = shot_settings(&self.config).mask_transparency.clamp(20, 100);
+        let ratio = (val - 20) as f32 / 80.0;
+        let geom = self.shot_mask_geom.clone();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.text_dim))
+                            .child("截图遮罩透明度（左右拖动调节）"),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(11.))
+                            .text_color(rgb(p.accent))
+                            .child(format!("{val}%")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("shot-mask-track")
+                    .relative()
+                    .w_full()
+                    .h(px(20.))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_shot_mask_down))
+                    .on_mouse_move(cx.listener(Self::on_shot_mask_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shot_mask_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shot_mask_up))
+                    .child(
+                        canvas(
+                            move |b, _w, _cx| {
+                                let x: f32 = b.origin.x.into();
+                                let w: f32 = b.size.width.into();
+                                geom.set((x, w));
+                            },
+                            move |b, _state: (), window, _cx| {
+                                let x: f32 = b.origin.x.into();
+                                let w: f32 = b.size.width.into();
+                                let h: f32 = b.size.height.into();
+                                if w <= 1.0 {
+                                    return;
+                                }
+                                let y: f32 = b.origin.y.into();
+                                let cy = y + h * 0.5;
+                                let bar = 6.0_f32;
+                                let track = Bounds::new(
+                                    gpui::point(b.origin.x, px(cy - bar * 0.5)),
+                                    gpui::size(px(w), px(bar)),
+                                );
+                                window.paint_quad(
+                                    fill(track, rgb(p.panel_3))
+                                        .corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let fill_w = 9.0 + ratio * (w - 18.0);
+                                let filled = Bounds::new(
+                                    gpui::point(b.origin.x, px(cy - bar * 0.5)),
+                                    gpui::size(px(fill_w), px(bar)),
+                                );
+                                window.paint_quad(
+                                    fill(filled, rgb(p.accent))
+                                        .corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let hx = x + ratio * (w - 18.0);
+                                let hy = cy - 9.0;
+                                let outer = Bounds::new(
+                                    gpui::point(px(hx), px(hy)),
+                                    gpui::size(px(18.), px(18.)),
+                                );
+                                window.paint_quad(
+                                    fill(outer, rgb(p.bg)).corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let inner = Bounds::new(
+                                    gpui::point(px(hx + 2.0), px(hy + 2.0)),
+                                    gpui::size(px(14.), px(14.)),
+                                );
+                                window.paint_quad(
+                                    fill(inner, rgb(p.accent))
+                                        .corner_radii(Corners::all(px((RADIUS - 2.0).max(2.0)))),
+                                );
+                            },
+                        )
+                        .w_full()
+                        .h_full(),
+                    ),
+            )
+    }
+
     fn render_mouse(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let ms = mouse_settings(&self.config);
@@ -3643,16 +3817,18 @@ impl SettingsView {
                 .child(quality_row)
                 .child(section_label_small("标记边框粗细（选区 / 录制区域 / 钉图，1–8）", &p))
                 .child(border_row)
+                .child(section_label_small("遮罩透明度（20–100%，步进 5%，默认 60%）", &p))
+                .child(self.render_shot_mask_slider(cx))
                 .child(section_label_small("放大镜颜色模式", &p))
                 .child(color_row)
                 .child(note(
-                    "· 默认保存为 PNG；JPG / WebP 使用所选质量压缩；屏幕遮罩透明度固定为 80%（保留 80% 原始画面亮度）。",
+                    "· 默认保存为 PNG；JPG / WebP 使用所选质量压缩；截图遮罩透明度可拖动滑块左右调节（值越大遮罩越淡、保留的画面亮度越高，最小 20%，默认 60%）。",
                 ))
                 .child(note(
                     "· HEX 显示为 #RRGGBB，RGB 显示为 rgb(r, g, b)；框选阶段按 Shift 切换并自动保存为默认模式，按 C 复制当前像素色值后自动退出截图。",
                 ))
                 .child(note(
-                    "· 框选后可绘制矩形 / 圆形 / 直线 / 荧光笔 / 马赛克 / 箭头 / 文字 / 序号并使用橡皮擦；选中绘制工具时工具栏旁显示绘制设置栏（粗细、样式、透明度、颜色）；绘制过程中不显示对象包围框，再次点击当前工具或按 Esc 切回选择模式后点选对象才显示包围框，可拖动移动、拖动手柄缩放，Delete 删除，方向键微调（Shift+方向键加速）。",
+                    "· 框选后可绘制矩形 / 圆形 / 直线 / 荧光笔 / 马赛克 / 箭头 / 文字 / 序号并使用橡皮擦；选中绘制工具时工具栏旁显示绘制设置栏（粗细、线条样式、透明度、颜色；文字 / 序号 / 荧光笔不显示线条样式，文字与序号由粗细控制字号/圆圈大小）；文字输入中按 Enter 换行，点击其他位置或切换工具完成输入；绘制过程中不显示对象包围框，再次点击当前工具或按 Esc 切回选择模式后点选对象才显示包围框，可拖动移动、拖动手柄缩放，Delete 删除，方向键微调（Shift+方向键加速）。",
                 ))
                 .child(note(
                     "· 工具栏还提供长截图（滚轮向下滚动拼接）、钉图、录制 GIF、录制视频、识别二维码、下载（选择目录按所选格式保存，文件名为时间戳）、关闭与确定（复制到剪贴板）。",
