@@ -131,7 +131,8 @@ fn main() {
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
-                window_min_size: Some(size(px(860.), px(560.))),
+                // 初始尺寸即最小尺寸：只允许拉大，不允许缩小到初始宽高以下。
+                window_min_size: Some(size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT))),
                 // 开启「启动时最小化到系统托盘」时窗口创建即保持隐藏，避免闪现。
                 show: !start_minimized,
                 ..Default::default()
