@@ -275,6 +275,46 @@ impl ImageBuf {
         img.save(path).map_err(|e| e.to_string())
     }
 
+    /// 按指定格式与质量（50–100）保存截图。WebP 使用无损编码。
+    pub fn save_image(
+        &self,
+        path: &std::path::Path,
+        format: crate::settings::SaveFormat,
+        quality: u32,
+    ) -> Result<(), String> {
+        use crate::settings::SaveFormat;
+        use image::ExtendedColorType;
+        let w = self.w.max(1) as u32;
+        let h = self.h.max(1) as u32;
+        let q = quality.clamp(1, 100) as u8;
+        match format {
+            SaveFormat::Png => {
+                let img = image::RgbaImage::from_raw(w, h, self.to_rgba())
+                    .ok_or_else(|| "图像尺寸无效".to_string())?;
+                img.save(path).map_err(|e| e.to_string())
+            }
+            SaveFormat::Jpg => {
+                let rgba = self.to_rgba();
+                let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+                for px in rgba.chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+                let writer = std::io::BufWriter::new(file);
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q);
+                enc.encode(&rgb, w, h, ExtendedColorType::Rgb8)
+                    .map_err(|e| e.to_string())
+            }
+            SaveFormat::Webp => {
+                let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+                let writer = std::io::BufWriter::new(file);
+                let enc = image::codecs::webp::WebPEncoder::new_lossless(writer);
+                enc.encode(&self.to_rgba(), w, h, ExtendedColorType::Rgba8)
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
     /// 复制到系统剪贴板（CF_DIB，自下而上 32 位 BI_RGB）。
     pub fn copy_to_clipboard(&self) -> bool {
         let w = self.w.max(1);
@@ -350,6 +390,31 @@ pub fn open_clipboard_retry(owner: HWND) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(12));
     }
     false
+}
+
+/// 打开系统颜色选择对话框，返回 0xRRGGBB；取消返回 None。
+pub fn choose_color(owner: HWND, initial: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW,
+    };
+    let mut custom = [0u32; 16];
+    let mut cc = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        hInstance: ptr::null_mut(),
+        rgbResult: colorref(initial),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: ptr::null(),
+    };
+    let ok = unsafe { ChooseColorW(&mut cc) };
+    if ok == 0 {
+        return None;
+    }
+    let r = cc.rgbResult;
+    Some(((r & 0xff) << 16) | (r & 0xff00) | ((r >> 16) & 0xff))
 }
 
 /// 复制纯文本到剪贴板。
@@ -1009,4 +1074,39 @@ pub fn now_ms() -> u64 {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::SaveFormat;
+
+    #[test]
+    fn save_image_formats_write_valid_files() {
+        let mut img = ImageBuf::new(32, 24);
+        for y in 0..24 {
+            for x in 0..32 {
+                let r = (x * 7 % 256) as u32;
+                let g = (y * 9 % 256) as u32;
+                img.set(x, y, 0xFF00_0000 | (r << 16) | (g << 8) | 0x40);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("wanx-shot-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (fmt, q) in [
+            (SaveFormat::Png, 80),
+            (SaveFormat::Jpg, 80),
+            (SaveFormat::Webp, 80),
+        ] {
+            let p = dir.join(format!("t.{}", fmt.ext()));
+            img.save_image(&p, fmt, q).unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(bytes.len() > 32, "{:?} output too small", fmt);
+            let decoded = image::open(&p).unwrap();
+            assert_eq!(decoded.width(), 32);
+            assert_eq!(decoded.height(), 24);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

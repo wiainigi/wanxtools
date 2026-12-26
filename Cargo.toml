@@ -24,7 +24,7 @@ serde_json = "1"
 pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
 unicode-segmentation = "1"
 raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 windows-sys = "0.61"
 wanx-core = { path = "crates/wanx-core" }
 wanx-hotkey = { path = "crates/wanx-hotkey" }

@@ -5,10 +5,14 @@
 //! 均通过 mpsc 通知 GPUI 主循环。
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use wanx_core::Hotkey;
 
 pub type RouteTable = Arc<RwLock<Vec<(Hotkey, String)>>>;
+
+/// 低延迟热键回调：在钩子线程直接调用，返回 `true` 表示已处理、不再投递到主循环。
+/// 参数为命中的工具 ID。
+pub type FastHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// 全局设置需要检测「点击外部」的面板窗口句柄。
 pub fn set_watched_hwnd(hwnd: isize) {
@@ -44,6 +48,7 @@ pub enum HookEvent {
 pub struct HotkeyHook {
     rx: Receiver<HookEvent>,
     routes: RouteTable,
+    fast: Arc<Mutex<Option<FastHook>>>,
     #[cfg(target_os = "windows")]
     stop: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "windows")]
@@ -54,27 +59,37 @@ impl HotkeyHook {
     pub fn start() -> Result<Self, String> {
         let routes: RouteTable = Arc::new(RwLock::new(Vec::new()));
         let (tx, rx) = mpsc::channel();
+        let fast: Arc<Mutex<Option<FastHook>>> = Arc::new(Mutex::new(None));
         #[cfg(target_os = "windows")]
         {
             use std::sync::atomic::AtomicBool;
             let stop = Arc::new(AtomicBool::new(false));
             let stop_flag = stop.clone();
             let routes_thread = routes.clone();
+            let fast_thread = fast.clone();
             let thread = std::thread::Builder::new()
                 .name("wanx-hotkey".into())
-                .spawn(move || windows::run_hook(routes_thread, tx, stop_flag))
+                .spawn(move || windows::run_hook(routes_thread, tx, stop_flag, fast_thread))
                 .map_err(|e| format!("无法启动键盘钩子线程：{e}"))?;
             Ok(Self {
                 rx,
                 routes,
+                fast,
                 stop,
                 thread: Some(thread),
             })
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (routes.clone(), tx);
-            Ok(Self { rx, routes })
+            let _ = (routes.clone(), tx, &fast);
+            Ok(Self { rx, routes, fast })
+        }
+    }
+
+    /// 注册低延迟热键回调（在钩子线程执行，应尽量短小，如直接 PostMessage）。
+    pub fn set_fast_hook(&self, hook: FastHook) {
+        if let Ok(mut g) = self.fast.lock() {
+            *g = Some(hook);
         }
     }
 
@@ -138,6 +153,7 @@ mod windows {
 
     static CURRENT_TX: Mutex<Option<mpsc::Sender<HookEvent>>> = Mutex::new(None);
     static CURRENT_ROUTES: Mutex<Option<RouteTable>> = Mutex::new(None);
+    static CURRENT_FAST: Mutex<Option<Arc<Mutex<Option<FastHook>>>>> = Mutex::new(None);
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static WATCHED_HWND: AtomicIsize = AtomicIsize::new(0);
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -170,10 +186,16 @@ mod windows {
         }
     }
 
-    pub fn run_hook(routes: RouteTable, tx: mpsc::Sender<HookEvent>, stop: Arc<AtomicBool>) {
+    pub fn run_hook(
+        routes: RouteTable,
+        tx: mpsc::Sender<HookEvent>,
+        stop: Arc<AtomicBool>,
+        fast: Arc<Mutex<Option<FastHook>>>,
+    ) {
         HOOK_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
         *CURRENT_ROUTES.lock().unwrap() = Some(routes);
         *CURRENT_TX.lock().unwrap() = Some(tx);
+        *CURRENT_FAST.lock().unwrap() = Some(fast);
 
         unsafe {
             let hmod = GetModuleHandleW(ptr::null());
@@ -202,6 +224,7 @@ mod windows {
             }
         }
         HOOK_THREAD_ID.store(0, Ordering::Relaxed);
+        *CURRENT_FAST.lock().unwrap() = None;
         *CURRENT_TX.lock().unwrap() = None;
         *CURRENT_ROUTES.lock().unwrap() = None;
     }
@@ -240,10 +263,21 @@ mod windows {
                         if let Ok(list) = routes.read() {
                             for (hotkey, tool_id) in list.iter() {
                                 if hotkey.modifiers == modifiers && hotkey.vk() == Some(vk) {
-                                    let _ = tx.send(HookEvent::Hotkey {
-                                        tool_id: tool_id.clone(),
-                                        shortcut: hotkey.canonical(),
-                                    });
+                                    // 若该工具注册了低延迟回调，直接在钩子线程触发，
+                                    // 避免等待主循环 50ms 轮询与 GPUI 调度造成可感知延迟。
+                                    let fast_cb = CURRENT_FAST
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.as_ref().cloned())
+                                        .and_then(|cell| cell.lock().ok().and_then(|g| g.clone()));
+                                    let handled =
+                                        fast_cb.as_ref().map(|cb| cb(tool_id)).unwrap_or(false);
+                                    if !handled {
+                                        let _ = tx.send(HookEvent::Hotkey {
+                                            tool_id: tool_id.clone(),
+                                            shortcut: hotkey.canonical(),
+                                        });
+                                    }
                                     // 拦截按键，避免 Alt+Space 弹出系统菜单或向输入框输入空格。
                                     return 1;
                                 }

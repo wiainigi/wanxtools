@@ -4,6 +4,7 @@ use crate::gdi::{
     Dib, ImageBuf, Rect, blend_pixel, draw_line, fill_ellipse, fill_polygon, fill_rect, rgb,
     round_rect, stroke_ellipse, stroke_rect, text_at, text_in_rect,
 };
+use crate::settings::{DrawStyle, LineStyle};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
@@ -34,6 +35,20 @@ impl Tool {
             Tool::Highlighter => HIGHLIGHT_WIDTH,
             Tool::Mosaic => MOSAIC_WIDTH,
             _ => STROKE_WIDTH,
+        }
+    }
+
+    /// 拥有独立绘制设置栏的工具键名（除马赛克与橡皮擦外的 7 种绘制工具）。
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            Tool::Rect => Some("rect"),
+            Tool::Ellipse => Some("ellipse"),
+            Tool::Line => Some("line"),
+            Tool::Highlighter => Some("highlighter"),
+            Tool::Arrow => Some("arrow"),
+            Tool::Text => Some("text"),
+            Tool::Number => Some("number"),
+            _ => None,
         }
     }
 }
@@ -78,6 +93,9 @@ pub struct Anno {
     pub kind: AnnoKind,
     pub color: u32,
     pub width: f32,
+    pub style: LineStyle,
+    /// 0..=1 不透明度。
+    pub opacity: f32,
 }
 
 /// 估算文本排版尺寸（与 GDI 微软雅黑渲染尺寸接近，用于包围盒与命中测试）。
@@ -143,12 +161,34 @@ fn dist_to_path(pts: &[(i32, i32)], x: f32, y: f32) -> f32 {
 }
 
 impl Anno {
+    #[allow(dead_code)]
     pub fn new(kind: AnnoKind, color: u32, width: f32) -> Self {
-        Self { kind, color, width }
+        Self {
+            kind,
+            color,
+            width,
+            style: LineStyle::Solid,
+            opacity: 1.0,
+        }
+    }
+
+    pub fn with_style(kind: AnnoKind, st: &DrawStyle, accent: u32) -> Self {
+        let color = if st.color == 0 {
+            accent & 0x00ff_ffff
+        } else {
+            st.color & 0x00ff_ffff
+        };
+        Self {
+            kind,
+            color,
+            width: st.width.clamp(1.0, 60.0),
+            style: st.style,
+            opacity: st.alpha(),
+        }
     }
 
     pub fn bounds(&self) -> Rect {
-        let pad = (self.width * 0.5).ceil() as i32 + 2;
+        let pad = (self.width * 1.25).ceil() as i32 + 4;
         match &self.kind {
             AnnoKind::Rect { p0, p1 }
             | AnnoKind::Ellipse { p0, p1 }
@@ -318,27 +358,85 @@ impl Anno {
     /// 直接绘制到已合成的图像 DIB 上（坐标即对象坐标）。
     pub fn render(&self, dib: &mut Dib) {
         match &self.kind {
+            AnnoKind::Highlighter { pts } => {
+                render_highlighter(dib, pts, self.color, self.width, self.opacity);
+            }
+            AnnoKind::Mosaic { pts } => {
+                render_mosaic(dib, pts, self.width, self.opacity);
+            }
+            _ => {
+                if self.opacity < 0.995 {
+                    self.render_translucent(dib);
+                } else {
+                    self.render_direct(dib, 0, 0, self.color & 0x00ff_ffff);
+                }
+            }
+        }
+    }
+
+    /// 半透明对象：先在临时 DIB 上以不透明色绘制，再按不透明度混合到目标图像。
+    fn render_translucent(&self, dib: &mut Dib) {
+        let b = self.bounds();
+        let clip = b.intersect(&Rect::new(0, 0, dib.w, dib.h));
+        if clip.w <= 0 || clip.h <= 0 {
+            return;
+        }
+        let key = 0x00ff00ffu32;
+        let Some(mut tmp) = Dib::new(clip.w, clip.h) else {
+            return;
+        };
+        fill_rect(tmp.hdc, Rect::new(0, 0, clip.w, clip.h), key);
+        self.render_direct(&mut tmp, -clip.x, -clip.y, self.color & 0x00ff_ffff);
+        tmp.flush();
+        dib.flush();
+        let tw = clip.w as usize;
+        let dw = dib.w as usize;
+        let dst = dib.px_mut();
+        let src = tmp.px();
+        for y in 0..clip.h as usize {
+            let drow = (clip.y as usize + y) * dw + clip.x as usize;
+            let srow = y * tw;
+            for x in 0..tw {
+                let p = src[srow + x];
+                if (p & 0x00ff_ffff) != key {
+                    blend_pixel(&mut dst[drow + x], self.color, self.opacity);
+                }
+            }
+        }
+    }
+
+    fn render_direct(&self, dib: &mut Dib, ox: i32, oy: i32, color: u32) {
+        let hdc = dib.hdc;
+        match &self.kind {
             AnnoKind::Rect { p0, p1 } => {
-                let r = Rect::from_points(p0.0, p0.1, p1.0, p1.1);
-                stroke_rect(dib.hdc, r, self.width.round().max(1.0) as i32, self.color);
+                let x0 = p0.0.min(p1.0) + ox;
+                let y0 = p0.1.min(p1.1) + oy;
+                let x1 = p0.0.max(p1.0) + ox;
+                let y1 = p0.1.max(p1.1) + oy;
+                let pts = [
+                    (x0 as f32, y0 as f32),
+                    (x1 as f32, y0 as f32),
+                    (x1 as f32, y1 as f32),
+                    (x0 as f32, y1 as f32),
+                ];
+                draw_styled_path(hdc, &pts, true, self.width, self.style, color, 0, 0);
             }
             AnnoKind::Ellipse { p0, p1 } => {
-                let r = Rect::from_points(p0.0, p0.1, p1.0, p1.1);
-                stroke_ellipse(dib.hdc, r, self.width.round().max(1.0) as i32, self.color);
+                let x0 = p0.0.min(p1.0) + ox;
+                let y0 = p0.1.min(p1.1) + oy;
+                let x1 = p0.0.max(p1.0) + ox;
+                let y1 = p0.1.max(p1.1) + oy;
+                let pts = ellipse_points(x0, y0, x1, y1);
+                draw_styled_path(hdc, &pts, true, self.width, self.style, color, 0, 0);
             }
             AnnoKind::Line { p0, p1 } => {
-                draw_line(
-                    dib.hdc,
-                    p0.0,
-                    p0.1,
-                    p1.0,
-                    p1.1,
-                    self.width.round().max(1.0) as i32,
-                    self.color,
-                );
+                let pts = [
+                    (p0.0 as f32 + ox as f32, p0.1 as f32 + oy as f32),
+                    (p1.0 as f32 + ox as f32, p1.1 as f32 + oy as f32),
+                ];
+                draw_styled_path(hdc, &pts, false, self.width, self.style, color, 0, 0);
             }
             AnnoKind::Arrow { p0, p1 } => {
-                let w = self.width.round().max(1.0) as i32;
                 let dx = (p1.0 - p0.0) as f32;
                 let dy = (p1.1 - p0.1) as f32;
                 let len = (dx * dx + dy * dy).sqrt();
@@ -348,18 +446,14 @@ impl Anno {
                 let ux = dx / len;
                 let uy = dy / len;
                 let head_len = (14.0 + self.width * 1.6).min(len * 0.6).max(6.0);
-                let head_half = head_len * 0.5;
-                let base_x = p1.0 as f32 - ux * head_len;
-                let base_y = p1.1 as f32 - uy * head_len;
-                draw_line(
-                    dib.hdc,
-                    p0.0,
-                    p0.1,
-                    base_x.round() as i32,
-                    base_y.round() as i32,
-                    w,
-                    self.color,
-                );
+                let head_half = head_len * 0.55;
+                let base_x = p1.0 as f32 + ox as f32 - ux * head_len;
+                let base_y = p1.1 as f32 + oy as f32 - uy * head_len;
+                let shaft = [
+                    (p0.0 as f32 + ox as f32, p0.1 as f32 + oy as f32),
+                    (base_x, base_y),
+                ];
+                draw_styled_path(hdc, &shaft, false, self.width, self.style, color, 0, 0);
                 let left = POINT {
                     x: (base_x - uy * head_half).round() as i32,
                     y: (base_y + ux * head_half).round() as i32,
@@ -368,37 +462,51 @@ impl Anno {
                     x: (base_x + uy * head_half).round() as i32,
                     y: (base_y - ux * head_half).round() as i32,
                 };
-                let tip = POINT { x: p1.0, y: p1.1 };
-                fill_polygon(dib.hdc, &[tip, left, right], self.color);
-            }
-            AnnoKind::Highlighter { pts } => {
-                render_highlighter(dib, pts, self.color, self.width);
-            }
-            AnnoKind::Mosaic { pts } => {
-                render_mosaic(dib, pts, self.width);
+                let tip = POINT {
+                    x: p1.0 + ox,
+                    y: p1.1 + oy,
+                };
+                fill_polygon(hdc, &[tip, left, right], color);
             }
             AnnoKind::Text { pos, text, size } => {
                 let size = *size;
+                let weight = if self.width >= 5.0 {
+                    700
+                } else if self.width >= 3.0 {
+                    600
+                } else {
+                    500
+                };
                 let line_h = ((size as f32) * TEXT_LINE_FACTOR).round() as i32;
                 for (i, line) in text.split('\n').enumerate() {
-                    let y = pos.1 + line_h * i as i32;
+                    let y = pos.1 + oy + line_h * i as i32;
                     // 暗色描边阴影提升在浅色/杂乱背景上的可读性。
-                    text_at(dib.hdc, pos.0 + 1, y + 2, line, size, rgb(0x000000), 600);
-                    text_at(dib.hdc, pos.0, y, line, size, self.color, 600);
+                    text_at(
+                        hdc,
+                        pos.0 + ox + 1,
+                        y + 2,
+                        line,
+                        size,
+                        rgb(0x000000),
+                        weight,
+                    );
+                    text_at(hdc, pos.0 + ox, y, line, size, color, weight);
                 }
             }
             AnnoKind::Number { pos, n } => {
+                let cx = pos.0 + ox;
+                let cy = pos.1 + oy;
                 let r = Rect::new(
-                    pos.0 - NUMBER_RADIUS,
-                    pos.1 - NUMBER_RADIUS,
+                    cx - NUMBER_RADIUS,
+                    cy - NUMBER_RADIUS,
                     NUMBER_RADIUS * 2,
                     NUMBER_RADIUS * 2,
                 );
-                fill_ellipse(dib.hdc, r, self.color);
-                stroke_ellipse(dib.hdc, r, 2, rgb(0xffffff));
+                fill_ellipse(hdc, r, color);
+                stroke_ellipse(hdc, r, 2, rgb(0xffffff));
                 let label = n.to_string();
                 text_in_rect(
-                    dib.hdc,
+                    hdc,
                     Rect::new(r.x, r.y - 1, r.w, r.h),
                     &label,
                     (NUMBER_RADIUS as f32 * 1.15) as i32,
@@ -409,19 +517,262 @@ impl Anno {
                     false,
                 );
             }
+            AnnoKind::Highlighter { .. } | AnnoKind::Mosaic { .. } => {}
         }
     }
 }
 
-fn render_highlighter(dib: &mut Dib, pts: &[(i32, i32)], color: u32, width: f32) {
-    if pts.is_empty() {
+fn ellipse_points(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(f32, f32)> {
+    let cx = (x0 + x1) as f32 * 0.5;
+    let cy = (y0 + y1) as f32 * 0.5;
+    let rx = ((x1 - x0).abs() as f32) * 0.5;
+    let ry = ((y1 - y0).abs() as f32) * 0.5;
+    let n = 72;
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = std::f32::consts::TAU * (i as f32) / (n as f32);
+        pts.push((cx + rx * a.cos(), cy + ry * a.sin()));
+    }
+    pts
+}
+
+fn polyline_offset(pts: &[(f32, f32)], closed: bool, off: f32) -> Vec<(f32, f32)> {
+    let n = pts.len();
+    if n < 2 {
+        return pts.to_vec();
+    }
+    let seg_normal = |i: usize| -> (f32, f32) {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            (0.0, 0.0)
+        } else {
+            (-dy / len, dx / len)
+        }
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut nx = 0.0;
+        let mut ny = 0.0;
+        if closed || i > 0 {
+            let nprev = seg_normal((i + n - 1) % n);
+            nx += nprev.0;
+            ny += nprev.1;
+        }
+        if closed || i + 1 < n {
+            let nnext = seg_normal(i);
+            nx += nnext.0;
+            ny += nnext.1;
+        }
+        let len = (nx * nx + ny * ny).sqrt();
+        let (nx, ny) = if len < 1e-4 {
+            (0.0, 0.0)
+        } else {
+            (nx / len, ny / len)
+        };
+        out.push((pts[i].0 + nx * off, pts[i].1 + ny * off));
+    }
+    out
+}
+
+fn draw_solid_path(
+    hdc: HDC,
+    pts: &[(f32, f32)],
+    closed: bool,
+    width: f32,
+    color: u32,
+    ox: i32,
+    oy: i32,
+) {
+    let w = width.round().max(1.0) as i32;
+    let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    let edges = if closed { n } else { n - 1 };
+    for i in 0..edges {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        draw_line(
+            hdc,
+            a.0.round() as i32 + ox,
+            a.1.round() as i32 + oy,
+            b.0.round() as i32 + ox,
+            b.1.round() as i32 + oy,
+            w,
+            color,
+        );
+    }
+}
+
+fn draw_dashed_path(
+    hdc: HDC,
+    pts: &[(f32, f32)],
+    closed: bool,
+    width: f32,
+    dash: f32,
+    gap: f32,
+    color: u32,
+    ox: i32,
+    oy: i32,
+) {
+    let w = width.round().max(1.0) as i32;
+    let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    let edges = if closed { n } else { n - 1 };
+    let period = dash + gap;
+    let mut phase = 0.0f32;
+    for i in 0..edges {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.5 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let mut d = 0.0f32;
+        while d < len {
+            let m = phase % period;
+            let on = m < dash;
+            let remain = if on { dash - m } else { period - m };
+            let step = remain.min(len - d).max(0.5);
+            if on {
+                let x0 = a.0 + ux * d;
+                let y0 = a.1 + uy * d;
+                let x1 = a.0 + ux * (d + step);
+                let y1 = a.1 + uy * (d + step);
+                draw_line(
+                    hdc,
+                    x0.round() as i32 + ox,
+                    y0.round() as i32 + oy,
+                    x1.round() as i32 + ox,
+                    y1.round() as i32 + oy,
+                    w,
+                    color,
+                );
+            }
+            d += step;
+            phase += step;
+        }
+    }
+}
+
+fn draw_wavy_path(
+    hdc: HDC,
+    pts: &[(f32, f32)],
+    closed: bool,
+    width: f32,
+    color: u32,
+    ox: i32,
+    oy: i32,
+) {
+    let thickness = (width * 0.5).max(1.0).round() as i32;
+    let amp = width.max(2.0) * 0.85;
+    let wavelength = (width * 3.0).max(12.0);
+    let n = pts.len();
+    if n < 2 {
+        return;
+    }
+    let edges = if closed { n } else { n - 1 };
+    let mut dist = 0.0f32;
+    let mut prev: Option<(f32, f32)> = None;
+    for i in 0..edges {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.5 {
+            continue;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let nx = -uy;
+        let ny = ux;
+        let mut d = 0.0f32;
+        while d <= len {
+            let ph = dist + d;
+            let off = amp * (std::f32::consts::TAU * ph / wavelength).sin();
+            let p = (a.0 + ux * d + nx * off, a.1 + uy * d + ny * off);
+            if let Some(q) = prev {
+                draw_line(
+                    hdc,
+                    q.0.round() as i32 + ox,
+                    q.1.round() as i32 + oy,
+                    p.0.round() as i32 + ox,
+                    p.1.round() as i32 + oy,
+                    thickness,
+                    color,
+                );
+            }
+            prev = Some(p);
+            d += 2.0;
+        }
+        dist += len;
+    }
+}
+
+fn draw_styled_path(
+    hdc: HDC,
+    pts: &[(f32, f32)],
+    closed: bool,
+    width: f32,
+    style: LineStyle,
+    color: u32,
+    ox: i32,
+    oy: i32,
+) {
+    let w = width.max(1.0);
+    match style {
+        LineStyle::Solid => draw_solid_path(hdc, pts, closed, w, color, ox, oy),
+        LineStyle::Double => {
+            let off = w * 0.5 + 2.0;
+            for side in [-off, off] {
+                let p = polyline_offset(pts, closed, side);
+                draw_solid_path(hdc, &p, closed, (w * 0.45).max(1.0), color, ox, oy);
+            }
+        }
+        LineStyle::Dashed => {
+            let dash = (w * 2.5).max(8.0);
+            let gap = (w * 1.8).max(6.0);
+            draw_dashed_path(hdc, pts, closed, w, dash, gap, color, ox, oy);
+        }
+        LineStyle::DoubleDashed => {
+            let off = w * 0.5 + 2.0;
+            let sw = (w * 0.45).max(1.0);
+            let dash = (sw * 2.5).max(6.0);
+            let gap = (sw * 1.8).max(4.0);
+            for side in [-off, off] {
+                let p = polyline_offset(pts, closed, side);
+                draw_dashed_path(hdc, &p, closed, sw, dash, gap, color, ox, oy);
+            }
+        }
+        LineStyle::Wavy => draw_wavy_path(hdc, pts, closed, w, color, ox, oy),
+    }
+}
+
+/// 在工具栏按钮中绘制线条样式示例。
+pub fn draw_style_sample(hdc: HDC, r: Rect, style: LineStyle, color: u32) {
+    let y = (r.y + r.h / 2) as f32;
+    let pts = [(r.x as f32 + 4.0, y), ((r.x + r.w - 4) as f32, y)];
+    draw_styled_path(hdc, &pts, false, 2.0, style, color, 0, 0);
+}
+
+fn render_highlighter(dib: &mut Dib, pts: &[(i32, i32)], color: u32, width: f32, opacity: f32) {
+    if pts.is_empty() || opacity <= 0.004 {
         return;
     }
     let rad = (width * 0.5).max(2.0);
-    let alpha = 0.42f32;
     let w = dib.w;
     let h = dib.h;
-    // 覆盖范围：路径包围盒外扩半径。
     let mut l = i32::MAX;
     let mut t = i32::MAX;
     let mut r = i32::MIN;
@@ -433,50 +784,86 @@ fn render_highlighter(dib: &mut Dib, pts: &[(i32, i32)], color: u32, width: f32)
         b = b.max(y);
     }
     let pad = rad.ceil() as i32 + 1;
-    let x0 = (l - pad).max(0);
-    let y0 = (t - pad).max(0);
-    let x1 = (r + pad).min(w - 1);
-    let y1 = (b + pad).min(h - 1);
+    let x0 = (l - pad).clamp(0, w - 1);
+    let y0 = (t - pad).clamp(0, h - 1);
+    let x1 = (r + pad).clamp(0, w - 1);
+    let y1 = (b + pad).clamp(0, h - 1);
     if x1 < x0 || y1 < y0 {
         return;
     }
-    dib.flush();
-    let px = dib.px_mut();
-    let segments: Vec<((f32, f32), (f32, f32))> = if pts.len() == 1 {
-        vec![(
-            (pts[0].0 as f32, pts[0].1 as f32),
-            (pts[0].0 as f32, pts[0].1 as f32),
-        )]
-    } else {
-        pts.windows(2)
-            .map(|w| {
-                (
-                    (w[0].0 as f32, w[0].1 as f32),
-                    (w[1].0 as f32, w[1].1 as f32),
-                )
-            })
-            .collect()
-    };
-    for y in y0..=y1 {
-        let row = (y as usize) * (w as usize);
-        for x in x0..=x1 {
-            let mut dmin = f32::MAX;
-            for &((ax, ay), (bx, by)) in &segments {
-                let d = point_seg_dist(x as f32 + 0.5, y as f32 + 0.5, ax, ay, bx, by);
-                if d < dmin {
-                    dmin = d;
+    let cw = (x1 - x0 + 1) as usize;
+    let ch = (y1 - y0 + 1) as usize;
+    let mut cov = vec![0u8; cw * ch];
+    let ir = rad.ceil() as i32;
+    let stamp = |cov: &mut [u8], cx: f32, cy: f32| {
+        let bx = cx.round() as i32;
+        let by = cy.round() as i32;
+        for dy in -ir..=ir {
+            let py = by + dy;
+            if py < y0 || py > y1 {
+                continue;
+            }
+            let row = (py - y0) as usize * cw;
+            for dx in -ir..=ir {
+                let px = bx + dx;
+                if px < x0 || px > x1 {
+                    continue;
+                }
+                let ddx = px as f32 + 0.5 - cx;
+                let ddy = py as f32 + 0.5 - cy;
+                let d = (ddx * ddx + ddy * ddy).sqrt();
+                let c = (rad + 0.5 - d).clamp(0.0, 1.0);
+                if c > 0.0 {
+                    let v = (c * 255.0) as u8;
+                    let idx = row + (px - x0) as usize;
+                    if v > cov[idx] {
+                        cov[idx] = v;
+                    }
                 }
             }
-            let cov = (rad + 0.5 - dmin).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel(&mut px[row + x as usize], color, alpha * cov);
+        }
+    };
+    if pts.len() == 1 {
+        stamp(&mut cov, pts[0].0 as f32, pts[0].1 as f32);
+    } else {
+        let step = (rad * 0.35).max(1.0);
+        for seg in pts.windows(2) {
+            let ax = seg[0].0 as f32;
+            let ay = seg[0].1 as f32;
+            let bx = seg[1].0 as f32;
+            let by = seg[1].1 as f32;
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 0.01 {
+                stamp(&mut cov, ax, ay);
+                continue;
+            }
+            let n = (len / step).ceil() as i32;
+            for k in 0..=n {
+                let f = (k as f32 / n.max(1) as f32).clamp(0.0, 1.0);
+                stamp(&mut cov, ax + dx * f, ay + dy * f);
+            }
+        }
+    }
+    dib.flush();
+    let dw = w as usize;
+    let dst = dib.px_mut();
+    for y in 0..ch {
+        let row = (y0 as usize + y) * dw + x0 as usize;
+        let crow = y * cw;
+        for x in 0..cw {
+            let c = cov[crow + x];
+            if c != 0 {
+                let a = opacity * (c as f32 / 255.0);
+                blend_pixel(&mut dst[row + x], color, a);
             }
         }
     }
 }
 
-fn render_mosaic(dib: &mut Dib, pts: &[(i32, i32)], width: f32) {
-    if pts.is_empty() {
+fn render_mosaic(dib: &mut Dib, pts: &[(i32, i32)], width: f32, opacity: f32) {
+    if pts.is_empty() || opacity <= 0.004 {
         return;
     }
     const BLOCK: i32 = 12;
@@ -541,14 +928,31 @@ fn render_mosaic(dib: &mut Dib, pts: &[(i32, i32)], width: f32) {
         if count == 0 {
             continue;
         }
-        let c = 0xFF00_0000
+        let avg = 0xFF00_0000
             | (((sr / count) as u32) << 16)
             | (((sg / count) as u32) << 8)
             | ((sb / count) as u32);
-        for y in by..ey {
-            let row = (y as usize) * (w as usize);
-            for x in bx..ex {
-                px[row + x as usize] = c;
+        if opacity >= 0.995 {
+            for y in by..ey {
+                let row = (y as usize) * (w as usize);
+                for x in bx..ex {
+                    px[row + x as usize] = avg;
+                }
+            }
+        } else {
+            let ar = ((sr / count) as f32 * opacity) as u32;
+            let ag = ((sg / count) as f32 * opacity) as u32;
+            let ab = ((sb / count) as f32 * opacity) as u32;
+            let inv = 1.0 - opacity;
+            for y in by..ey {
+                let row = (y as usize) * (w as usize);
+                for x in bx..ex {
+                    let p = px[row + x as usize];
+                    let r = ar + (((p >> 16) & 0xff) as f32 * inv) as u32;
+                    let g = ag + (((p >> 8) & 0xff) as f32 * inv) as u32;
+                    let b = ab + ((p & 0xff) as f32 * inv) as u32;
+                    px[row + x as usize] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
             }
         }
     }
@@ -556,15 +960,21 @@ fn render_mosaic(dib: &mut Dib, pts: &[(i32, i32)], width: f32) {
 
 /// 合成图像：基底图像 + 全部标注对象。
 pub fn compose(base: &ImageBuf, objects: &[Anno]) -> Option<Dib> {
-    let mut dib = Dib::from_image(base)?;
-    dib.opaque_all();
+    let mut dib = Dib::new(base.w, base.h)?;
+    compose_into(&mut dib, base, objects);
+    Some(dib)
+}
+
+/// 复用已有 DIB 重新合成图像（避免每帧重建位图与临时分配）。
+pub fn compose_into(dib: &mut Dib, base: &ImageBuf, objects: &[Anno]) {
+    if dib.w != base.w || dib.h != base.h {
+        return;
+    }
+    dib.blit_image(base, 0, 0, base.w, base.h, 0, 0);
     for obj in objects {
-        obj.render(&mut dib);
+        obj.render(dib);
     }
     dib.flush();
-    // GDI 绘制可能清掉 alpha 字节，统一补齐为不透明。
-    dib.opaque_all();
-    Some(dib)
 }
 
 // ───────────────────────────── 工具栏图标 ─────────────────────────────

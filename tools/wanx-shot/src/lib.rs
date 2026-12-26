@@ -22,7 +22,9 @@ mod qr;
 #[cfg(target_os = "windows")]
 mod record;
 
-pub use settings::{ColorMode, Quality, ShotSettings};
+pub use settings::{
+    ColorMode, DrawStyle, LineStyle, PRESET_COLORS, Quality, SaveFormat, ShotSettings,
+};
 
 /// 工具注册表中的工具 ID。
 pub const TOOL_ID: &str = "screenshot_tool";
@@ -33,6 +35,32 @@ pub(crate) const WM_APP_STOP_REC: u32 = 0x8000 + 0x311;
 pub(crate) const WM_APP_SHUTDOWN: u32 = 0x8000 + 0x312;
 pub(crate) const WM_APP_SETTINGS: u32 = 0x8000 + 0x313;
 pub(crate) const WM_APP_FOLDER_DONE: u32 = 0x8000 + 0x314;
+pub(crate) const WM_APP_PIN_FOLDER_DONE: u32 = 0x8000 + 0x315;
+
+/// 截图引擎控制器窗口句柄（供全局快捷键钩子线程低延迟直接投递触发消息）。
+static FAST_CTRL: AtomicIsize = AtomicIsize::new(0);
+
+pub(crate) fn set_fast_ctrl(hwnd: isize) {
+    FAST_CTRL.store(hwnd, Ordering::Release);
+}
+
+/// 供全局键盘钩子回调直接调用：绕过主循环轮询，立即通知截图线程开始截图。
+pub fn trigger_fast() {
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = FAST_CTRL.load(Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    hwnd as *mut core::ffi::c_void,
+                    WM_APP_TRIGGER,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+}
 
 /// 诊断日志：debug 构建输出到 stderr；若设置环境变量 `WANX_SHOT_LOG=<文件路径>` 则同时追加到文件（各构建通用）。
 pub(crate) fn engine_log(msg: impl AsRef<str>) {

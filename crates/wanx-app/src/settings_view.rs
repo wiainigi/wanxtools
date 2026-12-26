@@ -974,6 +974,35 @@ impl SettingsView {
         self.commit_shot(ss, cx);
     }
 
+    fn set_shot_save_format(&mut self, format: wanx_shot::SaveFormat, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        if ss.save_format == format {
+            return;
+        }
+        ss.save_format = format;
+        self.commit_shot(ss, cx);
+    }
+
+    fn set_shot_save_quality(&mut self, quality: u32, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        let quality = quality.clamp(50, 100);
+        if ss.save_quality == quality {
+            return;
+        }
+        ss.save_quality = quality;
+        self.commit_shot(ss, cx);
+    }
+
+    fn set_shot_border_width(&mut self, width: u32, cx: &mut Context<Self>) {
+        let mut ss = shot_settings(&self.config);
+        let width = width.clamp(1, 8);
+        if ss.border_width == width {
+            return;
+        }
+        ss.border_width = width;
+        self.commit_shot(ss, cx);
+    }
+
     fn set_shot_gif_fps(&mut self, fps: u32, cx: &mut Context<Self>) {
         let mut ss = shot_settings(&self.config);
         if ss.gif_fps == fps {
@@ -3542,10 +3571,46 @@ impl SettingsView {
             ));
         }
 
+        let mut format_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for f in wanx_shot::SaveFormat::ALL {
+            format_row = format_row.child(pill(
+                &format!("shot-format-{}", f.ext()),
+                f.label(),
+                ss.save_format == f,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_save_format(f, cx),
+            ));
+        }
+
+        let mut quality_row = div().flex().items_center().flex_wrap().gap(px(6.));
+        for q in (50u32..=100).step_by(5) {
+            quality_row = quality_row.child(pill(
+                &format!("shot-quality-{q}"),
+                &format!("{q}"),
+                ss.save_quality == q,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_save_quality(q, cx),
+            ));
+        }
+
+        let mut border_row = div().flex().items_center().flex_wrap().gap(px(6.));
+        for w in 1u32..=8 {
+            border_row = border_row.child(pill(
+                &format!("shot-border-{w}"),
+                &format!("{w}px"),
+                ss.border_width == w,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_shot_border_width(w, cx),
+            ));
+        }
+
         let capture_card = card(
             &p,
             "屏幕截图",
-            "按快捷键进入截图模式：自动高亮光标下的窗口，显示放大镜与像素颜色；单击拖动框选矩形区域",
+            "按快捷键进入截图模式：自动高亮光标下的窗口，显示放大镜与像素颜色；单击左键直接截取高亮窗口，拖动框选矩形区域，右键退出",
             div()
                 .flex()
                 .flex_col()
@@ -3560,16 +3625,25 @@ impl SettingsView {
                     |this, _w, cx| this.toggle_shot_bool("capture_enabled", cx),
                 ))
                 .child(shortcut_bar)
+                .child(section_label_small("保存格式", &p))
+                .child(format_row)
+                .child(section_label_small("保存质量（JPG / WebP，50–100，步进 5）", &p))
+                .child(quality_row)
+                .child(section_label_small("标记边框粗细（选区 / 录制区域 / 钉图，1–8）", &p))
+                .child(border_row)
                 .child(section_label_small("放大镜颜色模式", &p))
                 .child(color_row)
                 .child(note(
-                    "· HEX 显示为 #RRGGBB，RGB 显示为 rgb(r, g, b)；框选阶段按 Shift 切换并自动保存为默认模式，按 C 复制当前像素色值。",
+                    "· 默认保存为 PNG；JPG / WebP 使用所选质量压缩；屏幕遮罩固定为 80% 不透明度。",
                 ))
                 .child(note(
-                    "· 框选后可绘制矩形 / 圆形 / 直线 / 荧光笔 / 马赛克 / 箭头 / 文字 / 序号并使用橡皮擦；对象可点击选中、拖动移动、拖动手柄缩放，Delete 删除，方向键微调（Shift+方向键加速）。",
+                    "· HEX 显示为 #RRGGBB，RGB 显示为 rgb(r, g, b)；框选阶段按 Shift 切换并自动保存为默认模式，按 C 复制当前像素色值后自动退出截图。",
                 ))
                 .child(note(
-                    "· 工具栏还提供长截图（滚轮向下滚动拼接）、钉图、录制 GIF、录制视频、识别二维码、下载（选择目录保存 PNG，文件名为时间戳）、关闭与确定（复制到剪贴板）。",
+                    "· 框选后可绘制矩形 / 圆形 / 直线 / 荧光笔 / 马赛克 / 箭头 / 文字 / 序号并使用橡皮擦；选中绘制工具时工具栏旁显示绘制设置栏（粗细、样式、透明度、颜色）；对象可点击选中、拖动移动、拖动手柄缩放，Delete 删除，方向键微调（Shift+方向键加速）。",
+                ))
+                .child(note(
+                    "· 工具栏还提供长截图（滚轮向下滚动拼接）、钉图、录制 GIF、录制视频、识别二维码、下载（选择目录按所选格式保存，文件名为时间戳）、关闭与确定（复制到剪贴板）。",
                 )),
         );
 

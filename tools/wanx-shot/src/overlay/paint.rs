@@ -1,12 +1,15 @@
 //! 覆盖层绘制：选区 / 放大镜 / 尺寸标签 / 标注编辑 / 工具栏 / 长截图预览 / 弹窗。
 
-use super::{Dialog, Edit, Mode, Session, TOOLBAR_ACTIONS, TbAction, ToolbarLayout};
-use crate::annot::{AnnoKind, Tool, draw_icon, text_layout};
-use crate::gdi::{
-    Rect, blend_rect, blit_between, blit_dib, draw_line, fill_ellipse, fill_rect, measure_text,
-    now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block, text_in_rect,
+use super::{
+    Dialog, Edit, Mode, NumEdit, NumField, Session, TOOLBAR_ACTIONS, TbAction, ToolbarLayout,
 };
-use crate::settings::Quality;
+use crate::annot::{AnnoKind, Tool, draw_icon, draw_style_sample, text_layout};
+use crate::gdi::{
+    Dib, ImageBuf, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_ellipse, fill_rect,
+    measure_text, now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block,
+    text_in_rect,
+};
+use crate::settings::{DrawStyle, LineStyle, PRESET_COLORS, Quality};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 // ───────────────────────────── 配色 ─────────────────────────────
@@ -37,32 +40,341 @@ const MAG_VW: i32 = MAG_SRC_W * MAG_ZOOM; // 168
 const MAG_VH: i32 = MAG_SRC_H * MAG_ZOOM; // 104
 const MAG_PAD: i32 = 8;
 const MAG_W: i32 = MAG_VW + MAG_PAD * 2; // 184
-const MAG_H: i32 = MAG_PAD + MAG_VH + 8 + 30 + 6 + 18 + MAG_PAD; // 182
+const MAG_H: i32 = MAG_PAD + MAG_VH + 8 + 24 + 6 + 16 + MAG_PAD; // 174
+
+// ───────────────────────────── 绘制设置栏 ─────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DrawHit {
+    WidthDec,
+    WidthInc,
+    WidthInput,
+    OpacityDec,
+    OpacityInc,
+    OpacityInput,
+    Style(LineStyle),
+    Color(u32),
+    Custom,
+}
+
+#[derive(Clone)]
+pub(crate) struct DrawBarLayout {
+    pub bar: Rect,
+    pub valid: bool,
+    pub width_dec: Rect,
+    pub width_input: Rect,
+    pub width_inc: Rect,
+    pub styles: [(LineStyle, Rect); 5],
+    pub opacity_dec: Rect,
+    pub opacity_input: Rect,
+    pub opacity_inc: Rect,
+    pub colors: [(u32, Rect); 7],
+    pub custom: Rect,
+}
+
+impl Default for DrawBarLayout {
+    fn default() -> Self {
+        Self {
+            bar: Rect::default(),
+            valid: false,
+            width_dec: Rect::default(),
+            width_input: Rect::default(),
+            width_inc: Rect::default(),
+            styles: [(LineStyle::Solid, Rect::default()); 5],
+            opacity_dec: Rect::default(),
+            opacity_input: Rect::default(),
+            opacity_inc: Rect::default(),
+            colors: [(0, Rect::default()); 7],
+            custom: Rect::default(),
+        }
+    }
+}
+
+pub(crate) fn draw_hit(dl: &DrawBarLayout, x: i32, y: i32) -> Option<DrawHit> {
+    if !dl.valid || !dl.bar.contains(x, y) {
+        return None;
+    }
+    if dl.width_dec.contains(x, y) {
+        return Some(DrawHit::WidthDec);
+    }
+    if dl.width_input.contains(x, y) {
+        return Some(DrawHit::WidthInput);
+    }
+    if dl.width_inc.contains(x, y) {
+        return Some(DrawHit::WidthInc);
+    }
+    for (st, r) in dl.styles.iter() {
+        if r.contains(x, y) {
+            return Some(DrawHit::Style(*st));
+        }
+    }
+    if dl.opacity_dec.contains(x, y) {
+        return Some(DrawHit::OpacityDec);
+    }
+    if dl.opacity_input.contains(x, y) {
+        return Some(DrawHit::OpacityInput);
+    }
+    if dl.opacity_inc.contains(x, y) {
+        return Some(DrawHit::OpacityInc);
+    }
+    for (c, r) in dl.colors.iter() {
+        if r.contains(x, y) {
+            return Some(DrawHit::Color(*c));
+        }
+    }
+    if dl.custom.contains(x, y) {
+        return Some(DrawHit::Custom);
+    }
+    None
+}
+
+fn draw_bar_layout(sw: i32, sh: i32, sel: Rect, tb: &ToolbarLayout, active: bool) -> DrawBarLayout {
+    if !active || !tb.valid || sw < 220 || sh < 120 {
+        return DrawBarLayout::default();
+    }
+    const W: i32 = 676;
+    const H: i32 = 42;
+    const PAD: i32 = 10;
+    let bw = W.min(sw - 16);
+    let x = (tb.bar.x + (tb.bar.w - bw) / 2).clamp(8, (sw - bw - 8).max(8));
+    let tb_above = tb.bar.bottom() <= sel.y + 6;
+    let mut y;
+    if tb_above {
+        y = tb.bar.y - H - 8;
+        if y < 8 {
+            y = tb.bar.bottom() + 8;
+        }
+    } else {
+        y = tb.bar.bottom() + 8;
+        if y + H > sh - 8 {
+            y = tb.bar.y - H - 8;
+        }
+    }
+    y = y.clamp(8, (sh - H - 8).max(8));
+    let bar = Rect::new(x, y, bw, H);
+    let cy = y + (H - 28) / 2;
+    let mut cur = x + PAD;
+    cur += 28;
+    let width_dec = Rect::new(cur, cy, 24, 28);
+    cur += 26;
+    let width_input = Rect::new(cur, cy, 42, 28);
+    cur += 44;
+    let width_inc = Rect::new(cur, cy, 24, 28);
+    cur += 24 + 8;
+    let mut styles = [(LineStyle::Solid, Rect::default()); 5];
+    for (i, st) in LineStyle::ALL.iter().enumerate() {
+        styles[i] = (*st, Rect::new(cur + i as i32 * 32, cy, 30, 28));
+    }
+    cur += 5 * 32 - 2 + 20;
+    cur += 28;
+    let opacity_dec = Rect::new(cur, cy, 24, 28);
+    cur += 26;
+    let opacity_input = Rect::new(cur, cy, 42, 28);
+    cur += 44;
+    let opacity_inc = Rect::new(cur, cy, 24, 28);
+    cur += 24 + 20;
+    let mut colors = [(0u32, Rect::default()); 7];
+    for (i, c) in PRESET_COLORS.iter().enumerate() {
+        colors[i] = (*c, Rect::new(cur + i as i32 * 26, cy + 2, 22, 24));
+    }
+    cur += 7 * 26;
+    let custom = Rect::new(cur, cy + 2, 24, 24);
+    DrawBarLayout {
+        bar,
+        valid: true,
+        width_dec,
+        width_input,
+        width_inc,
+        styles,
+        opacity_dec,
+        opacity_input,
+        opacity_inc,
+        colors,
+        custom,
+    }
+}
+
+fn draw_step_button(hdc: HDC, r: Rect, label: &str, hov: bool) {
+    let fill = if hov { COL_CHIP_HOVER } else { COL_CHIP };
+    round_rect(
+        hdc,
+        r,
+        7,
+        Some(fill),
+        Some((if hov { COL_BORDER } else { COL_CHIP_BORDER }, 1)),
+    );
+    text_in_rect(hdc, r, label, 15, COL_TEXT, 600, 1, 1, false);
+}
+
+fn draw_num_box(hdc: HDC, r: Rect, text: &str, editing: bool, hov: bool, accent: u32) {
+    let border = if editing {
+        accent
+    } else if hov {
+        COL_BORDER
+    } else {
+        COL_CHIP_BORDER
+    };
+    let fill = if editing { rgb(0x0F1726) } else { COL_CHIP };
+    round_rect(
+        hdc,
+        r,
+        7,
+        Some(fill),
+        Some((border, if editing { 2 } else { 1 })),
+    );
+    let shown = if editing {
+        format!("{text}|")
+    } else {
+        text.to_string()
+    };
+    text_in_rect(hdc, r, &shown, 12, COL_TEXT, 600, 1, 1, false);
+}
+
+fn draw_draw_bar(
+    hdc: HDC,
+    dl: &DrawBarLayout,
+    style: &DrawStyle,
+    num_edit: Option<&NumEdit>,
+    hover: Option<&DrawHit>,
+    accent: u32,
+) {
+    if !dl.valid {
+        return;
+    }
+    round_rect(hdc, dl.bar.offset(0, 4), 11, Some(rgb(0x05070C)), None);
+    round_rect(hdc, dl.bar, 9, Some(COL_PANEL), Some((COL_BORDER, 1)));
+    let color = opaque(style.color);
+    let is_hover = |h: &DrawHit| hover == Some(h);
+    let hov_style = |st: LineStyle| hover == Some(&DrawHit::Style(st));
+    let hov_color = |c: u32| hover == Some(&DrawHit::Color(c));
+
+    // 粗细
+    let wl = dl.width_dec.x - 32;
+    text_at(hdc, wl, dl.width_dec.y + 7, "粗细", 11, COL_TEXT_DIM, 500);
+    draw_step_button(hdc, dl.width_dec, "−", is_hover(&DrawHit::WidthDec));
+    let w_edit = num_edit.filter(|n| n.field == NumField::Width);
+    let w_text = match w_edit {
+        Some(n) => n.text.clone(),
+        None => format!("{}", style.width.round().max(1.0) as i32),
+    };
+    draw_num_box(
+        hdc,
+        dl.width_input,
+        &w_text,
+        w_edit.is_some(),
+        is_hover(&DrawHit::WidthInput),
+        accent,
+    );
+    draw_step_button(hdc, dl.width_inc, "+", is_hover(&DrawHit::WidthInc));
+
+    // 样式
+    for (st, r) in dl.styles.iter() {
+        let active = style.style == *st;
+        let hov = hov_style(*st);
+        if active {
+            round_rect(
+                hdc,
+                *r,
+                7,
+                Some(crate::gdi::mix(COL_PANEL, accent, 0.22)),
+                Some((accent, 1)),
+            );
+        } else if hov {
+            round_rect(hdc, *r, 7, Some(COL_CHIP), Some((COL_BORDER, 1)));
+        }
+        draw_style_sample(hdc, *r, *st, color);
+    }
+
+    // 透明度
+    let ol = dl.opacity_dec.x - 32;
+    text_at(hdc, ol, dl.opacity_dec.y + 7, "透明", 11, COL_TEXT_DIM, 500);
+    draw_step_button(hdc, dl.opacity_dec, "−", is_hover(&DrawHit::OpacityDec));
+    let o_edit = num_edit.filter(|n| n.field == NumField::Opacity);
+    let o_text = match o_edit {
+        Some(n) => format!("{}%", n.text),
+        None => format!("{}%", style.opacity.min(100)),
+    };
+    draw_num_box(
+        hdc,
+        dl.opacity_input,
+        &o_text,
+        o_edit.is_some(),
+        is_hover(&DrawHit::OpacityInput),
+        accent,
+    );
+    draw_step_button(hdc, dl.opacity_inc, "+", is_hover(&DrawHit::OpacityInc));
+
+    // 颜色
+    for (c, r) in dl.colors.iter() {
+        let active = (style.color & 0x00ff_ffff) == (*c & 0x00ff_ffff);
+        let hov = hov_color(*c);
+        if hov {
+            round_rect(hdc, r.inflate(2), 6, Some(COL_CHIP_HOVER), None);
+        }
+        round_rect(hdc, *r, 5, Some(opaque(*c)), Some((rgb(0x0F1420), 1)));
+        if active {
+            stroke_rect(hdc, r.inflate(2), 2, accent);
+        }
+    }
+    // 自定义颜色（2×2 四色块）
+    let cr = dl.custom;
+    if is_hover(&DrawHit::Custom) {
+        round_rect(hdc, cr.inflate(2), 6, Some(COL_CHIP_HOVER), None);
+    }
+    round_rect(hdc, cr, 5, Some(COL_CHIP), Some((COL_CHIP_BORDER, 1)));
+    let qw = (cr.w - 8) / 2;
+    let quad = [
+        (cr.x + 3, cr.y + 3, rgb(0xF25C54)),
+        (cr.x + 4 + qw, cr.y + 3, rgb(0xF7B955)),
+        (cr.x + 3, cr.y + 4 + qw, rgb(0x5B9CF6)),
+        (cr.x + 4 + qw, cr.y + 4 + qw, rgb(0x5FD08A)),
+    ];
+    for (qx, qy, qc) in quad {
+        fill_rect(hdc, Rect::new(qx, qy, qw, qw), qc);
+    }
+}
 
 // ───────────────────────────── 入口 ─────────────────────────────
 
 /// 将当前会话绘制到 `session.back`（与屏幕等大的离屏 DIB）。
 pub(crate) fn paint_session(s: &mut Session) {
-    // 1) 刷新标注合成缓存
+    // 1) 刷新标注合成缓存（复用已有 DIB，避免拖动/绘制时反复分配位图）
     if let Mode::Editing(edit) = &mut s.mode {
         if edit.long.is_none() && (edit.comp_dirty || edit.comp.is_none()) {
-            edit.comp = crate::annot::compose(&edit.base, &edit.objects);
+            let reused = match edit.comp.as_mut() {
+                Some(dib) if dib.w == edit.base.w && dib.h == edit.base.h => {
+                    crate::annot::compose_into(dib, &edit.base, &edit.objects);
+                    true
+                }
+                _ => false,
+            };
+            if !reused {
+                edit.comp = crate::annot::compose(&edit.base, &edit.objects);
+            }
             edit.comp_dirty = false;
         }
     }
-    // 2) 绘制场景
-    match s.mode {
-        Mode::Hover | Mode::Dragging { .. } => paint_selection(s),
-        Mode::Editing(_) => paint_edit_scene(s),
-    }
-    // 3) 弹窗（覆盖在场景之上）
+    // 2) 弹窗：首次进入时缓存暗化后的场景背景，后续仅复用缓存 + 重绘弹窗，避免每次移动全屏混合
     if let Some(dialog) = s.dialog.clone() {
         let bw = s.back.w;
         let bh = s.back.h;
-        s.back.flush();
-        {
-            let px = s.back.px_mut();
-            blend_rect(px, bw, bh, Rect::new(0, 0, bw, bh), rgb(0x000000), 0.36);
+        if s.dialog_bg.is_none() {
+            match s.mode {
+                Mode::Hover | Mode::Dragging { .. } => paint_selection(s),
+                Mode::Editing(_) => paint_edit_scene(s),
+            }
+            s.back.flush();
+            {
+                let px = s.back.px_mut();
+                blend_rect(px, bw, bh, Rect::new(0, 0, bw, bh), rgb(0x000000), 0.36);
+            }
+            s.back.flush();
+            if let Some(bg) = Dib::new(bw, bh) {
+                blit_between(&bg, 0, 0, &s.back, 0, 0, bw, bh);
+                s.dialog_bg = Some(bg);
+            }
+        } else if let Some(bg) = s.dialog_bg.as_ref() {
+            blit_between(&s.back, 0, 0, bg, 0, 0, bw, bh);
         }
         let hdc = s.back.hdc;
         paint_dialog(
@@ -73,6 +385,12 @@ pub(crate) fn paint_session(s: &mut Session) {
             opaque(s.accent),
             s.cursor,
         );
+        return;
+    }
+    // 3) 绘制场景
+    match s.mode {
+        Mode::Hover | Mode::Dragging { .. } => paint_selection(s),
+        Mode::Editing(_) => paint_edit_scene(s),
     }
 }
 
@@ -87,22 +405,23 @@ fn paint_selection(s: &Session) {
     blit_between(&s.back, 0, 0, &s.dim_dib, 0, 0, sw, sh);
     let hdc = s.back.hdc;
     let accent = opaque(s.accent);
+    let bw = s.settings.border_width.clamp(1, 8) as i32;
     match &s.mode {
         Mode::Hover => {
             if let Some((r, title)) = &s.hovered {
                 if r.w > 0 && r.h > 0 {
                     blit_dib(hdc, r.x, r.y, r.w, r.h, &s.shot_dib, r.x, r.y);
-                    stroke_rect(hdc, *r, 2, accent);
+                    stroke_rect(hdc, *r, bw, accent);
                     draw_window_tag(s, hdc, *r, title);
                 }
             }
-            draw_top_hint(hdc, sw, "拖动鼠标框选截图区域 · Esc 退出", accent);
+            draw_top_hint(hdc, sw, "单击抓取窗口 · 拖动框选区域 · 右键退出", accent);
         }
         Mode::Dragging { start } => {
             let r = Rect::from_points(start.0, start.1, s.cursor.0, s.cursor.1);
             if r.w > 0 && r.h > 0 {
                 blit_dib(hdc, r.x, r.y, r.w, r.h, &s.shot_dib, r.x, r.y);
-                stroke_rect(hdc, r, 2, accent);
+                stroke_rect(hdc, r, bw, accent);
                 draw_corner_marks(hdc, r, accent);
             }
             draw_size_tag(s, hdc, r);
@@ -255,79 +574,108 @@ fn paint_magnifier(s: &Session, hdc: HDC) {
     if s.shot.w >= MAG_SRC_W && s.shot.h >= MAG_SRC_H {
         let sx0 = (cx - MAG_SRC_W / 2).clamp(0, s.shot.w - MAG_SRC_W);
         let sy0 = (cy - MAG_SRC_H / 2).clamp(0, s.shot.h - MAG_SRC_H);
-        stretch_dib(
-            hdc, vx, vy, MAG_VW, MAG_VH, &s.shot, sx0, sy0, MAG_SRC_W, MAG_SRC_H,
-        );
+        // 手动最近邻放大：每个源像素严格对应 8×8 像素块，避免 GDI 缩放取整造成的错位
+        let mut mag = ImageBuf::new(MAG_VW, MAG_VH);
+        for gy in 0..MAG_SRC_H {
+            for gx in 0..MAG_SRC_W {
+                let c = s.shot.get(sx0 + gx, sy0 + gy);
+                let bx = gx * MAG_ZOOM;
+                let by = gy * MAG_ZOOM;
+                for yy in 0..MAG_ZOOM {
+                    let row = ((by + yy) * MAG_VW + bx) as usize;
+                    for xx in 0..MAG_ZOOM {
+                        mag.px[row + xx as usize] = c;
+                    }
+                }
+            }
+        }
+        if let Some(d) = Dib::from_image(&mag) {
+            blit_dib(hdc, vx, vy, MAG_VW, MAG_VH, &d, 0, 0);
+        }
 
         let cell_x = vx + (cx - sx0) * MAG_ZOOM;
         let cell_y = vy + (cy - sy0) * MAG_ZOOM;
         let mid_x = cell_x + MAG_ZOOM / 2;
         let mid_y = cell_y + MAG_ZOOM / 2;
         // 十字线：深色底线 + 亮色前景，任意底色下均可辨认
-        draw_line(hdc, vx, mid_y, vx + MAG_VW - 1, mid_y, 1, rgb(0x0B0F17));
         draw_line(
             hdc,
             vx,
-            mid_y + 1,
+            mid_y - 1,
             vx + MAG_VW - 1,
-            mid_y + 1,
+            mid_y - 1,
             1,
-            rgb(0xF5F7FB),
+            rgb(0x0B0F17),
         );
-        draw_line(hdc, mid_x, vy, mid_x, vy + MAG_VH - 1, 1, rgb(0x0B0F17));
+        draw_line(hdc, vx, mid_y, vx + MAG_VW - 1, mid_y, 1, rgb(0xF5F7FB));
         draw_line(
             hdc,
-            mid_x + 1,
+            mid_x - 1,
             vy,
-            mid_x + 1,
+            mid_x - 1,
             vy + MAG_VH - 1,
             1,
-            rgb(0xF5F7FB),
+            rgb(0x0B0F17),
         );
-        // 当前像素格：深色外框 + 主题色内框
+        draw_line(hdc, mid_x, vy, mid_x, vy + MAG_VH - 1, 1, rgb(0xF5F7FB));
+        // 当前像素格：深色外框 + 白色 + 主题色内框
         let cell = Rect::new(cell_x, cell_y, MAG_ZOOM, MAG_ZOOM);
         stroke_rect(hdc, cell.inflate(2), 1, rgb(0x000000));
-        stroke_rect(hdc, cell.inflate(1), 2, rgb(0xFFFFFF));
+        stroke_rect(hdc, cell.inflate(1), 1, rgb(0xFFFFFF));
         stroke_rect(hdc, cell, 2, opaque(s.accent));
     }
     stroke_rect(hdc, view, 1, rgb(0x3A4863));
 
-    // 像素颜色
+    // 像素颜色：小字号色值，与颜色预览块垂直居中对齐
     let row_y = vy + MAG_VH + 8;
     let color = s.cursor_color();
-    let swatch = Rect::new(vx, row_y + 4, 22, 22);
+    let swatch = Rect::new(vx, row_y + 1, 22, 22);
     fill_rect(hdc, swatch.inflate(1), rgb(0x000000));
     fill_rect(hdc, swatch, opaque(color));
     stroke_rect(hdc, swatch, 1, rgb(0xFFFFFF));
     let value = s.color_mode.format(color);
-    text_at(hdc, vx + 32, row_y + 7, &value, 14, rgb(0xF2F4F8), 600);
-    text_in_rect(
+    let (_, vh) = measure_text(hdc, &value, 11, 600);
+    text_at(
         hdc,
-        Rect::new(vx, row_y + 4, MAG_VW, 22),
-        s.color_mode.label(),
+        vx + 30,
+        swatch.y + (swatch.h - vh) / 2,
+        &value,
         11,
+        rgb(0xF2F4F8),
+        600,
+    );
+    let mode_lbl = s.color_mode.label();
+    let (mw, mh) = measure_text(hdc, mode_lbl, 10, 600);
+    text_at(
+        hdc,
+        vx + MAG_VW - mw,
+        swatch.y + (swatch.h - mh) / 2,
+        mode_lbl,
+        10,
         COL_TEXT_DIM,
         600,
-        2,
-        1,
-        false,
     );
 
-    // 快捷键提示 / 复制反馈
-    let hint_y = row_y + 36;
+    // 快捷键提示 / 复制反馈（两侧对齐）
+    let hint_y = row_y + 30;
     if now_ms() < s.copy_flash_until {
         let t = format!("已复制 {value}");
-        text_at(hdc, vx, hint_y, &t, 11, opaque(s.accent), 600);
-    } else {
+        let (tw, _) = measure_text(hdc, &t, 11, 600);
         text_at(
             hdc,
-            vx,
+            vx + (MAG_VW - tw) / 2,
             hint_y,
-            "Shift 颜色模式 · C 复制色值",
+            &t,
             11,
-            COL_TEXT_DIM,
-            400,
+            opaque(s.accent),
+            600,
         );
+    } else {
+        let left = "Shift 切换颜色模式";
+        let right = "C 复制色值";
+        text_at(hdc, vx, hint_y, left, 11, COL_TEXT_DIM, 400);
+        let (rw, _) = measure_text(hdc, right, 11, 400);
+        text_at(hdc, vx + MAG_VW - rw, hint_y, right, 11, COL_TEXT_DIM, 400);
     }
 }
 
@@ -350,6 +698,7 @@ fn paint_edit_scene(s: &mut Session) {
     let ox = edit.origin.0;
     let oy = edit.origin.1;
     let sel = Rect::new(ox, oy, edit.base.w, edit.base.h);
+    let bw = s.settings.border_width.clamp(1, 8) as i32;
 
     // 长截图模式
     if let Some(long) = &edit.long {
@@ -357,10 +706,12 @@ fn paint_edit_scene(s: &mut Session) {
         if frame.w > 0 && frame.h > 0 {
             stretch_dib(hdc, ox, oy, frame.w, frame.h, frame, 0, 0, frame.w, frame.h);
         }
-        stroke_rect(hdc, sel, 2, accent);
+        stroke_rect(hdc, sel, bw, accent);
         let (panel, preview, finish, cancel) = long_preview_layout(sw, sh, sel);
         s.long_finish = finish;
         s.long_cancel = cancel;
+        s.draw_bar = DrawBarLayout::default();
+        s.draw_hover = None;
         draw_long_preview(
             hdc,
             panel,
@@ -384,7 +735,7 @@ fn paint_edit_scene(s: &mut Session) {
     if let Some(comp) = &edit.comp {
         blit_between(&s.back, ox, oy, comp, 0, 0, comp.w, comp.h);
     }
-    stroke_rect(hdc, sel, 2, accent);
+    stroke_rect(hdc, sel, bw, accent);
 
     // 选中对象与缩放手柄
     if let Some(index) = edit.selected {
@@ -435,9 +786,33 @@ fn paint_edit_scene(s: &mut Session) {
     } else {
         None
     };
+    let active_key = edit.tool.key();
+    let dl = match active_key {
+        Some(_) => draw_bar_layout(sw, sh, sel, &layout, true),
+        None => DrawBarLayout::default(),
+    };
+    let dh = draw_hit(&dl, cursor.0, cursor.1);
+    let style = match active_key {
+        Some(k) => s.settings.draw_style(k, s.accent),
+        None => DrawStyle::default(),
+    };
     s.toolbar = layout;
     s.toolbar_hover = hover;
     draw_toolbar(hdc, &layout, edit, accent, hover, sw, sh);
+    s.draw_bar = dl;
+    s.draw_hover = dh.clone();
+    if s.draw_bar.valid {
+        draw_draw_bar(
+            hdc,
+            &s.draw_bar,
+            &style,
+            s.num_edit.as_ref(),
+            dh.as_ref(),
+            accent,
+        );
+    } else {
+        s.draw_hover = None;
+    }
 }
 
 fn handle_points(ox: i32, oy: i32, bounds: Rect) -> [(i32, i32); 8] {
@@ -523,9 +898,9 @@ fn draw_toolbar(
     }
     if let Some(i) = hover {
         let label = TOOLBAR_ACTIONS[i].2;
-        let (tw, _) = measure_text(hdc, label, 12, 600);
-        let w = tw + 18;
-        let h = 24;
+        let (tw, _) = measure_text(hdc, label, 15, 600);
+        let w = tw + 22;
+        let h = 32;
         let item = layout.items[i];
         let mut x = item.x + item.w / 2 - w / 2;
         let max_x = (sw - w - 8).max(8);
@@ -538,9 +913,9 @@ fn draw_toolbar(
             y = (sh - h - 6).max(6);
         }
         let rr = Rect::new(x, y, w, h);
-        round_rect(hdc, rr.offset(0, 3), 6, Some(rgb(0x05070C)), None);
-        round_rect(hdc, rr, 6, Some(rgb(0x0F1420)), Some((accent, 1)));
-        text_in_rect(hdc, rr, label, 12, COL_TEXT, 600, 1, 1, false);
+        round_rect(hdc, rr.offset(0, 3), 7, Some(rgb(0x05070C)), None);
+        round_rect(hdc, rr, 7, Some(rgb(0x0F1420)), Some((accent, 1)));
+        text_in_rect(hdc, rr, label, 15, COL_TEXT, 600, 1, 1, false);
     }
 }
 

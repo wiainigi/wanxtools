@@ -2,6 +2,37 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// 截图保存格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SaveFormat {
+    #[default]
+    Png,
+    Jpg,
+    Webp,
+}
+
+impl SaveFormat {
+    pub const ALL: [SaveFormat; 3] = [SaveFormat::Png, SaveFormat::Jpg, SaveFormat::Webp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SaveFormat::Png => "PNG",
+            SaveFormat::Jpg => "JPG",
+            SaveFormat::Webp => "WebP",
+        }
+    }
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            SaveFormat::Png => "png",
+            SaveFormat::Jpg => "jpg",
+            SaveFormat::Webp => "webp",
+        }
+    }
+}
 
 /// 取色颜色显示模式：HEX 或 RGB（在截图放大镜中按 Shift 切换并持久化）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -61,6 +92,99 @@ impl Quality {
     }
 }
 
+/// 标注线条样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LineStyle {
+    #[default]
+    Solid,
+    Double,
+    Dashed,
+    DoubleDashed,
+    Wavy,
+}
+
+impl LineStyle {
+    pub const ALL: [LineStyle; 5] = [
+        LineStyle::Solid,
+        LineStyle::Double,
+        LineStyle::Dashed,
+        LineStyle::DoubleDashed,
+        LineStyle::Wavy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LineStyle::Solid => "实线",
+            LineStyle::Double => "双实线",
+            LineStyle::Dashed => "虚线",
+            LineStyle::DoubleDashed => "双虚线",
+            LineStyle::Wavy => "波浪线",
+        }
+    }
+}
+
+/// 单个绘制工具的样式设置（按工具分别持久化）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrawStyle {
+    /// 线条粗细 / 文本字重档位。
+    pub width: f32,
+    /// 线条样式。
+    pub style: LineStyle,
+    /// 不透明度百分比（0–100）。
+    pub opacity: u32,
+    /// 颜色 0xRRGGBB；0 表示使用当前主题强调色。
+    pub color: u32,
+}
+
+impl Default for DrawStyle {
+    fn default() -> Self {
+        Self {
+            width: 3.0,
+            style: LineStyle::Solid,
+            opacity: 100,
+            color: 0,
+        }
+    }
+}
+
+impl DrawStyle {
+    pub fn clamped(mut self) -> Self {
+        self.width = self.width.clamp(1.0, 60.0);
+        self.opacity = self.opacity.min(100);
+        self.color &= 0x00ff_ffff;
+        self
+    }
+
+    pub fn alpha(self) -> f32 {
+        (self.opacity.min(100) as f32) / 100.0
+    }
+}
+
+/// 预置的 7 个常用标注颜色。
+pub const PRESET_COLORS: [u32; 7] = [
+    0xff3b30, 0xff9500, 0xffd60a, 0x34c759, 0x0a84ff, 0xbf5af2, 0xffffff,
+];
+
+/// 某工具在未配置时的默认绘制样式。
+pub fn default_draw_style(key: &str, accent: u32) -> DrawStyle {
+    match key {
+        "highlighter" => DrawStyle {
+            width: 18.0,
+            style: LineStyle::Solid,
+            opacity: 60,
+            color: accent & 0x00ff_ffff,
+        },
+        _ => DrawStyle {
+            width: 3.0,
+            style: LineStyle::Solid,
+            opacity: 100,
+            color: accent & 0x00ff_ffff,
+        },
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShotSettings {
@@ -68,6 +192,12 @@ pub struct ShotSettings {
     pub capture_enabled: bool,
     /// 放大镜取色默认颜色模式（Shift 切换后自动保存）。
     pub color_mode: ColorMode,
+    /// 截图保存格式。
+    pub save_format: SaveFormat,
+    /// 截图保存质量（50–100，步进 5），用于 JPG / WebP。
+    pub save_quality: u32,
+    /// 截图标记边框粗细（选区 / 录制 / 钉图共同使用）。
+    pub border_width: u32,
     /// GIF 录制帧率。
     pub gif_fps: u32,
     /// GIF 录制图像质量。
@@ -82,6 +212,8 @@ pub struct ShotSettings {
     pub record_mic: bool,
     /// 视频录制时是否显示悬浮工具栏（关闭时可用 F9 或单击托盘图标停止）。
     pub show_video_toolbar: bool,
+    /// 各绘制工具的样式参数（键：rect / ellipse / line / highlighter / arrow / text / number）。
+    pub draw_tools: BTreeMap<String, DrawStyle>,
 }
 
 impl Default for ShotSettings {
@@ -89,6 +221,9 @@ impl Default for ShotSettings {
         Self {
             capture_enabled: true,
             color_mode: ColorMode::Hex,
+            save_format: SaveFormat::Png,
+            save_quality: 80,
+            border_width: 2,
             gif_fps: 10,
             gif_quality: Quality::Medium,
             video_fps: 24,
@@ -96,13 +231,16 @@ impl Default for ShotSettings {
             record_system_audio: false,
             record_mic: false,
             show_video_toolbar: true,
+            draw_tools: BTreeMap::new(),
         }
     }
 }
 
 impl ShotSettings {
     pub fn from_value(value: &Value) -> Self {
-        serde_json::from_value(value.clone()).unwrap_or_default()
+        let mut s: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        s.clamp();
+        s
     }
 
     pub fn to_value(&self) -> Value {
@@ -112,5 +250,34 @@ impl ShotSettings {
     pub fn clamp(&mut self) {
         self.gif_fps = self.gif_fps.clamp(5, 30);
         self.video_fps = self.video_fps.clamp(10, 60);
+        self.save_quality = self.save_quality.clamp(50, 100);
+        self.save_quality = ((self.save_quality + 2) / 5 * 5).clamp(50, 100);
+        self.border_width = self.border_width.clamp(1, 8);
+        for style in self.draw_tools.values_mut() {
+            *style = (*style).clamped();
+        }
+    }
+
+    /// 读取某绘制工具的样式（缺省时按主题色生成默认值）。
+    pub fn draw_style(&self, key: &str, accent: u32) -> DrawStyle {
+        match self.draw_tools.get(key) {
+            Some(st) => {
+                let mut st = st.clamped();
+                if st.color == 0 {
+                    st.color = accent & 0x00ff_ffff;
+                }
+                st
+            }
+            None => default_draw_style(key, accent),
+        }
+    }
+
+    /// 写入某绘制工具样式（颜色 0 会被替换为实际主题色）。
+    pub fn set_draw_style(&mut self, key: &str, style: DrawStyle, accent: u32) {
+        let mut style = style.clamped();
+        if style.color == 0 {
+            style.color = accent & 0x00ff_ffff;
+        }
+        self.draw_tools.insert(key.to_string(), style);
     }
 }

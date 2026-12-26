@@ -60,6 +60,15 @@ fn main() {
         .filter_map(|(s, id)| parse_hotkey(&s).ok().map(|h| (h, id)))
         .collect();
     hook.set_routes(initial_routes);
+    // 截图快捷键在键盘钩子线程内直接投递到截图引擎，避免主循环轮询延迟。
+    hook.set_fast_hook(std::sync::Arc::new(|tool_id| {
+        if tool_id == wanx_shot::TOOL_ID {
+            wanx_shot::trigger_fast();
+            true
+        } else {
+            false
+        }
+    }));
     let routes = hook.routes();
 
     let (tx, rx) = mpsc::channel::<HostEvent>();

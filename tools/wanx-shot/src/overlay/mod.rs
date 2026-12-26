@@ -2,16 +2,17 @@
 
 mod paint;
 
-use crate::annot::{Anno, AnnoKind, Icon, TEXT_SIZE, Tool, compose};
+use crate::annot::{Anno, AnnoKind, Icon, TEXT_SIZE, Tool, compose, draw_icon};
 use crate::gdi::{
     Dib, ImageBuf, Rect, capture_region, capture_virtual_screen, copy_text_to_clipboard, now_ms,
     rgb, timestamp_name, virtual_screen,
 };
 use crate::picker;
 use crate::record::{GifRecorder, VideoRecorder};
-use crate::settings::{ColorMode, Quality, ShotSettings};
+use crate::settings::{ColorMode, DrawStyle, LineStyle, Quality, SaveFormat, ShotSettings};
 use crate::{
-    Shared, WM_APP_FOLDER_DONE, WM_APP_SETTINGS, WM_APP_SHUTDOWN, WM_APP_STOP_REC, WM_APP_TRIGGER,
+    Shared, WM_APP_FOLDER_DONE, WM_APP_PIN_FOLDER_DONE, WM_APP_SETTINGS, WM_APP_SHUTDOWN,
+    WM_APP_STOP_REC, WM_APP_TRIGGER,
 };
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -31,26 +32,35 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
-    ChildWindowFromPointEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IsIconic,
-    IsWindowVisible, KillTimer, LoadCursorW, MA_ACTIVATE, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GWL_EXSTYLE,
+    GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA,
+    LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
+    WM_HOTKEY, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub(crate) const OVERLAY_CLASS: &str = "WanxShotOverlay";
 pub(crate) const CTRL_CLASS: &str = "WanxShotEngine";
 pub(crate) const RECBAR_CLASS: &str = "WanxShotRecBar";
+pub(crate) const RECBORDER_CLASS: &str = "WanxShotRecBorder";
 pub(crate) const PIN_CLASS: &str = "WanxShotPin";
+pub(crate) const PINMENU_CLASS: &str = "WanxShotPinMenu";
+
+const PIN_TOOLBAR_H: i32 = 50;
+const PIN_TOOLBAR_BAR_W: i32 = 13 * 34 + 12 * 2 + 16;
+const PIN_MENU_W: i32 = 208;
+const PIN_MENU_ITEM_H: i32 = 34;
+const PIN_MENU_PAD: i32 = 6;
+const PIN_MENU_SEP_H: i32 = 9;
 
 const WM_APP_CANCEL_REC: u32 = WM_APP + 0x320;
 
@@ -63,9 +73,10 @@ const T_FLASH: usize = 5;
 const HOTKEY_STOP: i32 = 0x5191;
 const VK_F9: u32 = 0x78;
 
-const PIN_BORDER: i32 = 2;
 const RECBAR_W: i32 = 300;
 const RECBAR_H: i32 = 46;
+/// 录制区域边框窗口的透明色键（洋红，COLORREF 0x00FF00FF）。
+const KEY_COLOR: u32 = 0x00FF_00FF;
 
 // ───────────────────────────── 工具栏动作 ─────────────────────────────
 
@@ -233,6 +244,20 @@ pub(crate) struct Edit {
     pub long: Option<LongState>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NumField {
+    Width,
+    Opacity,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NumEdit {
+    pub field: NumField,
+    pub text: String,
+    /// 首次输入时替换原有数值。
+    pub fresh: bool,
+}
+
 impl Default for Tool {
     fn default() -> Self {
         Tool::Pointer
@@ -262,6 +287,11 @@ pub(crate) struct Session {
     pub copy_flash_until: u64,
     pub toolbar: ToolbarLayout,
     pub toolbar_hover: Option<usize>,
+    pub draw_bar: paint::DrawBarLayout,
+    pub draw_hover: Option<paint::DrawHit>,
+    pub num_edit: Option<NumEdit>,
+    pub dialog_bg: Option<Dib>,
+    pub pending_action: Option<Action>,
     pub long_finish: Rect,
     pub long_cancel: Rect,
     pub picking: bool,
@@ -280,6 +310,100 @@ impl Session {
         match &mut self.mode {
             Mode::Editing(e) => Some(e),
             _ => None,
+        }
+    }
+
+    /// 当前编辑工具及其持久化键（仅 7 种带绘制设置栏的工具返回）。
+    fn active_draw_tool(&self) -> Option<(Tool, &'static str)> {
+        match &self.mode {
+            Mode::Editing(e) => e.tool.key().map(|k| (e.tool, k)),
+            _ => None,
+        }
+    }
+
+    fn draw_style_of(&self, tool: Tool) -> DrawStyle {
+        match tool.key() {
+            Some(k) => self.settings.draw_style(k, self.accent),
+            None => DrawStyle {
+                width: tool.default_width(),
+                style: LineStyle::Solid,
+                opacity: 100,
+                color: self.accent & 0x00ff_ffff,
+            },
+        }
+    }
+
+    fn store_style(&mut self, key: &'static str, style: DrawStyle) -> Option<Action> {
+        self.settings.set_draw_style(key, style, self.accent);
+        let style = self.settings.draw_style(key, self.accent);
+        Some(Action::SetDrawStyle {
+            tool_key: key,
+            style,
+        })
+    }
+
+    fn adjust_style_value(
+        &mut self,
+        _field: NumField,
+        apply: impl FnOnce(&mut DrawStyle),
+    ) -> Option<Action> {
+        let (_, key) = self.active_draw_tool()?;
+        let mut style = self.settings.draw_style(key, self.accent);
+        apply(&mut style);
+        self.store_style(key, style)
+    }
+
+    /// 手动输入数值（粗细 / 透明度百分比）并落盘。
+    fn apply_manual_value(&mut self, field: NumField, value: f32) -> Option<Action> {
+        let (_, key) = self.active_draw_tool()?;
+        let mut style = self.settings.draw_style(key, self.accent);
+        match field {
+            NumField::Width => style.width = value.clamp(1.0, 60.0),
+            NumField::Opacity => style.opacity = value.clamp(0.0, 100.0) as u32,
+        }
+        self.store_style(key, style)
+    }
+
+    fn handle_draw_hit(&mut self, hit: paint::DrawHit) -> Option<Action> {
+        use paint::DrawHit as H;
+        match hit {
+            H::WidthDec => self.adjust_style_value(NumField::Width, |s| {
+                s.width = (s.width - 1.0).clamp(1.0, 60.0)
+            }),
+            H::WidthInc => self.adjust_style_value(NumField::Width, |s| {
+                s.width = (s.width + 1.0).clamp(1.0, 60.0)
+            }),
+            H::OpacityDec => self.adjust_style_value(NumField::Opacity, |s| {
+                s.opacity = s.opacity.saturating_sub(5)
+            }),
+            H::OpacityInc => {
+                self.adjust_style_value(NumField::Opacity, |s| s.opacity = (s.opacity + 5).min(100))
+            }
+            H::WidthInput => {
+                let (_, key) = self.active_draw_tool()?;
+                let st = self.settings.draw_style(key, self.accent);
+                self.num_edit = Some(NumEdit {
+                    field: NumField::Width,
+                    text: format!("{}", st.width.round().max(1.0) as i32),
+                    fresh: true,
+                });
+                None
+            }
+            H::OpacityInput => {
+                let (_, key) = self.active_draw_tool()?;
+                let st = self.settings.draw_style(key, self.accent);
+                self.num_edit = Some(NumEdit {
+                    field: NumField::Opacity,
+                    text: format!("{}", st.opacity.min(100)),
+                    fresh: true,
+                });
+                None
+            }
+            H::Style(style) => self.adjust_style_value(NumField::Width, |s| s.style = style),
+            H::Color(c) => self.adjust_style_value(NumField::Width, |s| s.color = c),
+            H::Custom => self
+                .active_draw_tool()
+                .map(|(_, key)| Action::PickCustomColor { tool_key: key }),
         }
     }
 
@@ -311,7 +435,6 @@ impl Session {
             edit.objects.remove(index);
             edit.selected = None;
         }
-        edit.tool = Tool::Pointer;
         edit.comp_dirty = true;
     }
 
@@ -336,9 +459,16 @@ impl Session {
             return false;
         }
         if self.dialog.is_some() {
-            return false;
+            // 弹窗打开时仅更新光标以刷新悬停态（背景已缓存，重绘开销很低）。
+            return true;
         }
-        let mut need_repaint = false;
+        let draw_hit_now = paint::draw_hit(&self.draw_bar, x, y);
+        let draw_hover_changed = draw_hit_now != self.draw_hover;
+        self.draw_hover = draw_hit_now;
+        let tb_hover = self.toolbar_at(x, y).map(|(i, _)| i);
+        let tb_hover_changed = tb_hover != self.toolbar_hover;
+        self.toolbar_hover = tb_hover;
+        let mut need_repaint = draw_hover_changed || tb_hover_changed;
         match &mut self.mode {
             Mode::Hover => {
                 self.hovered = window_at(self.screen.x + x, self.screen.y + y, self.screen);
@@ -349,10 +479,10 @@ impl Session {
             }
             Mode::Editing(edit) => {
                 if edit.long.is_some() {
-                    return false;
+                    return need_repaint;
                 }
                 if edit.text_edit.is_some() {
-                    return false;
+                    return need_repaint;
                 }
                 if let Some(drag) = edit.drag.clone() {
                     let (ix, iy) = (x - edit.origin.0, y - edit.origin.1);
@@ -478,13 +608,6 @@ impl Session {
                     }
                 } else if edit.tool == Tool::Eraser {
                     // 悬停时无需额外处理
-                } else if edit.tool == Tool::Pointer {
-                    let old_hover = self.toolbar_hover;
-                    self.toolbar_hover = self.toolbar_at(x, y).map(|(i, _)| i);
-                    need_repaint = old_hover != self.toolbar_hover;
-                    if need_repaint {
-                        // 仅重绘工具栏区域即可，简化处理为整屏重绘
-                    }
                 }
             }
         }
@@ -520,13 +643,20 @@ impl Session {
             }
             return None;
         }
-        // 工具栏（在进入编辑分支的可变借用前处理，避免借用冲突）
+        // 工具栏 / 绘制设置栏（在进入编辑分支的可变借用前处理，避免借用冲突）
         if matches!(&self.mode, Mode::Editing(e) if e.long.is_none()) {
+            if let Some(hit) = paint::draw_hit(&self.draw_bar, x, y) {
+                return self.handle_draw_hit(hit);
+            }
             if let Some((_, action)) = self.toolbar_at(x, y) {
                 return self.toolbar_action(action);
             }
         }
+        if self.num_edit.is_some() {
+            self.num_edit = None;
+        }
         if matches!(self.mode, Mode::Hover) {
+            self.hovered = window_at(self.screen.x + x, self.screen.y + y, self.screen);
             self.mode = Mode::Dragging { start: (x, y) };
             return None;
         }
@@ -541,6 +671,11 @@ impl Session {
         if has_text {
             self.commit_text_edit(true);
         }
+        let draw_tool = match &self.mode {
+            Mode::Editing(e) => e.tool,
+            _ => return None,
+        };
+        let draw_style = self.draw_style_of(draw_tool);
         let edit = match &mut self.mode {
             Mode::Editing(e) => e,
             _ => return None,
@@ -607,9 +742,7 @@ impl Session {
         if !inside {
             return None;
         }
-        // 绘制工具：创建对象
-        let color = self.accent | 0xFF00_0000;
-        let width = edit.tool.default_width();
+        // 绘制工具：创建对象（保留当前工具，绘制后不自动退出）
         let (index, drag) = match edit.tool {
             Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
                 let kind = match edit.tool {
@@ -630,7 +763,8 @@ impl Session {
                         p1: (ix, iy),
                     },
                 };
-                edit.objects.push(Anno::new(kind, color, width));
+                edit.objects
+                    .push(Anno::with_style(kind, &draw_style, self.accent));
                 let idx = edit.objects.len() - 1;
                 (idx, ObjDrag::Creating { index: idx })
             }
@@ -641,35 +775,33 @@ impl Session {
                 } else {
                     AnnoKind::Mosaic { pts }
                 };
-                edit.objects.push(Anno::new(kind, color, width));
+                edit.objects
+                    .push(Anno::with_style(kind, &draw_style, self.accent));
                 let idx = edit.objects.len() - 1;
                 (idx, ObjDrag::Freehand { index: idx })
             }
             Tool::Text => {
-                edit.objects.push(Anno::new(
-                    AnnoKind::Text {
-                        pos: (ix, iy),
-                        text: String::new(),
-                        size: TEXT_SIZE,
-                    },
-                    color,
-                    1.0,
-                ));
+                let kind = AnnoKind::Text {
+                    pos: (ix, iy),
+                    text: String::new(),
+                    size: TEXT_SIZE,
+                };
+                edit.objects
+                    .push(Anno::with_style(kind, &draw_style, self.accent));
                 let idx = edit.objects.len() - 1;
                 edit.text_edit = Some(idx);
                 edit.selected = Some(idx);
-                edit.tool = Tool::Pointer;
                 edit.comp_dirty = true;
                 return None;
             }
             Tool::Number => {
                 let n = edit.next_number.max(1);
                 edit.next_number = n + 1;
+                let kind = AnnoKind::Number { pos: (ix, iy), n };
                 edit.objects
-                    .push(Anno::new(AnnoKind::Number { pos: (ix, iy), n }, color, 1.0));
+                    .push(Anno::with_style(kind, &draw_style, self.accent));
                 let idx = edit.objects.len() - 1;
                 edit.selected = Some(idx);
-                edit.tool = Tool::Pointer;
                 edit.comp_dirty = true;
                 return None;
             }
@@ -689,29 +821,41 @@ impl Session {
             Mode::Hover => None,
             Mode::Dragging { start } => {
                 let (x, y) = self.cursor;
-                let rect = Rect::from_points(start.0, start.1, x, y);
-                if rect.w >= 4 && rect.h >= 4 {
-                    // 从全屏截图裁剪选区，进入编辑
-                    let base = self.shot.crop(rect.x, rect.y, rect.w, rect.h);
-                    self.mode = Mode::Editing(Edit {
-                        origin: (rect.x, rect.y),
-                        base,
-                        comp: None,
-                        comp_dirty: true,
-                        next_number: 1,
-                        ..Default::default()
-                    });
-                    self.hovered = None;
-                    self.toolbar_hover = None;
-                    self.toolbar.valid = false;
-                    unsafe {
-                        ReleaseCapture();
-                    }
+                let drag_rect = Rect::from_points(start.0, start.1, x, y);
+                // 单击（未拖动）直接抓取悬停高亮的窗口；拖动则使用框选矩形。
+                let rect = if drag_rect.w >= 4 && drag_rect.h >= 4 {
+                    Some(drag_rect)
                 } else {
-                    self.mode = Mode::Hover;
-                    unsafe {
-                        ReleaseCapture();
+                    self.hovered.as_ref().map(|(r, _)| *r)
+                };
+                if let Some(rect) = rect {
+                    let rect = rect.intersect(&Rect::new(0, 0, self.shot.w, self.shot.h));
+                    if rect.w >= 4 && rect.h >= 4 {
+                        // 从全屏截图裁剪选区，进入编辑
+                        let base = self.shot.crop(rect.x, rect.y, rect.w, rect.h);
+                        self.mode = Mode::Editing(Edit {
+                            origin: (rect.x, rect.y),
+                            base,
+                            comp: None,
+                            comp_dirty: true,
+                            next_number: 1,
+                            ..Default::default()
+                        });
+                        self.hovered = None;
+                        self.toolbar_hover = None;
+                        self.toolbar.valid = false;
+                        self.draw_bar.valid = false;
+                        self.draw_hover = None;
+                        self.dialog_bg = None;
+                        unsafe {
+                            ReleaseCapture();
+                        }
+                        return None;
                     }
+                }
+                self.mode = Mode::Hover;
+                unsafe {
+                    ReleaseCapture();
                 }
                 None
             }
@@ -746,20 +890,10 @@ impl Session {
                                 edit.objects.remove(index);
                                 edit.selected = None;
                             }
-                            edit.tool = Tool::Pointer;
                             edit.comp_dirty = true;
                         }
                         ObjDrag::Freehand { index } => {
-                            if let Some(obj) = edit.objects.get(index) {
-                                let single = match &obj.kind {
-                                    AnnoKind::Highlighter { pts } | AnnoKind::Mosaic { pts } => {
-                                        pts.len() <= 1
-                                    }
-                                    _ => false,
-                                };
-                                let _ = single;
-                            }
-                            edit.tool = Tool::Pointer;
+                            let _ = index;
                             edit.comp_dirty = true;
                         }
                         ObjDrag::Move { .. } | ObjDrag::Resize { .. } => {
@@ -809,25 +943,50 @@ impl Session {
         None
     }
 
-    fn on_wheel(&mut self, delta: i32) -> bool {
+    fn on_wheel(&mut self, delta: i32) -> (bool, Option<Action>) {
         if self.dialog.is_some() {
-            return false;
+            return (false, None);
         }
-        let Mode::Editing(edit) = &mut self.mode else {
-            return false;
+        let long_region = match &self.mode {
+            Mode::Editing(edit) => edit.long.as_ref().map(|l| l.region),
+            _ => None,
         };
-        let Some(long) = &edit.long else {
-            return false;
-        };
-        if delta >= 0 {
-            return false;
+        if let Some((sx, sy, w, h)) = long_region {
+            if delta >= 0 {
+                return (false, None);
+            }
+            let cx = sx + w / 2;
+            let cy = sy + h / 2;
+            let notches = ((-delta) / 120).clamp(1, 8);
+            forward_wheel(cx, cy, -120 * notches);
+            return (true, None);
         }
-        let (sx, sy, w, h) = long.region;
-        let cx = sx + w / 2;
-        let cy = sy + h / 2;
-        let notches = ((-delta) / 120).clamp(1, 8);
-        forward_wheel(cx, cy, -120 * notches);
-        true
+        // 绘制设置栏上的滚轮调节：粗细 ±1、透明度 ±5。
+        if matches!(&self.mode, Mode::Editing(e) if e.text_edit.is_none()) {
+            if let Some(hit) = paint::draw_hit(&self.draw_bar, self.cursor.0, self.cursor.1) {
+                use paint::DrawHit as H;
+                let notches = ((delta.abs() / 120).max(1)).min(6);
+                let sign = if delta > 0 { 1 } else { -1 };
+                match hit {
+                    H::WidthDec | H::WidthInc | H::WidthInput => {
+                        let d = (sign * notches) as f32;
+                        let act = self.adjust_style_value(NumField::Width, |s| {
+                            s.width = (s.width + d).clamp(1.0, 60.0)
+                        });
+                        return (false, act);
+                    }
+                    H::OpacityDec | H::OpacityInc | H::OpacityInput => {
+                        let d = sign * notches * 5;
+                        let act = self.adjust_style_value(NumField::Opacity, |s| {
+                            s.opacity = (s.opacity as i32 + d).clamp(0, 100) as u32
+                        });
+                        return (false, act);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (false, None)
     }
 
     fn on_key_down(&mut self, vk: u32, lparam: isize) -> Option<Action> {
@@ -835,6 +994,15 @@ impl Session {
             return None;
         }
         let repeat = (lparam & (1 << 30)) != 0;
+        if self.num_edit.is_some() {
+            match vk {
+                0x0D | 0x1B => {
+                    self.pending_action = self.commit_num_edit(vk == 0x0D);
+                    return None;
+                }
+                _ => return None,
+            }
+        }
         // Shift：仅在选区阶段切换颜色模式
         if vk == 0x10 || vk == 0xA0 || vk == 0xA1 {
             if !repeat
@@ -849,6 +1017,7 @@ impl Session {
             match vk {
                 0x1B => {
                     self.dialog = None;
+                    self.dialog_bg = None;
                     return None;
                 }
                 0x0D => {
@@ -857,10 +1026,12 @@ impl Session {
                         Dialog::Video(_) => Some(Action::StartVideo),
                         Dialog::Qr { .. } => {
                             self.dialog = None;
+                            self.dialog_bg = None;
                             None
                         }
                         Dialog::Message { .. } => {
                             self.dialog = None;
+                            self.dialog_bg = None;
                             None
                         }
                     };
@@ -961,9 +1132,66 @@ impl Session {
         }
     }
 
+    fn commit_num_edit(&mut self, apply: bool) -> Option<Action> {
+        let ne = self.num_edit.take()?;
+        if !apply {
+            return None;
+        }
+        let val = ne.text.trim().parse::<f32>().unwrap_or(1.0);
+        self.apply_manual_value(ne.field, val)
+    }
+
     fn on_char(&mut self, code: u32) -> bool {
         if self.dialog.is_some() {
             return false;
+        }
+        if self.num_edit.is_some() {
+            let mut end: Option<bool> = None;
+            let mut changed = false;
+            if let Some(ne) = self.num_edit.as_mut() {
+                match code {
+                    8 => {
+                        if ne.fresh {
+                            ne.text.clear();
+                            ne.fresh = false;
+                        } else {
+                            ne.text.pop();
+                        }
+                        changed = true;
+                    }
+                    13 | 27 => {
+                        end = Some(code == 13);
+                    }
+                    c if (48..=57).contains(&c) => {
+                        let d = char::from_u32(c).unwrap_or('0');
+                        if ne.fresh {
+                            ne.text.clear();
+                            ne.fresh = false;
+                        }
+                        if ne.text.len() < 3 && !(ne.text == "0" && d != '0') {
+                            ne.text.push(d);
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(apply) = end {
+                self.pending_action = self.commit_num_edit(apply);
+                return true;
+            }
+            if changed {
+                let parsed = self
+                    .num_edit
+                    .as_ref()
+                    .map(|ne| (ne.field, ne.text.trim().parse::<f32>().unwrap_or(0.0)));
+                if let Some((field, val)) = parsed {
+                    if let Some(act) = self.apply_manual_value(field, val) {
+                        self.pending_action = Some(act);
+                    }
+                }
+            }
+            return true;
         }
         if (0xD800..=0xDBFF).contains(&code) {
             self.surrogate = Some(code as u16);
@@ -1030,6 +1258,7 @@ impl Session {
             }
             (_, DlgHit::Cancel) | (_, DlgHit::Ok) => {
                 self.dialog = None;
+                self.dialog_bg = None;
                 None
             }
             (Dialog::Qr { text, .. }, DlgHit::CopyText) => {
@@ -1106,6 +1335,7 @@ impl Session {
                 let fps = self.settings.gif_fps.clamp(5, 30);
                 let quality = self.settings.gif_quality;
                 self.dialog = Some(Dialog::Gif(GifDialog { fps, quality }));
+                self.dialog_bg = None;
                 None
             }
             TbAction::Video => {
@@ -1117,6 +1347,7 @@ impl Session {
                     show_toolbar: self.settings.show_video_toolbar,
                 };
                 self.dialog = Some(Dialog::Video(d));
+                self.dialog_bg = None;
                 None
             }
             TbAction::Qr => Some(Action::Qr),
@@ -1183,7 +1414,7 @@ pub(crate) fn finish_long(edit: &mut Edit) {
     edit.next_number = 1;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     Close,
     Confirm,
@@ -1194,6 +1425,13 @@ pub(crate) enum Action {
     Qr,
     ToggleColorMode,
     CopyColor,
+    SetDrawStyle {
+        tool_key: &'static str,
+        style: DrawStyle,
+    },
+    PickCustomColor {
+        tool_key: &'static str,
+    },
 }
 
 // ───────────────────────────── 刷新 / 光标 ─────────────────────────────
@@ -1453,6 +1691,8 @@ struct RecState {
     kind: RecKind,
     started_ms: u64,
     bar: HWND,
+    border: HWND,
+    border_w: i32,
     hotkey: bool,
 }
 
@@ -1469,15 +1709,195 @@ impl RecState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinCmd {
+    Copy,
+    SaveAs,
+    ResetSize,
+    Toolbar,
+    Topmost,
+    Close,
+}
+
+struct PinMenuItem {
+    cmd: Option<PinCmd>,
+    rect: Rect,
+}
+
+struct PinMenuState {
+    hwnd: HWND,
+    owner: HWND,
+    items: Vec<PinMenuItem>,
+    hover: Option<usize>,
+    toolbar_on: bool,
+    topmost_on: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PinDrag {
+    Creating(usize),
+    Freehand(usize),
+    Erase,
+}
+
 struct Pin {
     hwnd: HWND,
     image: ImageBuf,
     accent: u32,
     drag: Option<(i32, i32)>,
+    /// 图像在屏幕上的左上角坐标。
+    img_pos: (i32, i32),
+    scale: f32,
+    opacity: u8,
+    focused: bool,
+    topmost: bool,
+    border_w: i32,
+    show_toolbar: bool,
+    tool: Tool,
+    objects: Vec<Anno>,
+    comp: Option<ImageBuf>,
+    comp_dirty: bool,
+    drag_obj: Option<PinDrag>,
+    selected: Option<usize>,
+    text_edit: Option<usize>,
+    next_number: u32,
+    hover_tb: Option<usize>,
+}
+
+impl Pin {
+    fn ensure_comp(&mut self) {
+        if self.comp_dirty {
+            self.comp = if self.objects.is_empty() {
+                None
+            } else {
+                compose(&self.image, &self.objects).map(|d| d.to_image())
+            };
+            self.comp_dirty = false;
+        }
+    }
+
+    fn current(&mut self) -> ImageBuf {
+        self.ensure_comp();
+        self.comp.clone().unwrap_or_else(|| self.image.clone())
+    }
+}
+
+struct PinGeom {
+    win: Rect,
+    img_x: i32,
+    img_y: i32,
+    disp_w: i32,
+    disp_h: i32,
+    bw: i32,
+    tb_x: i32,
+    tb_y: i32,
+    tb_w: i32,
+}
+
+fn pin_disp(pin: &Pin) -> (i32, i32) {
+    let dw = ((pin.image.w as f32) * pin.scale).round().max(8.0) as i32;
+    let dh = ((pin.image.h as f32) * pin.scale).round().max(8.0) as i32;
+    (dw, dh)
+}
+
+fn pin_geometry(pin: &Pin) -> PinGeom {
+    let bw = if pin.focused { pin.border_w.max(1) } else { 0 };
+    let (dw, dh) = pin_disp(pin);
+    let bar_w = PIN_TOOLBAR_BAR_W;
+    let need_w = dw + 2 * bw;
+    let win_w = if pin.show_toolbar {
+        need_w.max(bar_w + 2 * bw)
+    } else {
+        need_w
+    }
+    .max(20);
+    let img_x = (win_w - dw) / 2;
+    let img_y = bw;
+    let mut win_h = 2 * bw + dh;
+    let mut tb_x = 0;
+    let mut tb_y = 0;
+    if pin.show_toolbar {
+        tb_x = (win_w - bar_w) / 2;
+        tb_y = bw + dh + 8;
+        win_h += 8 + PIN_TOOLBAR_H + 4;
+    }
+    PinGeom {
+        win: Rect::new(pin.img_pos.0 - bw, pin.img_pos.1 - bw, win_w, win_h),
+        img_x,
+        img_y,
+        disp_w: dw,
+        disp_h: dh,
+        bw,
+        tb_x,
+        tb_y,
+        tb_w: bar_w,
+    }
+}
+
+fn pin_sync_window(pin: &Pin) {
+    let g = pin_geometry(pin);
+    unsafe {
+        SetWindowPos(
+            pin.hwnd,
+            if pin.topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            },
+            g.win.x,
+            g.win.y,
+            g.win.w,
+            g.win.h,
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn pin_toolbar_actions() -> Vec<(TbAction, Icon, &'static str)> {
+    TOOLBAR_ACTIONS
+        .iter()
+        .filter(|(a, _, _)| {
+            !matches!(
+                a,
+                TbAction::Pin | TbAction::Gif | TbAction::Video | TbAction::LongShot
+            )
+        })
+        .copied()
+        .collect()
+}
+
+fn pin_toolbar_layout(pin: &Pin, g: &PinGeom) -> Option<(Rect, Vec<Rect>)> {
+    if !pin.show_toolbar {
+        return None;
+    }
+    let bar = Rect::new(g.tb_x, g.tb_y, g.tb_w, PIN_TOOLBAR_H);
+    let actions = pin_toolbar_actions();
+    let n = actions.len() as i32;
+    let inner_w = n * 34 + (n - 1) * 2;
+    let start = bar.x + (bar.w - inner_w) / 2;
+    let items = (0..n)
+        .map(|i| Rect::new(start + i * 36, bar.y + (PIN_TOOLBAR_H - 34) / 2, 34, 34))
+        .collect();
+    Some((bar, items))
+}
+
+fn pin_cmd_meta(cmd: PinCmd, m: &PinMenuState) -> (&'static str, &'static str, Option<bool>) {
+    match cmd {
+        PinCmd::Copy => ("复制", "Ctrl+C", None),
+        PinCmd::SaveAs => ("另存为", "", None),
+        PinCmd::ResetSize => ("重置大小", "", None),
+        PinCmd::Toolbar => ("工具栏", "Space", Some(m.toolbar_on)),
+        PinCmd::Topmost => ("置顶显示", "", Some(m.topmost_on)),
+        PinCmd::Close => ("关闭", "ESC", None),
+    }
 }
 
 enum PendingKind {
-    Png(ImageBuf),
+    Image {
+        img: ImageBuf,
+        format: SaveFormat,
+        quality: u32,
+    },
     Gif(Vec<u8>),
     Video(PathBuf),
 }
@@ -1492,6 +1912,7 @@ pub(crate) struct Engine {
     overlay: HWND,
     session: Option<Session>,
     pins: Vec<Pin>,
+    pin_menu: Option<PinMenuState>,
     rec: Option<RecState>,
     pending: Option<PendingSave>,
     accent: u32,
@@ -1507,6 +1928,7 @@ impl Engine {
             overlay: ptr::null_mut(),
             session: None,
             pins: Vec::new(),
+            pin_menu: None,
             rec: None,
             pending: None,
             accent,
@@ -1541,17 +1963,20 @@ impl Engine {
         let Some(shot_dib) = Dib::from_image(&shot) else {
             return;
         };
-        // 暗化副本（背景遮罩）
-        let mut dim = shot.clone();
-        for p in dim.px.iter_mut() {
-            let r = ((*p >> 16) & 0xff) * 42 / 100;
-            let g = ((*p >> 8) & 0xff) * 42 / 100;
-            let b = (*p & 0xff) * 42 / 100;
-            *p = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-        }
-        let Some(dim_dib) = Dib::from_image(&dim) else {
+        // 暗化副本（背景遮罩 80% 不透明度 → 保留 20% 像素亮度），直接在 DIB 上处理避免额外拷贝
+        let Some(mut dim_dib) = Dib::from_image(&shot) else {
             return;
         };
+        {
+            let px = dim_dib.px_mut();
+            for p in px.iter_mut() {
+                let r = ((*p >> 16) & 0xff) * 20 / 100;
+                let g = ((*p >> 8) & 0xff) * 20 / 100;
+                let b = (*p & 0xff) * 20 / 100;
+                *p = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        dim_dib.flush();
         let Some(back) = Dib::new(screen.w, screen.h) else {
             return;
         };
@@ -1580,6 +2005,11 @@ impl Engine {
             copy_flash_until: 0,
             toolbar: ToolbarLayout::default(),
             toolbar_hover: None,
+            draw_bar: paint::DrawBarLayout::default(),
+            draw_hover: None,
+            num_edit: None,
+            dialog_bg: None,
+            pending_action: None,
             long_finish: Rect::default(),
             long_cancel: Rect::default(),
             picking: false,
@@ -1698,6 +2128,17 @@ impl Engine {
         if !self.overlay.is_null() {
             invalidate(self.overlay);
         }
+        let bw = settings.border_width.clamp(1, 8) as i32;
+        for pin in self.pins.iter_mut() {
+            pin.accent = self.accent;
+            if pin.border_w != bw {
+                pin.border_w = bw;
+                if pin.focused {
+                    pin_sync_window(pin);
+                }
+            }
+            invalidate(pin.hwnd);
+        }
     }
 
     // ── 消息处理 ──
@@ -1729,6 +2170,29 @@ impl Engine {
                 if !boxed.is_null() {
                     let res = unsafe { *Box::from_raw(boxed) };
                     self.on_folder_result(res);
+                }
+                0
+            }
+            WM_APP_PIN_FOLDER_DONE => {
+                let pin_hwnd = wp as HWND;
+                let boxed = lp as *mut Option<String>;
+                if !boxed.is_null() {
+                    let res = unsafe { *Box::from_raw(boxed) };
+                    if let Some(dir) = res {
+                        let settings = self.shared.settings();
+                        let mut dir = PathBuf::from(dir);
+                        let _ = std::fs::create_dir_all(&dir);
+                        if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                            let img = pin.current();
+                            let ext = settings.save_format.ext();
+                            dir.push(format!("{}.{ext}", timestamp_name()));
+                            match img.save_image(&dir, settings.save_format, settings.save_quality)
+                            {
+                                Ok(()) => crate::engine_log(format!("pin saved {}", dir.display())),
+                                Err(e) => crate::engine_log(format!("pin save failed: {e}")),
+                            }
+                        }
+                    }
                 }
                 0
             }
@@ -1882,17 +2346,28 @@ impl Engine {
                 invalidate(hwnd);
                 0
             }
+            WM_RBUTTONDOWN => {
+                // 进入截图状态后按右键直接退出
+                self.handle_action(Action::Close);
+                0
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wp >> 16) & 0xffff) as i16 as i32;
-                let schedule = if let Some(s) = self.session.as_mut() {
+                let (schedule, act) = if let Some(s) = self.session.as_mut() {
                     s.on_wheel(delta)
                 } else {
-                    false
+                    (false, None)
                 };
                 if schedule {
                     unsafe {
                         SetTimer(self.ctrl, T_LONG, 220, None);
                     }
+                }
+                if act.is_some() {
+                    invalidate(hwnd);
+                }
+                if let Some(a) = act {
+                    self.handle_action(a);
                 }
                 0
             }
@@ -1911,29 +2386,39 @@ impl Engine {
             }
             WM_CHAR => {
                 let code = wp as u32;
+                let mut act: Option<Action> = None;
                 if let Some(s) = self.session.as_mut() {
-                    match code {
-                        13 => s.commit_text_edit(true),
-                        8 => {
-                            if let Some(edit) = s.editing_mut() {
-                                if edit.text_edit.is_some() {
-                                    let idx = edit.text_edit;
-                                    if let Some(obj) = idx.and_then(|i| edit.objects.get_mut(i)) {
-                                        if let AnnoKind::Text { text, .. } = &mut obj.kind {
-                                            text.pop();
+                    if s.num_edit.is_some() {
+                        s.on_char(code);
+                        act = s.pending_action.take();
+                    } else {
+                        match code {
+                            13 => s.commit_text_edit(true),
+                            8 => {
+                                if let Some(edit) = s.editing_mut() {
+                                    if edit.text_edit.is_some() {
+                                        let idx = edit.text_edit;
+                                        if let Some(obj) = idx.and_then(|i| edit.objects.get_mut(i))
+                                        {
+                                            if let AnnoKind::Text { text, .. } = &mut obj.kind {
+                                                text.pop();
+                                            }
                                         }
+                                        edit.comp_dirty = true;
                                     }
-                                    edit.comp_dirty = true;
                                 }
                             }
+                            c if c >= 32 => {
+                                let _ = s.on_char(c);
+                            }
+                            _ => {}
                         }
-                        c if c >= 32 => {
-                            let _ = s.on_char(c);
-                        }
-                        _ => {}
                     }
                 }
                 invalidate(hwnd);
+                if let Some(a) = act {
+                    self.handle_action(a);
+                }
                 0
             }
             WM_HOTKEY => {
@@ -1949,6 +2434,10 @@ impl Engine {
     }
 
     fn paint_overlay(&mut self, hwnd: HWND) {
+        // 绘制过程中产生的持久化动作（如绘制样式变更）在绘制前统一落盘并生效
+        if let Some(act) = self.session.as_mut().and_then(|s| s.pending_action.take()) {
+            self.handle_action(act);
+        }
         let Some(session) = self.session.as_mut() else {
             unsafe {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -1987,7 +2476,38 @@ impl Engine {
             Action::Download => self.do_download(),
             Action::Qr => self.do_qr(),
             Action::ToggleColorMode => self.toggle_color_mode(),
-            Action::CopyColor => self.copy_color(),
+            Action::CopyColor => {
+                // 复制颜色后退出截图状态
+                self.copy_color();
+                self.close_overlay();
+            }
+            Action::SetDrawStyle { tool_key, style } => {
+                let mut settings = self.shared.settings();
+                settings.set_draw_style(tool_key, style, self.accent);
+                self.shared.update_settings(settings.clone());
+                if let Some(s) = self.session.as_mut() {
+                    s.settings = settings;
+                }
+                invalidate(self.overlay);
+            }
+            Action::PickCustomColor { tool_key } => {
+                let initial = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.settings.draw_style(tool_key, s.accent).color)
+                    .unwrap_or(self.accent & 0x00ff_ffff);
+                if let Some(color) = crate::gdi::choose_color(self.overlay, initial) {
+                    let mut settings = self.shared.settings();
+                    let mut style = settings.draw_style(tool_key, self.accent);
+                    style.color = color;
+                    settings.set_draw_style(tool_key, style, self.accent);
+                    self.shared.update_settings(settings.clone());
+                    if let Some(s) = self.session.as_mut() {
+                        s.settings = settings;
+                    }
+                }
+                invalidate(self.overlay);
+            }
         }
     }
 
@@ -2054,23 +2574,46 @@ impl Engine {
     }
 
     fn create_pin(&mut self, image: ImageBuf, x: i32, y: i32) -> bool {
-        let w = image.w + PIN_BORDER * 2;
-        let h = image.h + PIN_BORDER * 2;
-        if w <= 0 || h <= 0 || w > 16000 || h > 16000 {
+        if image.w <= 0 || image.h <= 0 || image.w > 12000 || image.h > 12000 {
             return false;
         }
+        let settings = self.shared.settings();
+        let border_w = settings.border_width.clamp(1, 8) as i32;
+        let mut pin = Pin {
+            hwnd: ptr::null_mut(),
+            image,
+            accent: self.accent,
+            drag: None,
+            img_pos: (x, y),
+            scale: 1.0,
+            opacity: 255,
+            focused: false,
+            topmost: true,
+            border_w,
+            show_toolbar: false,
+            tool: Tool::Pointer,
+            objects: Vec::new(),
+            comp: None,
+            comp_dirty: false,
+            drag_obj: None,
+            selected: None,
+            text_edit: None,
+            next_number: 1,
+            hover_tb: None,
+        };
+        let g = pin_geometry(&pin);
         let class = wide(PIN_CLASS);
         let title = wide("WanxTools Pin");
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 class.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP,
-                x - PIN_BORDER,
-                y - PIN_BORDER,
-                w,
-                h,
+                g.win.x,
+                g.win.y,
+                g.win.w,
+                g.win.h,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 GetModuleHandleW(ptr::null()),
@@ -2080,101 +2623,834 @@ impl Engine {
         if hwnd.is_null() {
             return false;
         }
+        pin.hwnd = hwnd;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.self_ptr());
+            SetLayeredWindowAttributes(hwnd, 0, pin.opacity, LWA_ALPHA);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                g.win.x,
+                g.win.y,
+                g.win.w,
+                g.win.h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+        }
+        self.pins.push(pin);
+        true
+    }
+
+    fn pin_index(&self, hwnd: HWND) -> Option<usize> {
+        self.pins.iter().position(|p| p.hwnd == hwnd)
+    }
+
+    fn close_pin_menu(&mut self) {
+        if let Some(m) = self.pin_menu.take() {
+            if !m.hwnd.is_null() {
+                unsafe {
+                    DestroyWindow(m.hwnd);
+                }
+            }
+        }
+    }
+
+    fn open_pin_menu(&mut self, pin_hwnd: HWND, screen_pt: (i32, i32)) {
+        self.close_pin_menu();
+        let (toolbar_on, topmost_on) = match self.pins.iter().find(|p| p.hwnd == pin_hwnd) {
+            Some(p) => (p.show_toolbar, p.topmost),
+            None => return,
+        };
+        let defs = [
+            PinCmd::Copy,
+            PinCmd::SaveAs,
+            PinCmd::ResetSize,
+            PinCmd::Toolbar,
+            PinCmd::Topmost,
+            PinCmd::Close,
+        ];
+        let mut items: Vec<PinMenuItem> = Vec::new();
+        let mut y = PIN_MENU_PAD;
+        for (i, cmd) in defs.iter().enumerate() {
+            items.push(PinMenuItem {
+                cmd: Some(*cmd),
+                rect: Rect::new(
+                    PIN_MENU_PAD,
+                    y,
+                    PIN_MENU_W - PIN_MENU_PAD * 2,
+                    PIN_MENU_ITEM_H,
+                ),
+            });
+            y += PIN_MENU_ITEM_H;
+            if i == 4 {
+                items.push(PinMenuItem {
+                    cmd: None,
+                    rect: Rect::new(PIN_MENU_PAD, y + 4, PIN_MENU_W - PIN_MENU_PAD * 2, 1),
+                });
+                y += PIN_MENU_SEP_H;
+            }
+        }
+        let h = y + PIN_MENU_PAD;
+        let mon = crate::gdi::monitor_rect_at(screen_pt.0, screen_pt.1);
+        let mut x = screen_pt.0;
+        let mut yy = screen_pt.1;
+        if x + PIN_MENU_W > mon.right() - 4 {
+            x = (mon.right() - 4 - PIN_MENU_W).max(mon.x + 4);
+        }
+        if x < mon.x + 4 {
+            x = mon.x + 4;
+        }
+        if yy + h > mon.bottom() - 4 {
+            yy = (mon.bottom() - 4 - h).max(mon.y + 4);
+        }
+        if yy < mon.y + 4 {
+            yy = mon.y + 4;
+        }
+        let class = wide(PINMENU_CLASS);
+        let title = wide("WanxTools Pin Menu");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                x,
+                yy,
+                PIN_MENU_W,
+                h,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return;
+        }
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.self_ptr());
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                x,
+                yy,
+                PIN_MENU_W,
+                h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
         }
-        self.pins.push(Pin {
+        self.pin_menu = Some(PinMenuState {
             hwnd,
-            image,
-            accent: self.accent,
-            drag: None,
+            owner: pin_hwnd,
+            items,
+            hover: None,
+            toolbar_on,
+            topmost_on,
         });
-        true
     }
 
-    fn on_pin_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        match msg {
-            WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE
-            WM_ERASEBKGND => 1,
-            WM_PAINT => {
-                self.paint_pin(hwnd);
-                0
-            }
-            WM_LBUTTONDOWN => {
-                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
-                    let mut pt = POINT { x: 0, y: 0 };
-                    unsafe {
-                        GetCursorPos(&mut pt);
-                    }
-                    let mut rc: RECT = unsafe { std::mem::zeroed() };
-                    unsafe {
-                        GetWindowRect(hwnd, &mut rc);
-                    }
-                    pin.drag = Some((pt.x - rc.left, pt.y - rc.top));
-                    unsafe {
-                        SetCapture(hwnd);
+    fn pin_command(&mut self, pin_hwnd: HWND, cmd: PinCmd) {
+        match cmd {
+            PinCmd::Copy => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    let img = pin.current();
+                    if img.copy_to_clipboard() {
+                        crate::engine_log(format!("pin copied {}x{} to clipboard", img.w, img.h));
                     }
                 }
+            }
+            PinCmd::SaveAs => {
+                let ctrl = self.ctrl as isize;
+                let target = pin_hwnd as isize;
+                std::thread::spawn(move || {
+                    let res = picker::pick_folder(ptr::null_mut());
+                    let boxed = Box::into_raw(Box::new(res));
+                    unsafe {
+                        PostMessageW(
+                            ctrl as HWND,
+                            WM_APP_PIN_FOLDER_DONE,
+                            target as WPARAM,
+                            boxed as isize,
+                        );
+                    }
+                });
+            }
+            PinCmd::ResetSize => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    let g = pin_geometry(pin);
+                    let cx = pin.img_pos.0 + g.disp_w / 2;
+                    let cy = pin.img_pos.1 + g.disp_h / 2;
+                    pin.scale = 1.0;
+                    let (dw, dh) = pin_disp(pin);
+                    pin.img_pos = (cx - dw / 2, cy - dh / 2);
+                    pin_sync_window(pin);
+                    invalidate(pin.hwnd);
+                }
+            }
+            PinCmd::Toolbar => self.pin_toggle_toolbar(pin_hwnd),
+            PinCmd::Topmost => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.topmost = !pin.topmost;
+                    pin_sync_window(pin);
+                }
+            }
+            PinCmd::Close => unsafe {
+                DestroyWindow(pin_hwnd);
+            },
+        }
+    }
+
+    fn pin_toggle_toolbar(&mut self, pin_hwnd: HWND) {
+        if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+            pin.show_toolbar = !pin.show_toolbar;
+            pin_sync_window(pin);
+            invalidate(pin.hwnd);
+        }
+    }
+
+    fn pin_commit_text(&mut self, hwnd: HWND, commit: bool) {
+        let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) else {
+            return;
+        };
+        let Some(oi) = pin.text_edit.take() else {
+            return;
+        };
+        let keep = commit
+            && match pin.objects.get(oi).map(|o| &o.kind) {
+                Some(AnnoKind::Text { text, .. }) => !text.trim().is_empty(),
+                _ => true,
+            };
+        if !keep {
+            if oi < pin.objects.len() {
+                pin.objects.remove(oi);
+            }
+            if pin.selected == Some(oi) {
+                pin.selected = None;
+            }
+        }
+        pin.comp_dirty = true;
+        invalidate(hwnd);
+    }
+
+    fn pin_lbutton_down(&mut self, hwnd: HWND, x: i32, y: i32) {
+        let Some(idx) = self.pin_index(hwnd) else {
+            return;
+        };
+        // 1) 工具栏命中
+        let tb_action = {
+            let pin = &self.pins[idx];
+            let g = pin_geometry(pin);
+            if let Some((_, items)) = pin_toolbar_layout(pin, &g) {
+                let actions = pin_toolbar_actions();
+                items
+                    .iter()
+                    .position(|r| r.contains(x, y))
+                    .map(|i| actions[i].0)
+            } else {
+                None
+            }
+        };
+        if let Some(act) = tb_action {
+            self.pin_toolbar_click(hwnd, act);
+            return;
+        }
+        self.pin_commit_text(hwnd, true);
+        let Some(idx) = self.pin_index(hwnd) else {
+            return;
+        };
+        let g = pin_geometry(&self.pins[idx]);
+        let ix = x - g.img_x;
+        let iy = y - g.img_y;
+        let in_img = ix >= 0 && iy >= 0 && ix < g.disp_w && iy < g.disp_h;
+        let tool = self.pins[idx].tool;
+        if !in_img || tool == Tool::Pointer {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+            }
+            let pin = &mut self.pins[idx];
+            pin.drag = Some((pt.x - pin.img_pos.0, pt.y - pin.img_pos.1));
+            unsafe {
+                SetCapture(hwnd);
+            }
+            return;
+        }
+        let settings = self.shared.settings();
+        let accent = self.accent;
+        let px = ((ix as f32) / self.pins[idx].scale).round() as i32;
+        let py = ((iy as f32) / self.pins[idx].scale).round() as i32;
+        let pin = &mut self.pins[idx];
+        match tool {
+            Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
+                let key = tool.key().unwrap_or("rect");
+                let st = settings.draw_style(key, accent);
+                let kind = match tool {
+                    Tool::Rect => AnnoKind::Rect {
+                        p0: (px, py),
+                        p1: (px, py),
+                    },
+                    Tool::Ellipse => AnnoKind::Ellipse {
+                        p0: (px, py),
+                        p1: (px, py),
+                    },
+                    Tool::Line => AnnoKind::Line {
+                        p0: (px, py),
+                        p1: (px, py),
+                    },
+                    _ => AnnoKind::Arrow {
+                        p0: (px, py),
+                        p1: (px, py),
+                    },
+                };
+                pin.objects.push(Anno::with_style(kind, &st, accent));
+                let oi = pin.objects.len() - 1;
+                pin.drag_obj = Some(PinDrag::Creating(oi));
+                pin.selected = Some(oi);
+                pin.comp_dirty = true;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
+            Tool::Highlighter | Tool::Mosaic => {
+                let key = if tool == Tool::Highlighter {
+                    "highlighter"
+                } else {
+                    "mosaic"
+                };
+                let mut st = settings.draw_style(key, accent);
+                if tool == Tool::Mosaic {
+                    st.width = crate::annot::MOSAIC_WIDTH;
+                }
+                let pts = vec![(px, py)];
+                let kind = if tool == Tool::Highlighter {
+                    AnnoKind::Highlighter { pts }
+                } else {
+                    AnnoKind::Mosaic { pts }
+                };
+                pin.objects.push(Anno::with_style(kind, &st, accent));
+                let oi = pin.objects.len() - 1;
+                pin.drag_obj = Some(PinDrag::Freehand(oi));
+                pin.selected = Some(oi);
+                pin.comp_dirty = true;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
+            Tool::Text => {
+                let st = settings.draw_style("text", accent);
+                pin.objects.push(Anno::with_style(
+                    AnnoKind::Text {
+                        pos: (px, py),
+                        text: String::new(),
+                        size: TEXT_SIZE,
+                    },
+                    &st,
+                    accent,
+                ));
+                let oi = pin.objects.len() - 1;
+                pin.text_edit = Some(oi);
+                pin.selected = Some(oi);
+                pin.comp_dirty = true;
+            }
+            Tool::Number => {
+                let st = settings.draw_style("number", accent);
+                let n = pin.next_number.max(1);
+                pin.next_number = n + 1;
+                pin.objects.push(Anno::with_style(
+                    AnnoKind::Number { pos: (px, py), n },
+                    &st,
+                    accent,
+                ));
+                let oi = pin.objects.len() - 1;
+                pin.selected = Some(oi);
+                pin.comp_dirty = true;
+            }
+            Tool::Eraser => {
+                let mut hit = None;
+                for (i, obj) in pin.objects.iter().enumerate().rev() {
+                    if obj.hit(px, py, 6) {
+                        hit = Some(i);
+                        break;
+                    }
+                }
+                if let Some(i) = hit {
+                    pin.objects.remove(i);
+                    pin.selected = None;
+                }
+                pin.drag_obj = Some(PinDrag::Erase);
+                pin.comp_dirty = true;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+            }
+            Tool::Pointer => {}
+        }
+        invalidate(hwnd);
+    }
+
+    fn pin_mouse_move(&mut self, hwnd: HWND, x: i32, y: i32) {
+        let Some(idx) = self.pin_index(hwnd) else {
+            return;
+        };
+        if let Some((ox, oy)) = self.pins[idx].drag {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+            }
+            let pin = &mut self.pins[idx];
+            pin.img_pos = (pt.x - ox, pt.y - oy);
+            pin_sync_window(pin);
+            return;
+        }
+        let pin = &mut self.pins[idx];
+        let g = pin_geometry(pin);
+        let hov = pin_toolbar_layout(pin, &g)
+            .and_then(|(_, items)| items.iter().position(|r| r.contains(x, y)));
+        if hov != pin.hover_tb {
+            pin.hover_tb = hov;
+            invalidate(hwnd);
+        }
+        let Some(drag) = pin.drag_obj else {
+            return;
+        };
+        let ix = x - g.img_x;
+        let iy = y - g.img_y;
+        let px = (ix as f32 / pin.scale).round() as i32;
+        let py = (iy as f32 / pin.scale).round() as i32;
+        let mut changed = false;
+        match drag {
+            PinDrag::Creating(oi) => {
+                if let Some(obj) = pin.objects.get_mut(oi) {
+                    match &mut obj.kind {
+                        AnnoKind::Rect { p1, .. }
+                        | AnnoKind::Ellipse { p1, .. }
+                        | AnnoKind::Line { p1, .. }
+                        | AnnoKind::Arrow { p1, .. } => {
+                            *p1 = (px, py);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            PinDrag::Freehand(oi) => {
+                if let Some(obj) = pin.objects.get_mut(oi) {
+                    let pts = match &mut obj.kind {
+                        AnnoKind::Highlighter { pts } => Some(pts),
+                        AnnoKind::Mosaic { pts } => Some(pts),
+                        _ => None,
+                    };
+                    if let Some(pts) = pts {
+                        let far = pts
+                            .last()
+                            .map(|&(lx, ly)| (lx - px).abs().max((ly - py).abs()) >= 2)
+                            .unwrap_or(true);
+                        if far {
+                            pts.push((px, py));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            PinDrag::Erase => {
+                let mut hit = None;
+                for (i, obj) in pin.objects.iter().enumerate().rev() {
+                    if obj.hit(px, py, 6) {
+                        hit = Some(i);
+                        break;
+                    }
+                }
+                if let Some(i) = hit {
+                    pin.objects.remove(i);
+                    pin.selected = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            pin.comp_dirty = true;
+            invalidate(hwnd);
+        }
+    }
+
+    fn pin_wheel(&mut self, hwnd: HWND, delta: i32) {
+        let ctrl = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut pt);
+        }
+        let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) else {
+            return;
+        };
+        if ctrl {
+            // Ctrl + 滚轮：调整钉图透明度（20%–100%）
+            let cur = (pin.opacity as i32 * 100 + 127) / 255;
+            let step = if delta > 0 { 10 } else { -10 };
+            let pct = (cur + step).clamp(20, 100);
+            let next = (pct * 255 / 100) as u8;
+            if next != pin.opacity {
+                pin.opacity = next;
+                unsafe {
+                    SetLayeredWindowAttributes(hwnd, 0, next, LWA_ALPHA);
+                }
+            }
+            return;
+        }
+        // 滚轮：以光标为中心缩放钉图
+        let old_scale = pin.scale;
+        let notches = ((delta.abs() / 120).max(1)).min(6);
+        let factor = 1.1f32.powi(notches);
+        let new_scale = if delta > 0 {
+            (old_scale * factor).min(8.0)
+        } else {
+            (old_scale / factor).max(0.1)
+        };
+        if (new_scale - old_scale).abs() < 1e-4 {
+            return;
+        }
+        let rel_x = (pt.x as f32 - pin.img_pos.0 as f32) / (pin.image.w as f32 * old_scale);
+        let rel_y = (pt.y as f32 - pin.img_pos.1 as f32) / (pin.image.h as f32 * old_scale);
+        pin.scale = new_scale;
+        let (dw, dh) = pin_disp(pin);
+        let nx = pt.x - (rel_x * dw as f32).round() as i32;
+        let ny = pt.y - (rel_y * dh as f32).round() as i32;
+        pin.img_pos = (nx, ny);
+        pin_sync_window(pin);
+        invalidate(hwnd);
+    }
+
+    fn pin_on_char(&mut self, hwnd: HWND, code: u32) -> bool {
+        let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) else {
+            return false;
+        };
+        let Some(oi) = pin.text_edit else {
+            return false;
+        };
+        let Some(obj) = pin.objects.get_mut(oi) else {
+            return false;
+        };
+        let mut changed = false;
+        if let AnnoKind::Text { text, .. } = &mut obj.kind {
+            match code {
+                8 => {
+                    text.pop();
+                    changed = true;
+                }
+                13 | 27 => {}
+                c if c < 32 => {}
+                c => {
+                    if let Some(ch) = char::from_u32(c) {
+                        text.push(ch);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            pin.comp_dirty = true;
+        }
+        changed
+    }
+
+    fn pin_toolbar_click(&mut self, hwnd: HWND, act: TbAction) {
+        match act {
+            TbAction::Tool(t) => {
+                self.pin_commit_text(hwnd, true);
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    pin.tool = if pin.tool == t { Tool::Pointer } else { t };
+                    pin.selected = None;
+                    pin.drag_obj = None;
+                    invalidate(hwnd);
+                }
+            }
+            TbAction::Confirm => self.pin_command(hwnd, PinCmd::Copy),
+            TbAction::Download => self.pin_command(hwnd, PinCmd::SaveAs),
+            TbAction::Close => unsafe {
+                DestroyWindow(hwnd);
+            },
+            TbAction::Qr => {
+                let img = match self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    Some(p) => p.current(),
+                    None => return,
+                };
+                if let Some(text) = crate::qr::decode(&img) {
+                    if copy_text_to_clipboard(&text) {
+                        crate::engine_log("pin qr text copied".to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_pin_menu_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let _ = wp;
+        match msg {
+            WM_MOUSEACTIVATE => 3,
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                self.paint_pin_menu(hwnd);
                 0
             }
             WM_MOUSEMOVE => {
-                if let Some(pin) = self.pins.iter().find(|p| p.hwnd == hwnd) {
-                    if let Some((ox, oy)) = pin.drag {
-                        let mut pt = POINT { x: 0, y: 0 };
-                        unsafe {
-                            GetCursorPos(&mut pt);
-                            SetWindowPos(
-                                hwnd,
-                                ptr::null_mut(),
-                                pt.x - ox,
-                                pt.y - oy,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
+                let (x, y) = (lxor(lp), lyor(lp));
+                if let Some(m) = self.pin_menu.as_mut() {
+                    if m.hwnd == hwnd {
+                        let hov = m
+                            .items
+                            .iter()
+                            .position(|it| it.cmd.is_some() && it.rect.contains(x, y));
+                        if hov != m.hover {
+                            m.hover = hov;
+                            invalidate(hwnd);
                         }
                     }
                 }
                 0
             }
             WM_LBUTTONUP => {
-                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
-                    pin.drag = None;
+                let (x, y) = (lxor(lp), lyor(lp));
+                let mut cmd = None;
+                let mut owner = ptr::null_mut();
+                if let Some(m) = self.pin_menu.as_ref() {
+                    if m.hwnd == hwnd {
+                        owner = m.owner;
+                        cmd = m
+                            .items
+                            .iter()
+                            .find(|it| it.cmd.is_some() && it.rect.contains(x, y))
+                            .and_then(|it| it.cmd);
+                    }
                 }
-                unsafe {
-                    ReleaseCapture();
-                }
-                0
-            }
-            WM_LBUTTONDBLCLK => {
-                unsafe {
-                    DestroyWindow(hwnd);
+                self.close_pin_menu();
+                if let Some(cmd) = cmd {
+                    if !owner.is_null() {
+                        self.pin_command(owner, cmd);
+                    }
                 }
                 0
             }
             WM_RBUTTONUP => {
-                self.pin_menu(hwnd);
+                self.close_pin_menu();
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
+    fn paint_pin_menu(&self, hwnd: HWND) {
+        let Some(m) = self.pin_menu.as_ref() else {
+            return;
+        };
+        if m.hwnd != hwnd {
+            return;
+        }
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let bounds = Rect::from_ltrb(0, 0, rc.right, rc.bottom);
+            let accent = self.accent | 0xFF00_0000;
+            crate::gdi::round_rect(
+                hdc,
+                bounds,
+                10,
+                Some(rgb(0x161C28)),
+                Some((rgb(0x2F3C54), 1)),
+            );
+            for (i, item) in m.items.iter().enumerate() {
+                match item.cmd {
+                    None => {
+                        crate::gdi::fill_rect(hdc, item.rect, rgb(0x2A3549));
+                    }
+                    Some(cmd) => {
+                        let (label, key, check) = pin_cmd_meta(cmd, m);
+                        let r = item.rect;
+                        if m.hover == Some(i) {
+                            crate::gdi::round_rect(
+                                hdc,
+                                Rect::new(r.x + 2, r.y, r.w - 4, r.h),
+                                6,
+                                Some(crate::gdi::mix(rgb(0x161C28), accent, 0.24)),
+                                None,
+                            );
+                        }
+                        if let Some(on) = check {
+                            let cx = Rect::new(r.x + 12, r.y + (r.h - 16) / 2, 16, 16);
+                            if on {
+                                crate::gdi::round_rect(hdc, cx, 4, Some(accent), None);
+                                crate::gdi::draw_line(
+                                    hdc,
+                                    cx.x + 3,
+                                    cx.y + 8,
+                                    cx.x + 7,
+                                    cx.y + 12,
+                                    2,
+                                    rgb(0x0B0E14),
+                                );
+                                crate::gdi::draw_line(
+                                    hdc,
+                                    cx.x + 7,
+                                    cx.y + 12,
+                                    cx.x + 13,
+                                    cx.y + 4,
+                                    2,
+                                    rgb(0x0B0E14),
+                                );
+                            } else {
+                                crate::gdi::round_rect(
+                                    hdc,
+                                    cx,
+                                    4,
+                                    Some(rgb(0x1D2534)),
+                                    Some((rgb(0x4A5A78), 1)),
+                                );
+                            }
+                        }
+                        let tx = r.x + if check.is_some() { 36 } else { 12 };
+                        let ty = r.y + (r.h - 17) / 2;
+                        crate::gdi::text_at(hdc, tx, ty, label, 13, rgb(0xE8EBF2), 500);
+                        if !key.is_empty() {
+                            let (kw, _) = crate::gdi::measure_text(hdc, key, 11, 500);
+                            crate::gdi::text_at(
+                                hdc,
+                                r.right() - 12 - kw,
+                                ty + 2,
+                                key,
+                                11,
+                                rgb(0x8E9BB3),
+                                500,
+                            );
+                        }
+                    }
+                }
+            }
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    fn on_pin_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_ACTIVATE as LRESULT,
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                self.paint_pin(hwnd);
+                0
+            }
+            WM_SETFOCUS => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    if !pin.focused {
+                        pin.focused = true;
+                        pin_sync_window(pin);
+                        invalidate(hwnd);
+                    }
+                }
+                0
+            }
+            WM_KILLFOCUS => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    if pin.focused {
+                        pin.focused = false;
+                        pin.drag = None;
+                        pin.drag_obj = None;
+                        pin_sync_window(pin);
+                        invalidate(hwnd);
+                    }
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = (lxor(lp), lyor(lp));
+                self.close_pin_menu();
+                self.pin_lbutton_down(hwnd, x, y);
+                0
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = (lxor(lp), lyor(lp));
+                self.pin_mouse_move(hwnd, x, y);
+                0
+            }
+            WM_LBUTTONUP => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    pin.drag = None;
+                    if pin.drag_obj.take().is_some() {
+                        pin.comp_dirty = true;
+                    }
+                }
+                unsafe {
+                    ReleaseCapture();
+                }
+                invalidate(hwnd);
+                0
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp >> 16) & 0xffff) as i16 as i32;
+                self.pin_wheel(hwnd, delta);
+                0
+            }
+            WM_KEYDOWN => {
+                let vk = wp as u32;
+                let editing_text = self
+                    .pins
+                    .iter()
+                    .any(|p| p.hwnd == hwnd && p.text_edit.is_some());
+                if editing_text {
+                    match vk {
+                        0x1B => self.pin_commit_text(hwnd, false),
+                        0x0D => self.pin_commit_text(hwnd, true),
+                        _ => {}
+                    }
+                    return 0;
+                }
+                let ctrl = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
+                match vk {
+                    0x1B => unsafe {
+                        DestroyWindow(hwnd);
+                    },
+                    0x20 => self.pin_toggle_toolbar(hwnd),
+                    0x43 if ctrl => self.pin_command(hwnd, PinCmd::Copy),
+                    _ => {}
+                }
+                0
+            }
+            WM_CHAR => {
+                let code = wp as u32;
+                if self.pin_on_char(hwnd, code) {
+                    invalidate(hwnd);
+                }
+                0
+            }
+            WM_RBUTTONUP => {
+                self.close_pin_menu();
+                let mut pt = POINT { x: 0, y: 0 };
+                unsafe {
+                    GetCursorPos(&mut pt);
+                }
+                self.open_pin_menu(hwnd, (pt.x, pt.y));
                 0
             }
             WM_DESTROY => {
+                if self.pin_menu.as_ref().is_some_and(|m| m.owner == hwnd) {
+                    self.close_pin_menu();
+                }
                 if !self.shutting_down {
                     self.pins.retain(|p| p.hwnd != hwnd);
                 }
                 0
             }
             WM_SETCURSOR => {
+                let cross = self
+                    .pins
+                    .iter()
+                    .find(|p| p.hwnd == hwnd)
+                    .map(|p| p.tool != Tool::Pointer)
+                    .unwrap_or(false);
                 unsafe {
-                    let cur = LoadCursorW(ptr::null_mut(), IDC_HAND);
+                    let cur =
+                        LoadCursorW(ptr::null_mut(), if cross { IDC_CROSS } else { IDC_HAND });
                     if !cur.is_null() {
                         SetCursor(cur);
                     }
@@ -2185,66 +3461,71 @@ impl Engine {
         }
     }
 
-    fn pin_menu(&mut self, hwnd: HWND) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let copy_label = wide("复制图片");
-            let close_label = wide("关闭");
-            AppendMenuW(menu, MF_STRING, 101, copy_label.as_ptr());
-            AppendMenuW(menu, MF_STRING, 102, close_label.as_ptr());
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                ptr::null(),
-            );
-            DestroyMenu(menu);
-            match cmd {
-                101 => {
-                    if let Some(pin) = self.pins.iter().find(|p| p.hwnd == hwnd) {
-                        pin.image.copy_to_clipboard();
-                    }
-                }
-                102 => {
-                    DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
-        }
-    }
-
     fn paint_pin(&mut self, hwnd: HWND) {
-        let Some(pin) = self.pins.iter().find(|p| p.hwnd == hwnd) else {
+        let Some(idx) = self.pin_index(hwnd) else {
             return;
         };
+        self.pins[idx].ensure_comp();
+        let pin = &self.pins[idx];
+        let g = pin_geometry(pin);
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            let bounds = Rect::from_ltrb(0, 0, rc.right, rc.bottom);
-            crate::gdi::fill_rect(hdc, bounds, pin.accent | 0xFF00_0000);
+            let accent = pin.accent | 0xFF00_0000;
+            crate::gdi::fill_rect(hdc, Rect::new(0, 0, g.win.w, g.win.h), rgb(0x0B0E14));
+            let img = pin.comp.as_ref().unwrap_or(&pin.image);
             crate::gdi::stretch_dib(
-                hdc,
-                PIN_BORDER,
-                PIN_BORDER,
-                pin.image.w,
-                pin.image.h,
-                &pin.image,
-                0,
-                0,
-                pin.image.w,
-                pin.image.h,
+                hdc, g.img_x, g.img_y, g.disp_w, g.disp_h, img, 0, 0, img.w, img.h,
             );
+            // 仅聚焦时显示边框
+            if g.bw > 0 {
+                let b = g.bw;
+                let w = g.win.w;
+                let h = g.win.h;
+                crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, b), accent);
+                crate::gdi::fill_rect(hdc, Rect::new(0, h - b, w, b), accent);
+                crate::gdi::fill_rect(hdc, Rect::new(0, b, b, (h - 2 * b).max(0)), accent);
+                crate::gdi::fill_rect(hdc, Rect::new(w - b, b, b, (h - 2 * b).max(0)), accent);
+            }
+            // 文字编辑光标
+            if let Some(oi) = pin.text_edit {
+                if let Some(obj) = pin.objects.get(oi) {
+                    if let AnnoKind::Text { pos, text, size } = &obj.kind {
+                        let sc = pin.scale;
+                        let tx = g.img_x + (pos.0 as f32 * sc).round() as i32;
+                        let ty = g.img_y + (pos.1 as f32 * sc).round() as i32;
+                        let (tw, _) = crate::annot::text_layout(text, *size);
+                        let cx = tx + (tw as f32 * sc).round() as i32 + 1;
+                        let ch = ((*size as f32 * 1.15 * sc).round() as i32).max(8);
+                        crate::gdi::fill_rect(hdc, Rect::new(cx, ty, 2, ch), accent);
+                        if text.is_empty() {
+                            let fs = ((*size as f32 * sc).round() as i32).max(8);
+                            crate::gdi::text_at(hdc, tx, ty, "输入文字…", fs, rgb(0x9AA6BB), 500);
+                        }
+                    }
+                }
+            }
+            // 钉图工具栏
+            if let Some((bar, items)) = pin_toolbar_layout(pin, &g) {
+                crate::gdi::round_rect(hdc, bar.offset(0, 3), 11, Some(rgb(0x05070C)), None);
+                crate::gdi::round_rect(hdc, bar, 9, Some(rgb(0x161C28)), Some((rgb(0x2F3C54), 1)));
+                let actions = pin_toolbar_actions();
+                for (i, (act, icon, _)) in actions.iter().enumerate() {
+                    let r = items[i];
+                    let active =
+                        matches!(act, TbAction::Tool(t) if *t == pin.tool && *t != Tool::Pointer);
+                    let hov = pin.hover_tb == Some(i);
+                    if active {
+                        crate::gdi::round_rect(hdc, r, 7, Some(accent), None);
+                        draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0x0B0E14));
+                    } else if hov {
+                        crate::gdi::round_rect(hdc, r, 7, Some(rgb(0x2C374D)), None);
+                        draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xFFFFFF));
+                    } else {
+                        draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xD5DBE7));
+                    }
+                }
+            }
             EndPaint(hwnd, &ps);
         }
     }
@@ -2267,7 +3548,16 @@ impl Engine {
         let Some(img) = self.current_image() else {
             return;
         };
-        self.begin_save(PendingKind::Png(img));
+        let (format, quality) = self
+            .session
+            .as_ref()
+            .map(|s| (s.settings.save_format, s.settings.save_quality))
+            .unwrap_or((SaveFormat::Png, 80));
+        self.begin_save(PendingKind::Image {
+            img,
+            format,
+            quality,
+        });
     }
 
     fn begin_save(&mut self, kind: PendingKind) {
@@ -2300,7 +3590,7 @@ impl Engine {
         let dir = match res {
             Some(d) => PathBuf::from(d),
             None => match &pending.kind {
-                PendingKind::Png(_) => {
+                PendingKind::Image { .. } => {
                     // 用户取消下载：回到编辑状态
                     self.restore_overlay();
                     return;
@@ -2311,11 +3601,15 @@ impl Engine {
         let _ = std::fs::create_dir_all(&dir);
         let ts = timestamp_name();
         let result: Result<PathBuf, String> = match pending.kind {
-            PendingKind::Png(img) => {
-                let p = dir.join(format!("{ts}.png"));
-                img.save_png(&p)
+            PendingKind::Image {
+                img,
+                format,
+                quality,
+            } => {
+                let p = dir.join(format!("{ts}.{}", format.ext()));
+                img.save_image(&p, format, quality)
                     .map(|_| p.clone())
-                    .map_err(|e| format!("保存 PNG 失败：{e}"))
+                    .map_err(|e| format!("保存 {} 失败：{e}", format.label()))
             }
             PendingKind::Gif(bytes) => {
                 let p = dir.join(format!("{ts}.gif"));
@@ -2381,13 +3675,17 @@ impl Engine {
         };
         if let Some(s) = self.session.as_mut() {
             s.dialog = None;
+            s.dialog_bg = None;
             s.settings = settings.clone();
+            s.num_edit = None;
         }
         let region = Rect::new(sx, sy, w, h);
         self.rec = Some(RecState {
             kind: RecKind::Gif(recorder),
             started_ms: now_ms(),
             bar: ptr::null_mut(),
+            border: ptr::null_mut(),
+            border_w: settings.border_width as i32,
             hotkey: false,
         });
         self.shared.set_recording(true);
@@ -2397,6 +3695,7 @@ impl Engine {
             }
         }
         self.create_rec_bar(region, true);
+        self.create_rec_border(region, settings.border_width as i32);
         unsafe {
             let interval = (1000 / settings.gif_fps.max(1)).max(33);
             SetTimer(self.ctrl, T_GIF, interval, None);
@@ -2443,7 +3742,9 @@ impl Engine {
         };
         if let Some(s) = self.session.as_mut() {
             s.dialog = None;
+            s.dialog_bg = None;
             s.settings = settings.clone();
+            s.num_edit = None;
         }
         let region = Rect::new(sx, sy, w, h);
         let show_toolbar = settings.show_video_toolbar;
@@ -2451,6 +3752,8 @@ impl Engine {
             kind: RecKind::Video(recorder),
             started_ms: now_ms(),
             bar: ptr::null_mut(),
+            border: ptr::null_mut(),
+            border_w: settings.border_width as i32,
             hotkey: false,
         });
         self.shared.set_recording(true);
@@ -2459,6 +3762,7 @@ impl Engine {
                 ShowWindow(self.overlay, SW_HIDE);
             }
         }
+        self.create_rec_border(region, settings.border_width as i32);
         if show_toolbar {
             self.create_rec_bar(region, false);
         }
@@ -2534,6 +3838,88 @@ impl Engine {
         }
     }
 
+    /// 创建始终显示在录制区域外沿的矩形边框（点击穿透，不参与录制画面）。
+    fn create_rec_border(&mut self, region: Rect, border_w: i32) {
+        let bw = border_w.max(1);
+        let x = region.x - bw;
+        let y = region.y - bw;
+        let w = region.w + bw * 2;
+        let h = region.h + bw * 2;
+        let class = wide(RECBORDER_CLASS);
+        let title = wide("WanxTools Rec Border");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                x,
+                y,
+                w,
+                h,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self.self_ptr());
+            SetLayeredWindowAttributes(hwnd, KEY_COLOR, 255, LWA_COLORKEY);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
+        }
+        if let Some(rec) = self.rec.as_mut() {
+            rec.border = hwnd;
+        }
+    }
+
+    fn paint_rec_border(&self, hwnd: HWND) {
+        let bw = self.rec.as_ref().map(|r| r.border_w).unwrap_or(2).max(1);
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let w = rc.right;
+            let h = rc.bottom;
+            let accent = self.accent | 0xFF00_0000;
+            crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, h), rgb(0xFF00FF));
+            crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, bw), accent);
+            crate::gdi::fill_rect(hdc, Rect::new(0, h - bw, w, bw), accent);
+            crate::gdi::fill_rect(hdc, Rect::new(0, bw, bw, (h - 2 * bw).max(0)), accent);
+            crate::gdi::fill_rect(hdc, Rect::new(w - bw, bw, bw, (h - 2 * bw).max(0)), accent);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    fn on_recborder_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => 3,
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                self.paint_rec_border(hwnd);
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
     fn stop_recording(&mut self, confirm: bool) {
         let Some(mut rec) = self.rec.take() else {
             return;
@@ -2548,6 +3934,10 @@ impl Engine {
             if !rec.bar.is_null() {
                 DestroyWindow(rec.bar);
                 rec.bar = ptr::null_mut();
+            }
+            if !rec.border.is_null() {
+                DestroyWindow(rec.border);
+                rec.border = ptr::null_mut();
             }
         }
         self.shared.set_recording(false);
@@ -2592,6 +3982,10 @@ impl Engine {
             if !rec.bar.is_null() {
                 DestroyWindow(rec.bar);
                 rec.bar = ptr::null_mut();
+            }
+            if !rec.border.is_null() {
+                DestroyWindow(rec.border);
+                rec.border = ptr::null_mut();
             }
         }
         self.shared.set_recording(false);
@@ -2811,6 +4205,17 @@ unsafe extern "system" fn recbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+unsafe extern "system" fn recborder_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Engine;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let eng = &mut *ptr;
+        eng.on_recborder_msg(hwnd, msg, wp, lp)
+    }
+}
+
 unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Engine;
@@ -2819,6 +4224,17 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         let eng = &mut *ptr;
         eng.on_pin_msg(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn pinmenu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Engine;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let eng = &mut *ptr;
+        eng.on_pin_menu_msg(hwnd, msg, wp, lp)
     }
 }
 
@@ -2856,7 +4272,9 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
             register_class(CTRL_CLASS, ctrl_proc, 0);
             register_class(OVERLAY_CLASS, overlay_proc, CS_DBLCLKS);
             register_class(RECBAR_CLASS, recbar_proc, CS_DBLCLKS);
+            register_class(RECBORDER_CLASS, recborder_proc, CS_DBLCLKS);
             register_class(PIN_CLASS, pin_proc, CS_DBLCLKS);
+            register_class(PINMENU_CLASS, pinmenu_proc, 0);
             let class = wide(CTRL_CLASS);
             let title = wide("WanxTools Shot Engine");
             let ctrl = unsafe {
@@ -2886,6 +4304,7 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
             shared
                 .ctrl_hwnd
                 .store(ctrl as isize, std::sync::atomic::Ordering::Release);
+            crate::set_fast_ctrl(ctrl as isize);
             let _ = init_tx.send(Ok(())).ok();
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
@@ -2897,6 +4316,7 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
             shared
                 .ctrl_hwnd
                 .store(0, std::sync::atomic::Ordering::Release);
+            crate::set_fast_ctrl(0);
             let boxed = unsafe { Box::from_raw(engine) };
             drop(boxed);
         })
