@@ -46,18 +46,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer, LWA_ALPHA,
-    LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED,
-    WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer,
+    LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[link(name = "winmm")]
@@ -270,6 +271,17 @@ pub(crate) struct FrameResize {
     pub rect: Rect,
 }
 
+/// 整体拖动截图区域平移位置的状态。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameMove {
+    /// 按下时的选区矩形（覆盖层局部坐标）。
+    pub orig: Rect,
+    /// 按下时的光标位置。
+    pub start: (i32, i32),
+    /// 当前跟随鼠标的选区矩形。
+    pub rect: Rect,
+}
+
 #[derive(Default)]
 pub(crate) struct Edit {
     /// 选区左上角（覆盖层局部坐标）。
@@ -287,6 +299,10 @@ pub(crate) struct Edit {
     pub long: Option<LongState>,
     /// 正在拖拽选区手柄调整大小。
     pub frame_resize: Option<FrameResize>,
+    /// 刚完成框选且尚未进行任何操作：允许直接拖动截图区域改变位置。
+    pub movable: bool,
+    /// 正在整体拖动截图区域调整位置。
+    pub frame_move: Option<FrameMove>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,6 +553,12 @@ impl Session {
                     fr.rect = r;
                     return need_repaint || changed;
                 }
+                if let Some(fm) = edit.frame_move.as_mut() {
+                    let r = move_rect(fm.orig, x - fm.start.0, y - fm.start.1, sw, sh);
+                    let changed = r != fm.rect;
+                    fm.rect = r;
+                    return need_repaint || changed;
+                }
                 if edit.long.is_some() {
                     return need_repaint;
                 }
@@ -745,6 +767,8 @@ impl Session {
                 });
                 edit.selected = None;
                 edit.drag = None;
+                edit.movable = false;
+                edit.frame_move = None;
             }
             return None;
         }
@@ -773,6 +797,23 @@ impl Session {
         if is_long {
             return None;
         }
+        // 刚完成框选且尚未进行任何操作：按住截图区域内部可直接整体拖动改变位置
+        if let Mode::Editing(edit) = &mut self.mode {
+            if edit.movable && edit.tool == Tool::Pointer && edit.drag.is_none() {
+                let (ix, iy) = (x - edit.origin.0, y - edit.origin.1);
+                let inside = ix >= 0 && iy >= 0 && ix < edit.base.w && iy < edit.base.h;
+                if inside {
+                    let rect = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
+                    edit.frame_move = Some(FrameMove {
+                        orig: rect,
+                        start: (x, y),
+                        rect,
+                    });
+                    edit.selected = None;
+                    return None;
+                }
+            }
+        }
         let draw_tool = match &self.mode {
             Mode::Editing(e) => e.tool,
             _ => return None,
@@ -785,6 +826,7 @@ impl Session {
         let (ix, iy) = (x - edit.origin.0, y - edit.origin.1);
         let inside = ix >= 0 && iy >= 0 && ix < edit.base.w && iy < edit.base.h;
         if edit.tool == Tool::Eraser {
+            edit.movable = false;
             if inside && erase_at(edit, ix, iy) {
                 edit.comp_dirty = true;
             }
@@ -844,6 +886,7 @@ impl Session {
         if !inside {
             return None;
         }
+        edit.movable = false;
         // 绘制工具：创建对象（保留当前工具，绘制后不自动退出）
         let (_index, drag) = match edit.tool {
             Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow => {
@@ -940,6 +983,7 @@ impl Session {
                             comp: None,
                             comp_dirty: true,
                             next_number: 1,
+                            movable: true,
                             ..Default::default()
                         });
                         self.hovered = None;
@@ -961,6 +1005,27 @@ impl Session {
                 None
             }
             Mode::Editing(edit) => {
+                if let Some(fm) = edit.frame_move.take() {
+                    let old = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
+                    let new = fm.rect;
+                    if new != old && new.w >= 4 && new.h >= 4 {
+                        let dx = old.x - new.x;
+                        let dy = old.y - new.y;
+                        if dx != 0 || dy != 0 {
+                            for obj in &mut edit.objects {
+                                obj.translate(dx, dy);
+                            }
+                        }
+                        edit.origin = (new.x, new.y);
+                        edit.base = self.shot.crop(new.x, new.y, new.w, new.h);
+                        edit.comp = None;
+                        edit.comp_dirty = true;
+                    }
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                    return None;
+                }
                 if let Some(fr) = edit.frame_resize.take() {
                     let old = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
                     let new = fr.rect;
@@ -1432,6 +1497,8 @@ impl Session {
                         }
                         edit.selected = None;
                         edit.drag = None;
+                        edit.movable = false;
+                        edit.frame_move = None;
                         edit.comp_dirty = true;
                     }
                 }
@@ -1469,6 +1536,8 @@ impl Session {
                 edit.text_edit = None;
                 edit.drag = None;
                 edit.frame_resize = None;
+                edit.frame_move = None;
+                edit.movable = false;
                 None
             }
             TbAction::Pin => Some(Action::Pin),
@@ -1606,6 +1675,35 @@ fn frame_handle_hit(session: &Session, x: i32, y: i32) -> Option<usize> {
     None
 }
 
+/// 录制边框窗口几何：外沿边框与选区所在显示器范围的交集；选区贴满屏幕时无需显示边框。
+pub(crate) fn rec_border_view(region: Rect, bw: i32, bounds: Rect) -> Option<(Rect, Rect)> {
+    let ring = Rect::new(
+        region.x - bw,
+        region.y - bw,
+        region.w + bw * 2,
+        region.h + bw * 2,
+    );
+    let visible = region.x > bounds.x
+        || region.y > bounds.y
+        || region.right() < bounds.right()
+        || region.bottom() < bounds.bottom();
+    if !visible {
+        return None;
+    }
+    let view = ring.intersect(&bounds);
+    if view.w <= 0 || view.h <= 0 {
+        return None;
+    }
+    Some((view, ring))
+}
+
+/// 整体拖动截图区域：按鼠标位移平移选区并限制在屏幕内。
+fn move_rect(orig: Rect, dx: i32, dy: i32, sw: i32, sh: i32) -> Rect {
+    let nx = (orig.x + dx).clamp(0, (sw - orig.w).max(0));
+    let ny = (orig.y + dy).clamp(0, (sh - orig.h).max(0));
+    Rect::new(nx, ny, orig.w, orig.h)
+}
+
 /// 根据拖拽的手柄计算新的选区矩形（限制在屏幕内并保证最小 4px）。
 fn resize_rect(orig: Rect, handle: usize, x: i32, y: i32, sw: i32, sh: i32) -> Rect {
     const MIN: i32 = 4;
@@ -1682,6 +1780,19 @@ fn update_cursor_shape(session: &Session) {
             _ => None,
         }
     };
+    let frame_move_active = matches!(&session.mode, Mode::Editing(e) if e.frame_move.is_some());
+    let can_drag_frame = if hand || session.dialog.is_some() || frame_handle.is_some() {
+        false
+    } else {
+        match &session.mode {
+            Mode::Editing(e) if e.long.is_none() && e.movable && e.tool == Tool::Pointer => {
+                let ix = x - e.origin.0;
+                let iy = y - e.origin.1;
+                ix >= 0 && iy >= 0 && ix < e.base.w && iy < e.base.h
+            }
+            _ => false,
+        }
+    };
     let id = if hand {
         IDC_HAND
     } else if let Some(h) = frame_handle {
@@ -1691,6 +1802,8 @@ fn update_cursor_shape(session: &Session) {
             1 | 5 => IDC_SIZENS,
             _ => IDC_SIZEWE,
         }
+    } else if frame_move_active || can_drag_frame {
+        IDC_SIZEALL
     } else {
         match &session.mode {
             Mode::Hover | Mode::Dragging { .. } => IDC_CROSS,
@@ -1958,6 +2071,8 @@ struct RecState {
     started_ms: u64,
     bar: HWND,
     border: HWND,
+    /// 录制边框外沿矩形（屏幕坐标，画在录制区域外侧，不参与录制画面）。
+    border_ring: Rect,
     border_w: i32,
     hotkey: bool,
 }
@@ -2652,7 +2767,8 @@ impl Engine {
                 if act.is_none() {
                     if let Some(s) = self.session.as_ref() {
                         let capture = matches!(s.mode, Mode::Dragging { .. })
-                            || matches!(&s.mode, Mode::Editing(e) if e.frame_resize.is_some());
+                            || matches!(&s.mode, Mode::Editing(e) if e.frame_resize.is_some()
+                                || e.frame_move.is_some());
                         if capture {
                             unsafe {
                                 SetCapture(hwnd);
@@ -4092,6 +4208,7 @@ impl Engine {
             started_ms: now_ms(),
             bar: ptr::null_mut(),
             border: ptr::null_mut(),
+            border_ring: Rect::default(),
             border_w: settings.border_width as i32,
             hotkey: false,
         });
@@ -4160,6 +4277,7 @@ impl Engine {
             started_ms: now_ms(),
             bar: ptr::null_mut(),
             border: ptr::null_mut(),
+            border_ring: Rect::default(),
             border_w: settings.border_width as i32,
             hotkey: false,
         });
@@ -4246,12 +4364,17 @@ impl Engine {
     }
 
     /// 创建始终显示在录制区域外沿的矩形边框（点击穿透，不参与录制画面）。
+    /// 边框窗口限制在选区所在显示器范围内，贴边或全屏录制时不越过屏幕外沿。
     fn create_rec_border(&mut self, region: Rect, border_w: i32) {
         let bw = border_w.max(1);
-        let x = region.x - bw;
-        let y = region.y - bw;
-        let w = region.w + bw * 2;
-        let h = region.h + bw * 2;
+        let bounds = crate::gdi::region_monitor_bounds(region);
+        let Some((view, ring)) = rec_border_view(region, bw, bounds) else {
+            return;
+        };
+        let x = view.x;
+        let y = view.y;
+        let w = view.w;
+        let h = view.h;
         let class = wide(RECBORDER_CLASS);
         let title = wide("WanxTools Rec Border");
         let hwnd = unsafe {
@@ -4293,24 +4416,38 @@ impl Engine {
         }
         if let Some(rec) = self.rec.as_mut() {
             rec.border = hwnd;
+            rec.border_ring = ring;
         }
     }
 
     fn paint_rec_border(&self, hwnd: HWND) {
         let bw = self.rec.as_ref().map(|r| r.border_w).unwrap_or(2).max(1);
+        let ring = self.rec.as_ref().map(|r| r.border_ring).unwrap_or_default();
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
+            let mut wr: RECT = std::mem::zeroed();
+            GetWindowRect(hwnd, &mut wr);
             let w = rc.right;
             let h = rc.bottom;
+            let ox = ring.x - wr.left;
+            let oy = ring.y - wr.top;
             let accent = self.accent | 0xFF00_0000;
             crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, h), rgb(0xFF00FF));
-            crate::gdi::fill_rect(hdc, Rect::new(0, 0, w, bw), accent);
-            crate::gdi::fill_rect(hdc, Rect::new(0, h - bw, w, bw), accent);
-            crate::gdi::fill_rect(hdc, Rect::new(0, bw, bw, (h - 2 * bw).max(0)), accent);
-            crate::gdi::fill_rect(hdc, Rect::new(w - bw, bw, bw, (h - 2 * bw).max(0)), accent);
+            crate::gdi::fill_rect(hdc, Rect::new(ox, oy, ring.w, bw), accent);
+            crate::gdi::fill_rect(hdc, Rect::new(ox, oy + ring.h - bw, ring.w, bw), accent);
+            crate::gdi::fill_rect(
+                hdc,
+                Rect::new(ox, oy + bw, bw, (ring.h - 2 * bw).max(0)),
+                accent,
+            );
+            crate::gdi::fill_rect(
+                hdc,
+                Rect::new(ox + ring.w - bw, oy + bw, bw, (ring.h - 2 * bw).max(0)),
+                accent,
+            );
             EndPaint(hwnd, &ps);
         }
     }
@@ -5009,3 +5146,48 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
 }
 
 // ───────────────────────────── 同步滚动转发（长截图） ─────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_rect_translates_and_clamps_to_screen() {
+        let orig = Rect::new(100, 80, 200, 150);
+        assert_eq!(
+            move_rect(orig, 30, -20, 1000, 800),
+            Rect::new(130, 60, 200, 150)
+        );
+        // 不能移出屏幕左/上边
+        assert_eq!(
+            move_rect(orig, -500, -500, 1000, 800),
+            Rect::new(0, 0, 200, 150)
+        );
+        // 不能移出屏幕右/下边
+        assert_eq!(
+            move_rect(orig, 5000, 5000, 1000, 800),
+            Rect::new(800, 650, 200, 150)
+        );
+        // 选区与屏幕等大时位置固定
+        let full = Rect::new(0, 0, 1000, 800);
+        assert_eq!(move_rect(full, 50, 50, 1000, 800), full);
+    }
+
+    #[test]
+    fn rec_border_stays_inside_monitor_bounds() {
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        // 全屏录制：边框没有可显示的屏幕外区域，不创建边框窗口
+        assert_eq!(rec_border_view(bounds, 2, bounds), None);
+        // 选区贴左上角：上/左两条边裁掉，窗口从屏幕原点开始
+        let (view, ring) = rec_border_view(Rect::new(0, 0, 600, 400), 2, bounds).unwrap();
+        assert_eq!(view, Rect::new(0, 0, 602, 402));
+        assert_eq!(ring, Rect::new(-2, -2, 604, 404));
+        // 选区贴右下角：窗口右/下不超出屏幕
+        let (view, _) = rec_border_view(Rect::new(1320, 680, 600, 400), 2, bounds).unwrap();
+        assert_eq!(view, Rect::new(1318, 678, 602, 402));
+        // 内部选区：完整边框窗口包含在屏幕内
+        let (view, ring) = rec_border_view(Rect::new(100, 100, 500, 300), 3, bounds).unwrap();
+        assert_eq!(view, ring);
+        assert_eq!(view, Rect::new(97, 97, 506, 306));
+    }
+}

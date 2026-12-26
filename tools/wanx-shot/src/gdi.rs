@@ -159,6 +159,36 @@ pub fn virtual_screen() -> Rect {
     }
 }
 
+/// 与区域相交的显示器范围（按区域四角与中心所在显示器的并集包围盒）。
+pub fn region_monitor_bounds(region: Rect) -> Rect {
+    if region.w <= 0 || region.h <= 0 {
+        return virtual_screen();
+    }
+    let x1 = region.right() - 1;
+    let y1 = region.bottom() - 1;
+    let pts = [
+        (region.x, region.y),
+        (x1, region.y),
+        (region.x, y1),
+        (x1, y1),
+        (region.x + region.w / 2, region.y + region.h / 2),
+    ];
+    let mut out: Option<Rect> = None;
+    for (px, py) in pts {
+        let m = monitor_rect_at(px, py);
+        out = Some(match out {
+            None => m,
+            Some(u) => Rect::from_ltrb(
+                u.x.min(m.x),
+                u.y.min(m.y),
+                u.right().max(m.right()),
+                u.bottom().max(m.bottom()),
+            ),
+        });
+    }
+    out.unwrap_or_else(virtual_screen)
+}
+
 /// 鼠标所在显示器的矩形（屏幕物理像素）。
 pub fn monitor_rect_at(x: i32, y: i32) -> Rect {
     unsafe {

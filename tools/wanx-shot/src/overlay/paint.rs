@@ -738,15 +738,17 @@ fn paint_edit_scene(s: &mut Session) {
         }
     }
 
-    // 拖动选区手柄调整大小：实时显示新区域截图、边框、八方向手柄与尺寸标签
-    let resize_state = match &s.mode {
-        Mode::Editing(e) => e.frame_resize,
+    // 拖动选区手柄调整大小或整体拖动区域：实时显示新区域截图、边框、八方向手柄与尺寸标签
+    let frame_preview = match &s.mode {
+        Mode::Editing(e) => e
+            .frame_resize
+            .map(|fr| fr.rect)
+            .or_else(|| e.frame_move.map(|fm| fm.rect)),
         _ => None,
     };
-    if let Some(fr) = resize_state {
+    if let Some(cur) = frame_preview {
         blit_between(&s.back, 0, 0, &s.dim_dib, 0, 0, sw, sh);
         let hdc = s.back.hdc;
-        let cur = fr.rect;
         if cur.w > 0 && cur.h > 0 {
             blit_dib(hdc, cur.x, cur.y, cur.w, cur.h, &s.shot_dib, cur.x, cur.y);
             stroke_rect(hdc, cur, bw, accent);
