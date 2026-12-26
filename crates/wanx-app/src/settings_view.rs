@@ -53,6 +53,8 @@ const SCROLLBAR_PAD: f32 = 6.0;
 const SCROLLBAR_MIN_THUMB: f32 = 36.0;
 const SCROLLBAR_THUMB_W: f32 = 6.0;
 const SCROLLBAR_THUMB_W_ACTIVE: f32 = 8.0;
+/// 右侧面板外层留白宽度（`render_right` 的 16px 内边距），滚动条在其间居中摆放。
+const SCROLLBAR_GUTTER_OFFSET: f32 = 14.0;
 
 /// 依据 `ScrollHandle` 的当前视口高度、内容高度与偏移量计算滚动条几何；
 /// 内容未超出视口时返回 None（不绘制滚动条）。
@@ -1913,7 +1915,9 @@ impl SettingsView {
             .absolute()
             .top(px(0.))
             .bottom(px(0.))
-            .right(px(2.))
+            // 放在设置卡片与面板边框之间的 16px 留白空隙内居中，不再压住卡片内容。
+            // 容器右缘即内容区右缘，向右偏移 14px 后滚动条位于 [右缘+2, 右缘+14]，与两侧各留 2px。
+            .right(px(-(SCROLLBAR_GUTTER_OFFSET)))
             .w(px(SCROLLBAR_THUMB_W_ACTIVE + 4.0))
             .cursor_pointer()
             .on_hover(cx.listener(|this: &mut Self, hovered: &bool, _w, cx| {
