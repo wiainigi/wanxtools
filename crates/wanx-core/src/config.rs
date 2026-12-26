@@ -165,7 +165,7 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         id: "screenshot_tool",
         name: "截图工具",
         group: "工具设置",
-        description: "框选截图、标注编辑、长截图、钉图、GIF / 视频录制与二维码识别",
+        description: "框选截图、标注编辑、长截图、贴图、GIF / 视频录制与二维码识别",
         default_shortcut: Some("f1"),
         default_enabled: true,
         cache_dir: "wanx-shot",

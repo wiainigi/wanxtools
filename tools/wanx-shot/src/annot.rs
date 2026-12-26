@@ -1100,47 +1100,92 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
             draw_line(hdc, x0 + 3, y0 + 15, x0 + 15, y0 + 15, lw, color);
         }
         Icon::LongShot => {
-            // 上层窗口（当前画面）+ 下方实心向下箭头，表示向下延展的长截图
-            round_rect(hdc, rect(2, 2, 14, 9), 3, None, Some((color, 2)));
-            let arrow = [
-                POINT {
-                    x: x0 + 5,
-                    y: y0 + 12,
-                },
-                POINT {
-                    x: x0 + 13,
-                    y: y0 + 12,
-                },
-                POINT {
-                    x: x0 + 9,
-                    y: y0 + 16,
-                },
-            ];
-            fill_polygon(hdc, &arrow, color);
+            // 上下两条边界线 + 中间上下双向箭头，表示纵向延展的长截图
+            draw_line(hdc, x0 + 2, y0 + 2, x0 + 16, y0 + 2, lw, color);
+            draw_line(hdc, x0 + 2, y0 + 16, x0 + 16, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 9, y0 + 5, x0 + 9, y0 + 13, lw, color);
+            fill_polygon(
+                hdc,
+                &[
+                    POINT {
+                        x: x0 + 9,
+                        y: y0 + 4,
+                    },
+                    POINT {
+                        x: x0 + 6,
+                        y: y0 + 7,
+                    },
+                    POINT {
+                        x: x0 + 12,
+                        y: y0 + 7,
+                    },
+                ],
+                color,
+            );
+            fill_polygon(
+                hdc,
+                &[
+                    POINT {
+                        x: x0 + 9,
+                        y: y0 + 14,
+                    },
+                    POINT {
+                        x: x0 + 6,
+                        y: y0 + 11,
+                    },
+                    POINT {
+                        x: x0 + 12,
+                        y: y0 + 11,
+                    },
+                ],
+                color,
+            );
         }
         Icon::Pin => {
-            // 图钉：宽平钉帽 + 收窄钉身 + 竖直针尖
+            // 图钉：宽圆角钉帽 + 窄钉柱 + 加宽钉盘 + 收尖针
             round_rect(hdc, rect(3, 1, 12, 4), 2, Some(color), None);
-            let body = [
-                POINT {
-                    x: x0 + 6,
-                    y: y0 + 5,
-                },
-                POINT {
-                    x: x0 + 12,
-                    y: y0 + 5,
-                },
-                POINT {
-                    x: x0 + 10,
-                    y: y0 + 11,
-                },
-                POINT {
-                    x: x0 + 8,
-                    y: y0 + 11,
-                },
-            ];
-            fill_polygon(hdc, &body, color);
-            draw_line(hdc, x0 + 9, y0 + 10, x0 + 9, y0 + 17, lw, color);
+            fill_rect(hdc, rect(6, 4, 6, 4), color);
+            fill_polygon(
+                hdc,
+                &[
+                    POINT {
+                        x: x0 + 6,
+                        y: y0 + 7,
+                    },
+                    POINT {
+                        x: x0 + 12,
+                        y: y0 + 7,
+                    },
+                    POINT {
+                        x: x0 + 14,
+                        y: y0 + 10,
+                    },
+                    POINT {
+                        x: x0 + 4,
+                        y: y0 + 10,
+                    },
+                ],
+                color,
+            );
+            fill_rect(hdc, rect(5, 9, 8, 1), color);
+            fill_polygon(
+                hdc,
+                &[
+                    POINT {
+                        x: x0 + 8,
+                        y: y0 + 10,
+                    },
+                    POINT {
+                        x: x0 + 10,
+                        y: y0 + 10,
+                    },
+                    POINT {
+                        x: x0 + 9,
+                        y: y0 + 17,
+                    },
+                ],
+                color,
+            );
         }
         Icon::Gif => {
             // 用加粗几何笔画直接绘制 GIF 三个字母，避免小字号在 18px 画布上糊成一团

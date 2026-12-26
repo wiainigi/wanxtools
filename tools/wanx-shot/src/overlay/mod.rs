@@ -146,11 +146,11 @@ pub(crate) const TOOLBAR_ACTIONS: &[(TbAction, Icon, &str)] = &[
     (TbAction::Tool(Tool::Number), Icon::Number, "绘制序号"),
     (TbAction::Tool(Tool::Eraser), Icon::Eraser, "橡皮擦"),
     (TbAction::LongShot, Icon::LongShot, "长截图"),
-    (TbAction::Pin, Icon::Pin, "钉图"),
+    (TbAction::Pin, Icon::Pin, "贴图"),
     (TbAction::Gif, Icon::Gif, "录制 GIF"),
     (TbAction::Video, Icon::Video, "录制视频"),
     (TbAction::Qr, Icon::Qr, "识别二维码"),
-    (TbAction::Download, Icon::Download, "下载"),
+    (TbAction::Download, Icon::Download, "保存"),
     (TbAction::Close, Icon::Close, "关闭"),
     (TbAction::Confirm, Icon::Confirm, "确定"),
 ];
@@ -164,18 +164,17 @@ pub(crate) struct ToolbarLayout {
 
 /// 普通模式工具栏显示全部 17 个动作。
 pub(crate) const TB_ALL: [usize; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-/// 截图翻译模式工具栏仅显示：保存（原下载按钮）、取消（关闭）、确定。
+/// 截图翻译模式工具栏仅显示：保存、取消（关闭）、确定。
 pub(crate) const TB_TRANSLATE: [usize; 3] = [14, 15, 16];
 
 pub(crate) fn toolbar_indices(translate: bool) -> &'static [usize] {
     if translate { &TB_TRANSLATE } else { &TB_ALL }
 }
 
-/// 工具栏动作标签；翻译模式下「下载」显示为「保存」、「关闭」显示为「取消」。
+/// 工具栏动作标签；翻译模式下「关闭」显示为「取消」。
 pub(crate) fn toolbar_label<'a>(action: TbAction, translate: bool, default: &'a str) -> &'a str {
     if translate {
         match action {
-            TbAction::Download => return "保存",
             TbAction::Close => return "取消",
             TbAction::Confirm => return "确定",
             _ => {}
@@ -2242,8 +2241,8 @@ struct Pin {
     ocr_sel: Option<OcrSelect>,
     /// 正在拖拽选择 OCR 文字。
     ocr_dragging: bool,
-    /// 截图翻译结果（原位覆盖显示，坐标为原图像素）。
-    translated: Option<Vec<TranslatedLine>>,
+    /// 截图翻译结果（按原文位置排版后的译文块，坐标为原图像素）。
+    translated: Option<Vec<TranslatedBlock>>,
     /// 是否显示原位译文（右键菜单可切换原文 / 译文）。
     show_translate: bool,
     /// 译文文本层：由原位译文行合成的 OCR 结构，使翻译后画面上的 OCR 识别的是译文而非原图。
@@ -2272,22 +2271,36 @@ impl Pin {
     }
 }
 
-/// 原位显示的一行译文：原图中该行文字的包围盒、译文以及采样得到的背景/前景色。
+/// 排版后的一行中文译文（原图像素坐标）：`x,y` 为文字左上角，`w,h` 为实测文字尺寸，`fs` 为字号。
 #[derive(Clone, Debug)]
 struct TranslatedLine {
     x: i32,
     y: i32,
     w: i32,
     h: i32,
+    fs: i32,
     text: String,
-    bg: u32,
-    fg: u32,
 }
 
-/// 贴图翻译后台任务结果：同时携带 OCR 结果与译文行。
+/// 一个原文段落（单行或按位置合并出的多行）的译文排版块：
+/// `cover` 为覆盖原文的背景区域，`lines` 为按原文位置重新断行后的中文行，
+/// `sources` 为被替换的原 OCR 行下标。
+#[derive(Clone, Debug)]
+struct TranslatedBlock {
+    cover_x: i32,
+    cover_y: i32,
+    cover_w: i32,
+    cover_h: i32,
+    bg: u32,
+    fg: u32,
+    lines: Vec<TranslatedLine>,
+    sources: Vec<usize>,
+}
+
+/// 贴图翻译后台任务结果：同时携带 OCR 结果与排版后的译文块。
 struct PinTranslateDone {
     ocr: crate::ocr::OcrDoc,
-    lines: Vec<TranslatedLine>,
+    blocks: Vec<TranslatedBlock>,
 }
 
 /// 把 OCR 行内各词按 `space_before` 拼成整行文本。
@@ -2353,51 +2366,516 @@ fn sample_line_colors(img: &ImageBuf, x0: i32, y0: i32, x1: i32, y1: i32) -> (u3
     (bg, fg)
 }
 
-/// 将译文行绘制到 DC：`scale` 为贴图缩放比，`(img_x, img_y)` 为图像在 DC 中的左上角。
-/// 覆盖原文字区域并按自适应字号居中绘制中文。
-fn paint_translated_lines(
+/// 单个段落最多合并的 OCR 行数，避免整页文字被并成一块。
+const MAX_PARAGRAPH_LINES: usize = 8;
+
+/// OCR 行按空间位置归并出的段落（成员为 `ocr.lines` 下标，从上到下）。
+struct OcrParagraph {
+    lines: Vec<usize>,
+}
+
+fn ocr_line_bounds(line: &crate::ocr::OcrLine) -> Option<(i32, i32, i32, i32)> {
+    let (x0, y0, x1, y1) = line.bounds();
+    if x1 > x0 && y1 > y0 {
+        Some((x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF
+    )
+}
+
+fn is_fullwidth_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '（' | '）' | '《' | '》' | '【' | '】'
+            | '「' | '」' | '『' | '』' | '“' | '”' | '‘' | '’' | '…' | '—' | '～' | '·'
+    )
+}
+
+fn is_closing_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '》' | '】' | '」' | '』' | '”'
+            | '’' | '…' | '—' | '～' | '·' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
+    )
+}
+
+fn is_opening_punct(c: char) -> bool {
+    matches!(c, '（' | '《' | '【' | '「' | '『' | '“' | '‘' | '(' | '[' | '{')
+}
+
+/// 判断该 OCR 行是否像新段落的开始（项目符号、短横线、有序编号）。
+fn starts_new_paragraph(text: &str) -> bool {
+    let t = text.trim_start();
+    let Some(first) = t.chars().next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '•' | '·' | '●' | '◦' | '▪' | '■' | '□' | '◆' | '◇' | '➤' | '✓' | '✔' | '★' | '☆' | '*'
+    ) {
+        return true;
+    }
+    if first == '-' {
+        let mut it = t.chars();
+        it.next();
+        return it.next().is_none_or(|c| c.is_whitespace());
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=3).contains(&digits) {
+        let mut it = t.chars().skip(digits);
+        match it.next() {
+            Some('.') | Some(')') | Some('、') => {
+                return it.next().is_none_or(|c| c.is_whitespace() || c == '、');
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// OCR 识别完成后按原位文字位置把相邻行归并成段落：
+/// 垂直行距接近、高度一致、同一列且左缘基本对齐的连续行视为同一段落。
+fn group_ocr_paragraphs(ocr: &crate::ocr::OcrDoc, texts: &[String]) -> Vec<OcrParagraph> {
+    let mut candidates: Vec<usize> = Vec::new();
+    for (i, line) in ocr.lines.iter().enumerate() {
+        if ocr_line_bounds(line).is_some() {
+            candidates.push(i);
+        }
+    }
+    candidates.sort_by_key(|&i| {
+        let (x0, y0, x1, y1) = ocr_line_bounds(&ocr.lines[i]).unwrap();
+        (y0, x0, x1, y1)
+    });
+    let mut paras: Vec<OcrParagraph> = Vec::new();
+    for &idx in &candidates {
+        let (x0, y0, x1, y1) = ocr_line_bounds(&ocr.lines[idx]).unwrap();
+        let cur_h = (y1 - y0).max(1);
+        let cur_text = texts.get(idx).map(|t| t.as_str()).unwrap_or("");
+        let mut best: Option<(i32, usize)> = None;
+        if !starts_new_paragraph(cur_text) {
+            for (pi, p) in paras.iter().enumerate() {
+                if p.lines.len() >= MAX_PARAGRAPH_LINES {
+                    continue;
+                }
+                let last = *p.lines.last().unwrap();
+                let Some((px0, py0, px1, py1)) = ocr_line_bounds(&ocr.lines[last]) else {
+                    continue;
+                };
+                let ph = (py1 - py0).max(1);
+                let avg_h = (ph + cur_h) as f32 * 0.5;
+                // 字号/字高相近
+                let ratio = cur_h as f32 / ph as f32;
+                if !(0.72..=1.39).contains(&ratio) {
+                    continue;
+                }
+                // 位于上一行正下方且行距接近正文行距
+                let vgap = y0 - py1;
+                let top_delta = y0 - py0;
+                if vgap < -(avg_h * 0.25) as i32 || vgap > (avg_h * 0.7).round() as i32 {
+                    continue;
+                }
+                if top_delta < (avg_h * 0.35) as i32 || top_delta > (avg_h * 2.0) as i32 {
+                    continue;
+                }
+                // 水平方向重叠且左缘对齐（同一列，避免跨栏误并）
+                let overlap = x1.min(px1) - x0.max(px0);
+                let min_w = (x1 - x0).min(px1 - px0).max(1);
+                if (overlap as f32) < (min_w as f32) * 0.5 {
+                    continue;
+                }
+                if (x0 - px0).abs() > (avg_h * 1.4) as i32 {
+                    continue;
+                }
+                if best.is_none_or(|(g, _)| vgap < g) {
+                    best = Some((vgap, pi));
+                }
+            }
+        }
+        if let Some((_, pi)) = best {
+            paras[pi].lines.push(idx);
+        } else {
+            paras.push(OcrParagraph { lines: vec![idx] });
+        }
+    }
+    paras
+}
+
+/// 拼接段落各行为整段文本：行尾连字符断词直接合并，其余以单空格连接（中日韩之间不补空格）。
+fn join_paragraph_text(parts: &[String]) -> String {
+    let mut out = String::new();
+    for raw in parts {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let prev = out.chars().last().unwrap();
+            let prev_before = out.chars().rev().nth(1);
+            let next = part.chars().next().unwrap();
+            if prev == '-'
+                && prev_before.is_some_and(|c| c.is_ascii_alphanumeric())
+                && next.is_ascii_alphanumeric()
+            {
+                out.pop();
+            } else if !(is_cjk(prev) && is_cjk(next)) {
+                out.push(' ');
+            }
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// 规范化译文文本：压缩空白、去除中文之间与全角标点旁的空格，
+/// 并把中文语境中的半角标点转为全角（保留数字/英文/URL 中的半角点）。
+fn normalize_translation_text(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let prev_kept = out.iter().rev().copied().find(|ch| *ch != ' ');
+        let next = chars[i + 1..].iter().copied().find(|ch| *ch != ' ');
+        if c == ' ' {
+            let prev_cjk = prev_kept.is_some_and(is_cjk);
+            let next_ascii_punct = matches!(next, Some(',' | '?' | '!' | ':' | ';' | '.'));
+            let drop_space = match (prev_kept, next) {
+                (None, _) | (_, None) => true,
+                (Some(p), Some(n)) => {
+                    (is_cjk(p) && is_cjk(n))
+                        || is_fullwidth_punct(p)
+                        || is_fullwidth_punct(n)
+                        || (prev_cjk && next_ascii_punct)
+                }
+            };
+            if !drop_space && out.last() != Some(&' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        let prev_cjk = prev_kept.is_some_and(is_cjk);
+        let next_cjk = next.is_some_and(is_cjk);
+        let mapped = match c {
+            ',' | '?' | '!' | ';' if prev_cjk || next_cjk => Some(match c {
+                ',' => '，',
+                '?' => '？',
+                '!' => '！',
+                _ => '；',
+            }),
+            ':' if prev_cjk || next_cjk => Some('：'),
+            '.' if prev_cjk
+                && next != Some('.')
+                && !next.is_some_and(|n| n.is_ascii_alphanumeric()) =>
+            {
+                Some('。')
+            }
+            _ => None,
+        };
+        out.push(mapped.unwrap_or(c));
+    }
+    while out.last() == Some(&' ') {
+        out.pop();
+    }
+    out.into_iter().collect()
+}
+
+/// 折行分词：连续 ASCII 词作为整体，CJK/全角字符逐字成词，空白记为单个空格。
+fn wrap_tokens(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut latin = String::new();
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !latin.is_empty() {
+                out.push(std::mem::take(&mut latin));
+            }
+            if !out.last().is_some_and(|t| t == " ") {
+                out.push(" ".to_string());
+            }
+        } else if c.is_ascii() {
+            latin.push(c);
+        } else {
+            if !latin.is_empty() {
+                out.push(std::mem::take(&mut latin));
+            }
+            out.push(c.to_string());
+        }
+    }
+    if !latin.is_empty() {
+        out.push(latin);
+    }
+    out
+}
+
+fn measure_w(hdc: *mut c_void, text: &str, fs: i32, weight: i32) -> i32 {
+    crate::gdi::measure_text(hdc, text, fs, weight).0
+}
+
+/// 按最大宽度为译文断行：中文逐字可断、英文单词整体不拆；
+/// 逗号/句号等闭合标点不置行首（允许轻微悬挂），开括号/开引号不留行尾。
+fn wrap_translated_text(
     hdc: *mut c_void,
-    lines: &[TranslatedLine],
+    text: &str,
+    fs: i32,
+    max_w: i32,
+    weight: i32,
+) -> Vec<String> {
+    let text = normalize_translation_text(text);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max_w = max_w.max(1);
+    let tokens = wrap_tokens(&text);
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for tok in tokens {
+        if tok == " " {
+            if !cur.is_empty() && !cur.ends_with(' ') {
+                cur.push(' ');
+            }
+            continue;
+        }
+        let cand = format!("{cur}{tok}");
+        if measure_w(hdc, cand.trim_end(), fs, weight) <= max_w {
+            cur = cand;
+            continue;
+        }
+        if cur.trim().is_empty() {
+            // 单个词宽于整行：按字符硬切
+            let mut piece = String::new();
+            for c in tok.chars() {
+                let mut test = piece.clone();
+                test.push(c);
+                if measure_w(hdc, &test, fs, weight) > max_w && !piece.is_empty() {
+                    lines.push(std::mem::take(&mut piece));
+                }
+                piece.push(c);
+            }
+            cur = piece;
+            continue;
+        }
+        if tok.chars().count() == 1 && tok.chars().next().is_some_and(is_closing_punct) {
+            // 标点不落行首，悬挂在上一行末尾
+            cur = cand;
+            continue;
+        }
+        // 行尾开括号/开引号随内容一起移到下一行
+        let mut carry = String::new();
+        loop {
+            let trimmed = cur.trim_end();
+            let Some(last) = trimmed.chars().last() else {
+                break;
+            };
+            if !is_opening_punct(last) {
+                break;
+            }
+            let new_len = trimmed.len() - last.len_utf8();
+            carry.insert(0, last);
+            cur.truncate(new_len);
+            while cur.ends_with(' ') {
+                cur.pop();
+            }
+        }
+        let line = cur.trim().to_string();
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        cur = format!("{carry}{tok}");
+    }
+    let last = cur.trim().to_string();
+    if !last.is_empty() {
+        lines.push(last);
+    }
+    lines
+}
+
+/// 按原文段落的位置与尺寸优化中文排版并生成译文块：
+/// - 以原文行高推算统一字号，按段落宽度重新断行；
+/// - 多行段落左对齐到原文左缘，各中文行落在对应原行的垂直位置；
+/// - 单行标签在原文框内水平/垂直居中；放不下时逐级缩小字号，尽量不超出原段落区域。
+fn layout_translated_block(
+    hdc: *mut c_void,
+    image: &ImageBuf,
+    ocr: &crate::ocr::OcrDoc,
+    para: &OcrParagraph,
+    translation: &str,
+) -> Option<TranslatedBlock> {
+    let text = normalize_translation_text(translation);
+    if text.is_empty() {
+        return None;
+    }
+    let mut members: Vec<(i32, i32, i32, i32)> = para
+        .lines
+        .iter()
+        .filter_map(|&i| ocr.lines.get(i).and_then(ocr_line_bounds))
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    members.sort_by_key(|m| (m.1, m.0, m.2, m.3));
+    let k = members.len();
+    let single = k == 1;
+    let bx0 = members.iter().map(|m| m.0).min().unwrap();
+    let by0 = members.iter().map(|m| m.1).min().unwrap();
+    let bx1 = members.iter().map(|m| m.2).max().unwrap();
+    let by1 = members.iter().map(|m| m.3).max().unwrap();
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    if bw <= 0 || bh <= 0 {
+        return None;
+    }
+    let mut hs: Vec<i32> = members.iter().map(|m| (m.3 - m.1).max(1)).collect();
+    hs.sort_unstable();
+    let med_h = hs[hs.len() / 2];
+    let max_h = *hs.last().unwrap();
+    let base_fs = ((med_h as f32) * 0.78).round().clamp(10.0, 96.0) as i32;
+    let weight = 600;
+
+    // 先在原文行高对应字号下断行；行数或高度放不下时逐级缩小字号。
+    let mut fs = base_fs;
+    let wrapped: Vec<String> = loop {
+        let wrapped = wrap_translated_text(hdc, &text, fs, bw, weight);
+        if wrapped.is_empty() {
+            return None;
+        }
+        let th = crate::gdi::measure_text(hdc, &wrapped[0], fs, weight).1;
+        let tol = ((fs as f32) * 0.65).round() as i32;
+        let width_ok = wrapped
+            .iter()
+            .all(|l| measure_w(hdc, l, fs, weight) <= bw + tol);
+        let lines_ok = if single { wrapped.len() == 1 } else { wrapped.len() <= k };
+        let height_ok = th <= max_h + 2;
+        if (lines_ok && height_ok && width_ok) || fs <= 8 {
+            break wrapped;
+        }
+        fs -= 1;
+    };
+    let dims: Vec<(i32, i32)> = wrapped
+        .iter()
+        .map(|l| crate::gdi::measure_text(hdc, l, fs, weight))
+        .collect();
+    let (bg, fg) = sample_line_colors(image, bx0, by0, bx1, by1);
+    let n = wrapped.len();
+    let mut out: Vec<TranslatedLine> = Vec::with_capacity(n);
+
+    if single && n == 1 {
+        // 单行标签：保持原框内居中
+        let (x0, y0, x1, y1) = members[0];
+        let (tw, th) = dims[0];
+        let tx = x0 + ((x1 - x0 - tw) / 2).max(0);
+        let ty = y0 + ((y1 - y0 - th) / 2).max(0);
+        out.push(TranslatedLine {
+            x: tx,
+            y: ty,
+            w: tw.max(1),
+            h: th.max(1),
+            fs,
+            text: wrapped[0].clone(),
+        });
+    } else if n <= k {
+        // 段落：左对齐原文左缘，第 i 行落在第 i 个原行的垂直位置
+        for (i, (line, (tw, th))) in wrapped.iter().zip(dims.iter()).enumerate() {
+            let (x0, y0, _x1, y1) = if single { members[0] } else { members[i] };
+            let slot_h = (y1 - y0).max(1);
+            let tx = if single { x0 } else { bx0 };
+            let ty = y0 + ((slot_h - *th) / 2).max(0);
+            out.push(TranslatedLine {
+                x: tx,
+                y: ty,
+                w: (*tw).max(1),
+                h: (*th).max(1),
+                fs,
+                text: line.clone(),
+            });
+        }
+    } else {
+        // 罕见回退：字号已缩到最小仍多于原文行数，按紧排行距向下排并扩展覆盖区
+        let pitch = dims[0].1.max(1) + 1;
+        for (i, (line, (tw, th))) in wrapped.iter().zip(dims.iter()).enumerate() {
+            out.push(TranslatedLine {
+                x: bx0,
+                y: by0 + i as i32 * pitch,
+                w: (*tw).max(1),
+                h: (*th).max(1),
+                fs,
+                text: line.clone(),
+            });
+        }
+    }
+
+    // 覆盖区域：原文段落并集（略微外扩盖住抗锯齿边缘），并纳入排版后文字的越界部分
+    let mut cx0 = bx0 - 2;
+    let mut cy0 = by0 - 1;
+    let mut cx1 = bx1 + 2;
+    let mut cy1 = by1 + 1;
+    for l in &out {
+        cx0 = cx0.min(l.x - 1);
+        cy0 = cy0.min(l.y - 1);
+        cx1 = cx1.max(l.x + l.w + 1);
+        cy1 = cy1.max(l.y + l.h + 1);
+    }
+    cx0 = cx0.clamp(0, image.w);
+    cy0 = cy0.clamp(0, image.h);
+    cx1 = cx1.clamp(cx0, image.w);
+    cy1 = cy1.clamp(cy0, image.h);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    Some(TranslatedBlock {
+        cover_x: cx0,
+        cover_y: cy0,
+        cover_w: cx1 - cx0,
+        cover_h: cy1 - cy0,
+        bg,
+        fg,
+        lines: out,
+        sources: para.lines.clone(),
+    })
+}
+
+/// 将译文块绘制到 DC：`scale` 为贴图缩放比，`(img_x, img_y)` 为图像在 DC 中的左上角。
+fn paint_translated_blocks(
+    hdc: *mut c_void,
+    blocks: &[TranslatedBlock],
     scale: f32,
     img_x: i32,
     img_y: i32,
 ) {
-    let sc = scale;
-    for l in lines {
-        let x = img_x + (l.x as f32 * sc).round() as i32;
-        let y = img_y + (l.y as f32 * sc).round() as i32;
-        let w = ((l.w as f32 * sc).round() as i32).max(1);
-        let h = ((l.h as f32 * sc).round() as i32).max(1);
-        // 稍向外扩 2px，盖住原文字的抗锯齿边缘
-        crate::gdi::fill_rect(
-            hdc,
-            Rect::new(x - 2, y - 1, w + 4, h + 2),
-            l.bg,
+    let sc = scale.max(0.01);
+    for b in blocks {
+        let cover = Rect::new(
+            img_x + (b.cover_x as f32 * sc).round() as i32,
+            img_y + (b.cover_y as f32 * sc).round() as i32,
+            ((b.cover_w as f32 * sc).round() as i32).max(1),
+            ((b.cover_h as f32 * sc).round() as i32).max(1),
         );
-        let mut fs = ((h as f32) * 0.78).round().clamp(10.0, 96.0) as i32;
-        loop {
-            let (tw, th) = crate::gdi::measure_text(hdc, &l.text, fs, 600);
-            if (tw <= w && th <= h + 2) || fs <= 9 {
-                break;
-            }
-            fs -= 1;
+        crate::gdi::fill_rect(hdc, cover, b.bg);
+        for l in &b.lines {
+            let x = img_x + (l.x as f32 * sc).round() as i32;
+            let y = img_y + (l.y as f32 * sc).round() as i32;
+            let fs = ((l.fs as f32 * sc).round() as i32).clamp(6, 400);
+            crate::gdi::text_at(hdc, x, y, &l.text, fs, b.fg, 600);
         }
-        let (tw, th) = crate::gdi::measure_text(hdc, &l.text, fs, 600);
-        let tx = x + ((w - tw) / 2).max(0);
-        let ty = y + ((h - th) / 2).max(0);
-        crate::gdi::text_at(hdc, tx, ty, &l.text, fs, l.fg, 600);
     }
 }
 
-/// 在原文字位置绘制译文：覆盖原文区域并居中绘制自适应字号的中文。
+/// 在原文字位置绘制译文（排版在 OCR 完成后已按原文位置优化）。
 fn paint_pin_translation(hdc: *mut c_void, pin: &Pin, g: &PinGeom) {
     if !pin.show_translate {
         return;
     }
-    let Some(lines) = pin.translated.as_ref() else {
+    let Some(blocks) = pin.translated.as_ref() else {
         return;
     };
-    paint_translated_lines(hdc, lines, pin.scale, g.img_x, g.img_y);
+    paint_translated_blocks(hdc, blocks, pin.scale, g.img_x, g.img_y);
 }
 
 /// 离屏渲染翻译后的贴图（原图像素 + 原位译文覆盖，1:1 比例，无边框/选区），
@@ -2408,9 +2886,9 @@ fn render_translated_pin_image(pin: &Pin) -> Option<ImageBuf> {
         return None;
     }
     let dib = Dib::from_image(base)?;
-    if let Some(lines) = pin.translated.as_ref() {
-        if !lines.is_empty() {
-            paint_translated_lines(dib.hdc, lines, 1.0, 0, 0);
+    if let Some(blocks) = pin.translated.as_ref() {
+        if !blocks.is_empty() {
+            paint_translated_blocks(dib.hdc, blocks, 1.0, 0, 0);
         }
     }
     Some(dib.to_image())
@@ -2452,67 +2930,56 @@ fn paint_pin_translate_hint(hdc: *mut c_void, pin: &Pin, g: &PinGeom) {
     );
 }
 
-/// 把单行原位译文转成 OCR 行：整行译文作为一个词，按估算的字形宽度在行框内居中定位，
-/// 使其位置与绘制出的译文一致。
+/// 把排版后的一行译文转成 OCR 行：直接使用排版阶段实测的文本位置与尺寸。
 fn translated_ocr_line(l: &TranslatedLine) -> Option<crate::ocr::OcrLine> {
     let text = l.text.trim();
     if text.is_empty() || l.w <= 0 || l.h <= 0 {
         return None;
     }
-    // 中日韩全角字符按 1 字宽、ASCII 按约 0.56 字宽估算；与绘制时的自适应字号保持一致
-    let units: f32 = text
-        .chars()
-        .map(|c| if c.is_ascii() { 0.56 } else { 1.0 })
-        .sum();
-    if units <= 0.0 {
-        return None;
-    }
-    let mut fs = ((l.h as f32) * 0.78).round().clamp(10.0, 96.0);
-    fs = (fs.min(l.w as f32 / units)).max(1.0);
-    let tw = ((units * fs).round() as i32).clamp(1, l.w);
-    let x = l.x + (l.w - tw) / 2;
     Some(crate::ocr::OcrLine {
         words: vec![crate::ocr::OcrWord {
             text: text.to_string(),
-            x,
+            x: l.x,
             y: l.y,
-            w: tw,
+            w: l.w,
             h: l.h,
         }],
         space_before: vec![false],
     })
 }
 
-/// 合成「翻译后画面」的 OCR 文本层：与原图 OCR 行一一对应，已翻译的行替换为译文框，
+/// 合成「翻译后画面」的 OCR 文本层：被翻译段落覆盖的原 OCR 行替换为排版后的中文行，
 /// 未被翻译（保持原样显示）的行沿用原 OCR 词语与位置，等价于识别翻译后渲染出的图片。
 fn build_translate_ocr(
     orig: &crate::ocr::OcrDoc,
-    lines: &[TranslatedLine],
+    blocks: &[TranslatedBlock],
 ) -> crate::ocr::OcrDoc {
     let mut doc = crate::ocr::OcrDoc::default();
-    let mut used = vec![false; lines.len()];
-    for line in &orig.lines {
-        let (x0, y0, x1, y1) = line.bounds();
-        let (lw, lh) = (x1 - x0, y1 - y0);
-        let mut replaced = None;
-        for (i, t) in lines.iter().enumerate() {
-            if !used[i] && t.x == x0 && t.y == y0 && t.w == lw && t.h == lh {
-                used[i] = true;
-                replaced = translated_ocr_line(t);
-                break;
+    let mut replaced: Vec<Option<usize>> = vec![None; orig.lines.len()];
+    for (bi, b) in blocks.iter().enumerate() {
+        for &li in &b.sources {
+            if li < orig.lines.len() {
+                replaced[li] = Some(bi);
             }
         }
-        if let Some(ocr_line) = replaced {
-            doc.lines.push(ocr_line);
-        } else if !line.words.is_empty() {
-            doc.lines.push(line.clone());
-        }
     }
-    // 理论上译文行都来自原 OCR 行；若有未匹配到的译文行仍追加，避免丢失可选中文本
-    for (i, t) in lines.iter().enumerate() {
-        if !used[i] {
-            if let Some(ocr_line) = translated_ocr_line(t) {
-                doc.lines.push(ocr_line);
+    let mut emitted = vec![false; blocks.len()];
+    for (li, line) in orig.lines.iter().enumerate() {
+        match replaced[li] {
+            Some(bi) => {
+                if !emitted[bi] {
+                    emitted[bi] = true;
+                    for tl in &blocks[bi].lines {
+                        if let Some(ol) = translated_ocr_line(tl) {
+                            doc.lines.push(ol);
+                        }
+                    }
+                }
+            }
+            None => {
+                if !line.words.is_empty() {
+                    doc.lines.push(line.clone());
+                }
             }
         }
     }
@@ -3321,16 +3788,16 @@ impl Engine {
                     let res = unsafe { *Box::from_raw(boxed) };
                     if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
                         crate::engine_log(format!(
-                            "pin translate done: {} lines / {} translated",
+                            "pin translate done: {} lines / {} blocks",
                             res.ocr.lines.len(),
-                            res.lines.len()
+                            res.blocks.len()
                         ));
-                        let tr_doc = build_translate_ocr(&res.ocr, &res.lines);
+                        let tr_doc = build_translate_ocr(&res.ocr, &res.blocks);
                         pin.ocr = Some(res.ocr);
                         pin.ocr_sel = None;
                         pin.ocr_dragging = false;
                         pin.translate_ocr = Some(tr_doc);
-                        pin.translated = Some(res.lines);
+                        pin.translated = Some(res.blocks);
                         pin.show_translate = true;
                         // 备份翻译贴图：与既有的原贴图备份（`-s`）同主干，保存为 `<stem>-t`
                         if let Some(stem) = pin.backup_stem.clone() {
@@ -3979,42 +4446,54 @@ impl Engine {
                     }
                 };
                 let texts: Vec<String> = ocr.lines.iter().map(ocr_line_text).collect();
-                let lines = if texts.is_empty() {
+                // 1) OCR 完成后先按原位文字位置把相邻行归并成段落
+                let paras = group_ocr_paragraphs(&ocr, &texts);
+                let para_texts: Vec<String> = paras
+                    .iter()
+                    .map(|p| {
+                        let parts: Vec<String> =
+                            p.lines.iter().map(|&i| texts[i].clone()).collect();
+                        join_paragraph_text(&parts)
+                    })
+                    .collect();
+                // 2) 整段送入翻译保留上下文，再按原段落位置重新排版中文
+                let blocks: Vec<TranslatedBlock> = if para_texts.is_empty() {
                     Vec::new()
                 } else {
-                    match crate::translate::translate_lines(&texts) {
-                        Ok(out) => texts
-                            .iter()
-                            .zip(out.into_iter())
-                            .zip(ocr.lines.iter())
-                            .filter_map(|((orig, tr), line)| {
-                                let tr = tr.trim().to_string();
-                                if tr.is_empty() || tr == orig.trim() {
-                                    return None;
+                    match crate::translate::translate_lines(&para_texts) {
+                        Ok(out) if out.len() == paras.len() => {
+                            let measure = crate::gdi::Dib::new(8, 8);
+                            let hdc = measure
+                                .as_ref()
+                                .map(|d| d.hdc)
+                                .unwrap_or(std::ptr::null_mut());
+                            let mut blocks = Vec::new();
+                            if hdc.is_null() {
+                                crate::engine_log("pin translate layout: no measure dc");
+                            } else {
+                                for ((para, orig), tr) in
+                                    paras.iter().zip(para_texts.iter()).zip(out.iter())
+                                {
+                                    if tr.trim().is_empty() || tr.trim() == orig.trim() {
+                                        continue;
+                                    }
+                                    if let Some(b) =
+                                        layout_translated_block(hdc, &image, &ocr, para, tr)
+                                    {
+                                        blocks.push(b);
+                                    }
                                 }
-                                let (x0, y0, x1, y1) = line.bounds();
-                                if x1 <= x0 || y1 <= y0 {
-                                    return None;
-                                }
-                                let (bg, fg) = sample_line_colors(&image, x0, y0, x1, y1);
-                                Some(TranslatedLine {
-                                    x: x0,
-                                    y: y0,
-                                    w: x1 - x0,
-                                    h: y1 - y0,
-                                    text: tr,
-                                    bg,
-                                    fg,
-                                })
-                            })
-                            .collect(),
+                            }
+                            blocks
+                        }
+                        Ok(_) => Vec::new(),
                         Err(e) => {
                             crate::engine_log(format!("pin translate failed: {e}"));
                             Vec::new()
                         }
                     }
                 };
-                let done = Box::into_raw(Box::new(PinTranslateDone { ocr, lines }));
+                let done = Box::into_raw(Box::new(PinTranslateDone { ocr, blocks }));
                 unsafe {
                     PostMessageW(
                         ctrl as HWND,
@@ -6491,14 +6970,22 @@ mod tests {
             h: 100,
             px: vec![rgb(0xFFFFFF); 240 * 100],
         };
-        pin.translated = Some(vec![TranslatedLine {
-            x: 20,
-            y: 30,
-            w: 180,
-            h: 28,
-            text: "你好世界".into(),
+        pin.translated = Some(vec![TranslatedBlock {
+            cover_x: 18,
+            cover_y: 29,
+            cover_w: 184,
+            cover_h: 30,
             bg: rgb(0x202020),
             fg: rgb(0xFFFFFF),
+            lines: vec![TranslatedLine {
+                x: 30,
+                y: 32,
+                w: 120,
+                h: 22,
+                fs: 18,
+                text: "你好世界".into(),
+            }],
+            sources: vec![],
         }]);
         let out = render_translated_pin_image(&pin).unwrap();
         assert_eq!((out.w, out.h), (240, 100));
@@ -6527,21 +7014,28 @@ mod tests {
                 ocr_sample_line(&[("100", 10, 60, 30, 24)], &[false]),
             ],
         };
-        let lines = vec![TranslatedLine {
-            x: 10,
-            y: 20,
-            w: 190,
-            h: 24,
-            text: "你好世界".into(),
+        let blocks = vec![TranslatedBlock {
+            cover_x: 8,
+            cover_y: 19,
+            cover_w: 194,
+            cover_h: 26,
             bg: 0,
             fg: 0,
+            lines: vec![TranslatedLine {
+                x: 30,
+                y: 20,
+                w: 150,
+                h: 24,
+                fs: 18,
+                text: "你好世界".into(),
+            }],
+            sources: vec![0],
         }];
-        let tr = build_translate_ocr(&orig, &lines);
-        // 已翻译行替换为译文，未翻译行（如纯数字）沿用原 OCR 内容
+        let tr = build_translate_ocr(&orig, &blocks);
+        // 已翻译段落替换为排版后的译文行，未翻译行（如纯数字）沿用原 OCR 内容
         assert_eq!(tr.lines.len(), 2);
         let w = &tr.lines[0].words[0];
         assert_eq!(w.text, "你好世界");
-        // 译文框在行框内居中，宽度按字形估算不超过行框
         assert!(w.x >= 10 && w.x + w.w <= 200);
         assert_eq!((w.y, w.h), (20, 24));
         assert_eq!(tr.lines[1].words[0].text, "100");
@@ -6561,6 +7055,128 @@ mod tests {
                 .text,
             "Hello"
         );
+    }
+
+    #[test]
+    fn normalize_translation_text_fixes_chinese_punctuation_and_spacing() {
+        assert_eq!(
+            normalize_translation_text(" 你好 , 世界 !  "),
+            "你好，世界！"
+        );
+        assert_eq!(
+            normalize_translation_text("保存您的更改， 然后关闭窗口。"),
+            "保存您的更改，然后关闭窗口。"
+        );
+        // 小数、英文域名与中英混排空格保持原样
+        assert_eq!(normalize_translation_text("版本 3.14 已发布"), "版本 3.14 已发布");
+        assert_eq!(normalize_translation_text("open example.com now"), "open example.com now");
+        // 中文句末半角句点转全角
+        assert_eq!(normalize_translation_text("你好."), "你好。");
+        // 省略号不被误转为句号
+        assert_eq!(normalize_translation_text("等等..."), "等等...");
+    }
+
+    #[test]
+    fn group_ocr_paragraphs_merges_wrapped_lines_by_position() {
+        let ocr = crate::ocr::OcrDoc {
+            lines: vec![
+                ocr_sample_line(&[("Save", 10, 20, 60, 20)], &[false]),
+                ocr_sample_line(&[("before", 10, 44, 90, 20)], &[false]),
+                ocr_sample_line(&[("Click", 10, 120, 70, 20)], &[false]),
+                ocr_sample_line(&[("•", 10, 144, 10, 18), ("item", 24, 144, 50, 18)], &[false, true]),
+            ],
+        };
+        let texts: Vec<String> = ocr.lines.iter().map(ocr_line_text).collect();
+        let paras = group_ocr_paragraphs(&ocr, &texts);
+        // 前两行行距/高度/左缘一致 → 合并为一段；中间空隙大另起一段；项目符号行另起一段
+        assert_eq!(paras.len(), 3);
+        assert_eq!(paras[0].lines, vec![0, 1]);
+        assert_eq!(paras[1].lines, vec![2]);
+        assert_eq!(paras[2].lines, vec![3]);
+        // 行尾连字符断词合并、常规行以空格连接
+        assert_eq!(
+            join_paragraph_text(&["trans-".to_string(), "lation".to_string()]),
+            "translation"
+        );
+        assert_eq!(
+            join_paragraph_text(&["Save your".to_string(), "changes.".to_string()]),
+            "Save your changes."
+        );
+    }
+
+    #[test]
+    fn layout_translated_block_optimizes_chinese_typography() {
+        let dib = Dib::new(8, 8).unwrap();
+        let hdc = dib.hdc;
+
+        // 断行：中文逐字可断，标点不落行首
+        let wrapped = wrap_translated_text(hdc, "你好，欢迎使用截图翻译功能。", 20, 90, 600);
+        assert!(wrapped.len() >= 2, "wrapped = {wrapped:?}");
+        for line in &wrapped {
+            assert!(!line.starts_with('，') && !line.starts_with('。'));
+            let (tw, _) = crate::gdi::measure_text(hdc, line, 20, 600);
+            assert!(tw <= 90 + 14, "line {line:?} width {tw}");
+        }
+
+        let image = ImageBuf {
+            w: 400,
+            h: 200,
+            px: vec![rgb(0xFFFFFF); 400 * 200],
+        };
+        // 两行段落：按原文左缘左对齐、统一字号、行数不超过原行数
+        let ocr = crate::ocr::OcrDoc {
+            lines: vec![
+                crate::ocr::OcrLine {
+                    words: vec![
+                        crate::ocr::OcrWord { text: "Save".into(), x: 20, y: 20, w: 50, h: 20 },
+                        crate::ocr::OcrWord { text: "your".into(), x: 80, y: 20, w: 40, h: 20 },
+                    ],
+                    space_before: vec![false, true],
+                },
+                crate::ocr::OcrLine {
+                    words: vec![crate::ocr::OcrWord {
+                        text: "changes.".into(),
+                        x: 20,
+                        y: 44,
+                        w: 90,
+                        h: 20,
+                    }],
+                    space_before: vec![false],
+                },
+            ],
+        };
+        let para = OcrParagraph { lines: vec![0, 1] };
+        let block = layout_translated_block(
+            hdc,
+            &image,
+            &ocr,
+            &para,
+            "保存您的更改，然后在关闭窗口之前确认。",
+        )
+        .unwrap();
+        assert!(!block.lines.is_empty() && block.lines.len() <= 2);
+        // 左对齐到原文段落左缘（20），行高/字号统一
+        for l in &block.lines {
+            assert_eq!(l.x, 20);
+            assert_eq!(l.fs, block.lines[0].fs);
+        }
+        // 覆盖区覆盖原文两行并略微外扩
+        assert!(block.cover_x <= 18 && block.cover_y <= 19);
+        assert!(block.cover_x + block.cover_w >= 112);
+        assert!(block.cover_y + block.cover_h >= 65);
+
+        // 单行标签：在原行框内水平/垂直居中
+        let ocr1 = crate::ocr::OcrDoc {
+            lines: vec![ocr_sample_line(&[("Settings", 20, 30, 160, 24)], &[false])],
+        };
+        let para1 = OcrParagraph { lines: vec![0] };
+        let b1 = layout_translated_block(hdc, &image, &ocr1, &para1, "设置").unwrap();
+        assert_eq!(b1.lines.len(), 1);
+        let l = &b1.lines[0];
+        assert!(l.x > 20 && l.x + l.w < 180);
+        let line_center = l.x + l.w / 2;
+        assert!((line_center - 100).abs() <= 2, "center = {line_center}");
+        assert!(l.y >= 30 && l.y + l.h <= 60, "single line y={} h={}", l.y, l.h);
     }
 
     #[test]
