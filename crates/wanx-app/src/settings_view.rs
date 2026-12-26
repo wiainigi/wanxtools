@@ -1058,7 +1058,7 @@ impl SettingsView {
 
     fn set_shot_save_quality(&mut self, quality: u32, cx: &mut Context<Self>) {
         let mut ss = shot_settings(&self.config);
-        let quality = quality.clamp(50, 100);
+        let quality = quality.clamp(10, 100);
         if ss.save_quality == quality {
             return;
         }
@@ -3761,7 +3761,7 @@ impl SettingsView {
         }
 
         let mut quality_row = div().flex().items_center().flex_wrap().gap(px(6.));
-        for q in (50u32..=100).step_by(5) {
+        for q in (10u32..=100).step_by(10) {
             quality_row = quality_row.child(pill(
                 &format!("shot-quality-{q}"),
                 &format!("{q}"),
@@ -3813,7 +3813,7 @@ impl SettingsView {
                 ))
                 .child(section_label_small("保存格式", &p))
                 .child(format_row)
-                .child(section_label_small("保存质量（JPG / WebP，50–100，步进 5）", &p))
+                .child(section_label_small("保存质量（10–100，步进 10，默认 80）", &p))
                 .child(quality_row)
                 .child(section_label_small("标记边框粗细（选区 / 录制区域 / 钉图，1–8）", &p))
                 .child(border_row)
@@ -3822,7 +3822,7 @@ impl SettingsView {
                 .child(section_label_small("放大镜颜色模式", &p))
                 .child(color_row)
                 .child(note(
-                    "· 默认保存为 PNG；JPG / WebP 使用所选质量压缩；截图遮罩透明度可拖动滑块左右调节（值越大遮罩越淡、保留的画面亮度越高，最小 20%，默认 60%）。",
+                    "· 默认保存为 JPG（格式顺序：JPG、PNG、WebP）；JPG 固定 4:2:0 色度采样并启用优化哈夫曼表，WebP 低于 100 按所选质量有损压缩（100 为无损），PNG 低于 100 按所选质量量化调色板（100 为无损 RGB）；截图遮罩透明度可拖动滑块左右调节（值越大遮罩越淡、保留的画面亮度越高，最小 20%，默认 60%）。",
                 ))
                 .child(note(
                     "· HEX 显示为 #RRGGBB，RGB 显示为 rgb(r, g, b)；框选阶段按 Shift 切换并自动保存为默认模式，按 C 复制当前像素色值后自动退出截图。",

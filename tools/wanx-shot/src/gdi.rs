@@ -304,7 +304,95 @@ impl ImageBuf {
         Self::encode_png_rgb(path, &self.to_rgb(), w, h)
     }
 
-    /// 按指定格式与质量（50–100）保存截图。WebP 使用无损编码。
+    /// 按保存质量量化调色板后保存为索引色 PNG（质量 10–100 映射到约 8–220 色）。
+    fn encode_png_indexed(
+        path: &std::path::Path,
+        rgb: &[u8],
+        w: u32,
+        h: u32,
+        quality: u32,
+    ) -> Result<(), String> {
+        let q = quality.clamp(10, 100);
+        // 质量 10–100 映射到约 8–220 色调色板（指数曲线，低质量色数下降更快）。
+        let colors = (2f64.powf(2.5 + q as f64 * 0.055).round() as usize).clamp(4, 220);
+        let px = w as usize * h as usize;
+        // 训练样本上限约 20 万像素，避免大图量化过慢；索引映射仍覆盖全部像素。
+        let stride = px.div_ceil(200_000).max(1);
+        let mut samples = Vec::with_capacity((px / stride + 1) * 4);
+        for i in (0..px).step_by(stride) {
+            let p = &rgb[i * 3..i * 3 + 3];
+            samples.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        let speed = match q {
+            0..=30 => 10,
+            31..=60 => 6,
+            _ => 4,
+        };
+        let nq = color_quant::NeuQuant::new(speed, colors, &samples);
+        let palette = nq.color_map_rgb();
+        let mut indices = vec![0u8; px];
+        for (i, out) in indices.iter_mut().enumerate() {
+            let p = &rgb[i * 3..i * 3 + 3];
+            *out = nq.index_of(&[p[0], p[1], p[2], 255]) as u8;
+        }
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::new(file);
+        let mut enc = png::Encoder::new(writer, w, h);
+        enc.set_color(png::ColorType::Indexed);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_palette(palette);
+        enc.set_compression(png::Compression::High);
+        enc.set_filter(png::Filter::NoFilter);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer
+            .write_image_data(&indices)
+            .map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())
+    }
+
+    /// 按质量保存 WebP：低于 100 使用有损 VP8，100 使用无损。
+    fn encode_webp_rgb(
+        path: &std::path::Path,
+        rgb: &[u8],
+        w: u32,
+        h: u32,
+        quality: u32,
+    ) -> Result<(), String> {
+        let q = quality.clamp(10, 100) as u8;
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::new(file);
+        let mut params = image_webp::EncoderParams::default();
+        params.use_lossy = q < 100;
+        params.lossy_quality = q;
+        let mut enc = image_webp::WebPEncoder::new(writer);
+        enc.set_params(params);
+        enc.encode(rgb, w, h, image_webp::ColorType::Rgb8)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 按质量保存 JPG：固定 4:2:0 色度采样 + 优化哈夫曼表 + 渐进式编码以提升压缩率。
+    fn encode_jpg_rgb(
+        path: &std::path::Path,
+        rgb: &[u8],
+        w: u32,
+        h: u32,
+        quality: u32,
+    ) -> Result<(), String> {
+        if w > u16::MAX as u32 || h > u16::MAX as u32 {
+            return Err("图片尺寸超出 JPG 编码上限".into());
+        }
+        let q = quality.clamp(10, 100) as u8;
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::new(file);
+        let mut enc = jpeg_encoder::Encoder::new(writer, q);
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+        enc.set_optimized_huffman_tables(true);
+        enc.set_progressive(true);
+        enc.encode(rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 按指定格式与质量（10–100）保存截图。
     pub fn save_image(
         &self,
         path: &std::path::Path,
@@ -312,27 +400,20 @@ impl ImageBuf {
         quality: u32,
     ) -> Result<(), String> {
         use crate::settings::SaveFormat;
-        use image::ExtendedColorType;
         let w = self.w.max(1) as u32;
         let h = self.h.max(1) as u32;
-        let q = quality.clamp(1, 100) as u8;
+        let q = quality.clamp(10, 100);
+        let rgb = self.to_rgb();
         match format {
-            SaveFormat::Png => Self::encode_png_rgb(path, &self.to_rgb(), w, h),
-            SaveFormat::Jpg => {
-                let rgb = self.to_rgb();
-                let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-                let writer = std::io::BufWriter::new(file);
-                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, q);
-                enc.encode(&rgb, w, h, ExtendedColorType::Rgb8)
-                    .map_err(|e| e.to_string())
+            SaveFormat::Png => {
+                if q >= 100 {
+                    Self::encode_png_rgb(path, &rgb, w, h)
+                } else {
+                    Self::encode_png_indexed(path, &rgb, w, h, q)
+                }
             }
-            SaveFormat::Webp => {
-                let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-                let writer = std::io::BufWriter::new(file);
-                let enc = image::codecs::webp::WebPEncoder::new_lossless(writer);
-                enc.encode(&self.to_rgba(), w, h, ExtendedColorType::Rgba8)
-                    .map_err(|e| e.to_string())
-            }
+            SaveFormat::Jpg => Self::encode_jpg_rgb(path, &rgb, w, h, q),
+            SaveFormat::Webp => Self::encode_webp_rgb(path, &rgb, w, h, q),
         }
     }
 
@@ -1165,6 +1246,69 @@ mod tests {
             assert_eq!(decoded.width(), 32);
             assert_eq!(decoded.height(), 24);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 噪声 + 渐变的测试图，确保有损/无损与质量差异明显。
+    fn noise_image(w: i32, h: i32) -> ImageBuf {
+        let mut img = ImageBuf::new(w, h);
+        let mut seed: u32 = 0x1234_5678;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (seed >> 24) & 0x3f;
+                let r = ((x * 255 / w.max(1)) as u32 + n) & 0xff;
+                let g = ((y * 255 / h.max(1)) as u32 + n) & 0xff;
+                let b = (((x + y) * 255 / (w + h).max(1)) as u32 + n) & 0xff;
+                img.set(x, y, 0xFF00_0000 | (r << 16) | (g << 8) | b);
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn quality_controls_output_size_for_every_format() {
+        let img = noise_image(96, 64);
+        let dir = std::env::temp_dir().join(format!("wanx-shot-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let size_at = |fmt: SaveFormat, q: u32| {
+            let p = dir.join(format!("{}_{}.{}", fmt.ext(), q, fmt.ext()));
+            img.save_image(&p, fmt, q).unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            let decoded = image::open(&p).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (96, 64));
+            bytes.len()
+        };
+        for fmt in [SaveFormat::Jpg, SaveFormat::Webp] {
+            let low = size_at(fmt, 20);
+            let high = size_at(fmt, 90);
+            assert!(low < high, "{:?}: q20={} q90={}", fmt, low, high);
+        }
+        // WebP 100 为无损，噪声图上应大于有损 90。
+        assert!(size_at(SaveFormat::Webp, 100) > size_at(SaveFormat::Webp, 90));
+        // PNG 低于 100 按质量量化调色板，体积随质量下降；100 为无损且像素完全还原。
+        let mut png_sizes = Vec::new();
+        for q in [10u32, 20, 30, 40, 50, 60, 70, 80, 90] {
+            png_sizes.push((q, size_at(SaveFormat::Png, q)));
+        }
+        for pair in png_sizes.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].1,
+                "PNG q{}={} should be smaller than q{}={}",
+                pair[0].0,
+                pair[0].1,
+                pair[1].0,
+                pair[1].1
+            );
+        }
+        let png_lossless = size_at(SaveFormat::Png, 100);
+        assert!(png_sizes.last().unwrap().1 < png_lossless);
+        let p = dir.join("lossless.png");
+        img.save_image(&p, SaveFormat::Png, 100).unwrap();
+        let decoded = image::open(&p).unwrap().to_rgb8();
+        let expected = img.to_rgb();
+        assert_eq!(decoded.as_raw(), &expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

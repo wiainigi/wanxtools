@@ -4,18 +4,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// 截图保存格式。
+/// 截图保存格式（界面按 JPG、PNG、WebP 顺序展示，默认 JPG）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SaveFormat {
     #[default]
-    Png,
     Jpg,
+    Png,
     Webp,
 }
 
 impl SaveFormat {
-    pub const ALL: [SaveFormat; 3] = [SaveFormat::Png, SaveFormat::Jpg, SaveFormat::Webp];
+    pub const ALL: [SaveFormat; 3] = [SaveFormat::Jpg, SaveFormat::Png, SaveFormat::Webp];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -194,7 +194,7 @@ pub struct ShotSettings {
     pub color_mode: ColorMode,
     /// 截图保存格式。
     pub save_format: SaveFormat,
-    /// 截图保存质量（50–100，步进 5），用于 JPG / WebP。
+    /// 截图保存质量（10–100，步进 10，默认 80），JPG / PNG / WebP 均按该值控制压缩。
     pub save_quality: u32,
     /// 截图标记边框粗细（选区 / 录制 / 钉图共同使用）。
     pub border_width: u32,
@@ -229,7 +229,7 @@ impl Default for ShotSettings {
         Self {
             capture_enabled: true,
             color_mode: ColorMode::Hex,
-            save_format: SaveFormat::Png,
+            save_format: SaveFormat::Jpg,
             save_quality: 80,
             border_width: 2,
             mask_transparency: 60,
@@ -262,8 +262,8 @@ impl ShotSettings {
     pub fn clamp(&mut self) {
         self.gif_fps = self.gif_fps.clamp(5, 30);
         self.video_fps = self.video_fps.clamp(10, 60);
-        self.save_quality = self.save_quality.clamp(50, 100);
-        self.save_quality = ((self.save_quality + 2) / 5 * 5).clamp(50, 100);
+        self.save_quality = self.save_quality.clamp(10, 100);
+        self.save_quality = ((self.save_quality + 5) / 10 * 10).clamp(10, 100);
         self.border_width = self.border_width.clamp(1, 8);
         self.mask_transparency =
             ((self.mask_transparency.clamp(20, 100) + 2) / 5 * 5).clamp(20, 100);
@@ -293,5 +293,48 @@ impl ShotSettings {
             style.color = accent & 0x00ff_ffff;
         }
         self.draw_tools.insert(key.to_string(), style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_format_order_and_default_is_jpg() {
+        assert_eq!(SaveFormat::default(), SaveFormat::Jpg);
+        assert_eq!(
+            SaveFormat::ALL,
+            [SaveFormat::Jpg, SaveFormat::Png, SaveFormat::Webp]
+        );
+    }
+
+    #[test]
+    fn save_quality_is_ten_step_and_default_80() {
+        let mut s = ShotSettings::default();
+        assert_eq!(s.save_quality, 80);
+        assert_eq!(s.save_format, SaveFormat::Jpg);
+        for (input, expect) in [
+            (10, 10),
+            (14, 10),
+            (15, 20),
+            (84, 80),
+            (99, 100),
+            (100, 100),
+        ] {
+            s.save_quality = input;
+            s.clamp();
+            assert_eq!(s.save_quality, expect, "input {input}");
+        }
+        s.save_quality = 0;
+        s.clamp();
+        assert_eq!(s.save_quality, 10);
+        s.save_quality = 200;
+        s.clamp();
+        assert_eq!(s.save_quality, 100);
+        let parsed = ShotSettings::from_value(&serde_json::json!({"save_quality": 53}));
+        assert_eq!(parsed.save_quality, 50);
+        let old = ShotSettings::from_value(&serde_json::json!({"save_format": "png"}));
+        assert_eq!(old.save_format, SaveFormat::Png);
     }
 }

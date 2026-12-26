@@ -3954,7 +3954,7 @@ impl Engine {
             .session
             .as_ref()
             .map(|s| (s.settings.save_format, s.settings.save_quality))
-            .unwrap_or((SaveFormat::Png, 80));
+            .unwrap_or((SaveFormat::Jpg, 80));
         self.begin_save(PendingKind::Image {
             img,
             format,
