@@ -196,7 +196,7 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         id: "screenshot_tool",
-        name: "截图工具",
+        name: "屏幕工具",
         group: "工具设置",
         description: "框选截图、标注编辑、长截图、贴图、GIF / 视频录制与二维码识别",
         default_shortcut: Some("f1"),
@@ -229,7 +229,7 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         name: "文件贴图",
         group: "工具设置",
         description: "在资源管理器中选中图片文件后按快捷键直接贴图",
-        default_shortcut: Some("f2"),
+        default_shortcut: Some("alt-f2"),
         default_enabled: true,
         cache_dir: "wanx-shot",
         hidden: true,
@@ -519,6 +519,25 @@ impl Config {
         {
             translate.shortcut = Some("ctrl-shift-f1".to_string());
         }
+        // 文件贴图历史默认值迁移：旧默认 F2、随后短暂默认的 Shift+F2 统一迁移为 Alt+F2；
+        // 迁移后写入标记，之后用户手动设置（包括改回旧快捷键）不再被覆盖。
+        if let Some(file_pin) = self.tools.get_mut("screenshot_file_pin") {
+            let migrated = file_pin
+                .settings
+                .as_object()
+                .and_then(|s| s.get("alt_f2_shortcut_migrated"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !migrated {
+                if matches!(file_pin.shortcut.as_deref(), Some("f2" | "shift-f2")) {
+                    file_pin.shortcut = Some("alt-f2".to_string());
+                }
+                if let Some(settings) = file_pin.settings.as_object_mut() {
+                    settings.insert("legacy_f2_shortcut_migrated".to_string(), Value::Bool(true));
+                    settings.insert("alt_f2_shortcut_migrated".to_string(), Value::Bool(true));
+                }
+            }
+        }
         self.migrate_key_echo_settings();
     }
 
@@ -755,7 +774,7 @@ mod tests {
         );
         assert_eq!(
             cfg.tool("screenshot_file_pin").shortcut.as_deref(),
-            Some("f2")
+            Some("alt-f2")
         );
         assert_eq!(
             cfg.tool("screenshot_last_pin").shortcut.as_deref(),
@@ -767,7 +786,7 @@ mod tests {
             .any(|(s, id)| s == "ctrl-f1" && id == "screenshot_quick_pin"));
         assert!(routes
             .iter()
-            .any(|(s, id)| s == "f2" && id == "screenshot_file_pin"));
+            .any(|(s, id)| s == "alt-f2" && id == "screenshot_file_pin"));
         assert!(routes
             .iter()
             .any(|(s, id)| s == "ctrl-f2" && id == "screenshot_last_pin"));
@@ -790,11 +809,47 @@ mod tests {
         );
         assert_eq!(
             legacy.tool("screenshot_file_pin").shortcut.as_deref(),
-            Some("f2")
+            Some("alt-f2")
         );
         assert_eq!(
             legacy.tool("screenshot_last_pin").shortcut.as_deref(),
             Some("ctrl-f2")
+        );
+
+        // 旧版本已保存的 F2 或 Shift+F2（文件贴图旧默认）升级后迁移为 Alt+F2；
+        // 迁移标记写入后，用户手动改为其他快捷键不会被再次覆盖。
+        for legacy_shortcut in ["f2", "shift-f2"] {
+            let json = format!(
+                r#"{{"tools":{{"screenshot_file_pin":{{"enabled":true,"shortcut":"{legacy_shortcut}","settings":{{}}}}}}}}"#
+            );
+            let mut old: Config = serde_json::from_str(&json).unwrap();
+            old.normalize();
+            assert_eq!(
+                old.tool("screenshot_file_pin").shortcut.as_deref(),
+                Some("alt-f2")
+            );
+            old.tools.get_mut("screenshot_file_pin").unwrap().shortcut =
+                Some("alt-p".to_string());
+            old.normalize();
+            assert_eq!(old.tool("screenshot_file_pin").shortcut.as_deref(), Some("alt-p"));
+        }
+        // 已迁移过旧默认（保留 legacy 标记）的配置仍会迁移到 Alt+F2。
+        let mut shift_migrated: Config = serde_json::from_str(
+            r#"{"tools":{"screenshot_file_pin":{"enabled":true,"shortcut":"shift-f2","settings":{"legacy_f2_shortcut_migrated":true}}}}"#,
+        )
+        .unwrap();
+        shift_migrated.normalize();
+        assert_eq!(
+            shift_migrated.tool("screenshot_file_pin").shortcut.as_deref(),
+            Some("alt-f2")
+        );
+        // 用户迁移后手动选择的 Shift+F2 不再被覆盖。
+        shift_migrated.tools.get_mut("screenshot_file_pin").unwrap().shortcut =
+            Some("shift-f2".to_string());
+        shift_migrated.normalize();
+        assert_eq!(
+            shift_migrated.tool("screenshot_file_pin").shortcut.as_deref(),
+            Some("shift-f2")
         );
 
         // 用户自定义的翻译快捷键保持不变。

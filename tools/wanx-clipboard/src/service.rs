@@ -8,9 +8,13 @@ use crate::settings::ClipboardSettings;
 static MAX_ITEMS: AtomicUsize = AtomicUsize::new(crate::settings::MAX_ITEMS_DEFAULT);
 static REPLACE_WIN_V: AtomicBool = AtomicBool::new(false);
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 专用低级键盘钩子线程的线程 id（0 表示未运行）。
+static HOOK_THREAD_TID: AtomicUsize = AtomicUsize::new(0);
 static WIN_V_DOWN: AtomicBool = AtomicBool::new(false);
 /// 拦截 Win+V 后需要连带吞掉随后的 Win 键抬起，避免触发开始菜单。
 static WIN_V_SWALLOW: AtomicBool = AtomicBool::new(false);
+/// 触发 Win+V 时按下的 Win 键虚拟键码（左 / 右 Win），用于合成对应的抬起事件。
+static WIN_V_WIN_VK: AtomicUsize = AtomicUsize::new(0x5B);
 /// 面板点击设置按钮后置位，由主线程轮询并打开设置界面。
 static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
 
@@ -71,15 +75,15 @@ mod platform {
         GetMessageW, GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO, HC_ACTION,
         HWND_TOPMOST,
         IDC_ARROW, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
         SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
         SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
         TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WM_ACTIVATE,
         WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ERASEBKGND, WM_IME_COMPOSITION,
         WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -89,6 +93,8 @@ mod platform {
     const WM_APP_HIDE: u32 = WM_APP + 2;
     const WM_APP_RELOAD: u32 = WM_APP + 3;
     const WM_APP_QUIT: u32 = WM_APP + 4;
+    /// 由面板消息循环合成 Win 抬起（不能在钩子线程直接 SendInput，见 WM_APP_RELEASE_WIN）。
+    const WM_APP_RELEASE_WIN: u32 = WM_APP + 5;
 
     const CF_FMT_DIB: u32 = 8;
     const CF_FMT_UNICODE: u32 = 13;
@@ -1823,6 +1829,10 @@ mod platform {
             KillTimer(hwnd, TIMER_HOVER);
             hide_tooltip();
             position_panel(hwnd, prev);
+            // 面板即将成为前台窗口：Windows 在自有窗口位于前台且本进程注册了键盘 Raw Input 时
+            // 会跳过本进程的低级键盘钩子，导致面板显示后 Win+V 等拦截失效。抢前台前先撤销键盘
+            // Raw Input（前台离开后由后台监视线程恢复）。
+            wanx_keymap::set_keyboard_raw_input_enabled(false);
             ShowWindow(hwnd, SW_SHOW);
             let fg = if prev.is_null() { hwnd } else { prev };
             let fg_tid = if fg.is_null() || fg == hwnd {
@@ -1852,6 +1862,9 @@ mod platform {
     }
 
     fn on_clipboard_update(hwnd: HWND) {
+        if wanx_core::clipboard_capture_suppressed() {
+            return;
+        }
         let (skip, visible, root) = STATE.with(|c| {
             let st = c.borrow();
             (st.skip_seq, st.visible, st.root.clone())
@@ -1930,12 +1943,20 @@ mod platform {
             if a_fg {
                 AttachThreadInput(cur, fg_tid, 0);
             }
-            // 等待目标窗口重新获得焦点后再注入粘贴，避免按键落到错误窗口。
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            send_key(0x11, false); // Ctrl down
-            send_key(VK_V as u16, false);
-            send_key(VK_V as u16, true);
-            send_key(0x11, true); // Ctrl up
+            // 在独立线程中延迟注入粘贴按键：等待目标窗口重新获得焦点后再发送，
+            // 同时避免在面板消息线程内同步 SendInput 造成钩子重入或阻塞。
+            let _ = std::thread::Builder::new()
+                .name("wanx-clipboard-paste".into())
+                .spawn(|| {
+                    // 等待目标窗口重新获得焦点后再注入粘贴，避免按键落到错误窗口。
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    unsafe {
+                        send_key(0x11, false); // Ctrl down
+                        send_key(VK_V as u16, false);
+                        send_key(VK_V as u16, true);
+                        send_key(0x11, true); // Ctrl up
+                    }
+                });
         }
     }
 
@@ -2584,6 +2605,25 @@ mod platform {
                     toggle_panel(hwnd);
                     0
                 }
+                WM_APP_RELEASE_WIN => {
+                    // 合成「Ctrl 按住时的 Win 抬起」：既清除系统认为 Win 仍按下的残留状态，
+                    // 也避免开始菜单被唤起。在独立线程中 SendInput：注入的按键需经过本进程的
+                    // 低级键盘钩子，避免在消息处理线程内同步注入造成钩子重入或阻塞。
+                    let vk = WIN_V_WIN_VK.load(Ordering::Relaxed) as u16;
+                    let _ = std::thread::Builder::new()
+                        .name("wanx-clipboard-release-win".into())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                            unsafe {
+                                send_key(0x11, false); // Ctrl down
+                                std::thread::sleep(std::time::Duration::from_millis(12));
+                                send_key(vk, true); // 合成 Win up 清除系统状态
+                                std::thread::sleep(std::time::Duration::from_millis(12));
+                                send_key(0x11, true); // Ctrl up
+                            }
+                        });
+                    0
+                }
                 WM_APP_HIDE => {
                     hide_panel(hwnd);
                     0
@@ -2824,31 +2864,47 @@ mod platform {
                     let is_down = wp == WM_KEYDOWN as u32 || wp == WM_SYSKEYDOWN as u32;
                     let is_up = wp == WM_KEYUP as u32 || wp == WM_SYSKEYUP as u32;
                     // 吞掉触发 Win+V 后的 Win 键抬起，防止开始菜单弹出。
-                    // 同时向系统补发一次「按住 Ctrl 的 Win 抬起」：既清除系统认为 Win 仍按下的
-                    // 残留状态（否则第二次 Win+V 会失效），也避免开始菜单被唤起。
+                    // 注意：这里不能直接 SendInput —— 低级键盘钩子回调里注入按键会让注入事件
+                    // 反过来等待当前回调线程处理，造成阻塞超时，系统会卸载该钩子（表现为
+                    // 替换 Win+V 只能用一次）。因此把合成按键投递到面板消息循环，由独立线程合成。
                     if (kb.vkCode == VK_LWIN as u32 || kb.vkCode == VK_RWIN as u32)
                         && WIN_V_SWALLOW.load(Ordering::Relaxed)
                     {
                         if is_up {
                             WIN_V_SWALLOW.store(false, Ordering::Relaxed);
                             WIN_V_DOWN.store(false, Ordering::Relaxed);
-                            send_key(0x11, false); // Ctrl down
-                            send_key(kb.vkCode as u16, true); // 合成 Win up 清除系统状态
-                            send_key(0x11, true); // Ctrl up
+                            let raw = PANEL_HWND.load(Ordering::Acquire);
+                            if raw != 0 {
+                                PostMessageW(raw as HWND, WM_APP_RELEASE_WIN, 0, 0);
+                            }
                             return 1;
                         }
                         if is_down {
-                            // 在 Win 仍被按住期间再次按键，继续保持吞掉状态。
-                            return 1;
+                            if !WIN_V_DOWN.load(Ordering::Relaxed) {
+                                // 上一次的 Win 抬起事件丢失（被其他钩子吞掉等）：清理残留标记
+                                // 并放行本次按下，避免 Win 键被永久吞掉。
+                                WIN_V_SWALLOW.store(false, Ordering::Relaxed);
+                            } else {
+                                // 在 Win 仍被按住期间再次按键，继续保持吞掉状态。
+                                return 1;
+                            }
                         }
                     }
                     if kb.vkCode == VK_V {
                         if is_down {
-                            let win = GetAsyncKeyState(VK_LWIN) < 0
-                                || GetAsyncKeyState(VK_RWIN) < 0;
+                            let lwin = GetAsyncKeyState(VK_LWIN) < 0;
+                            let rwin = GetAsyncKeyState(VK_RWIN) < 0;
                             let ctrl = GetAsyncKeyState(VK_CONTROL) < 0;
                             let alt = GetAsyncKeyState(VK_MENU) < 0;
-                            if win && !ctrl && !alt {
+                            if (lwin || rwin) && !ctrl && !alt {
+                                WIN_V_WIN_VK.store(
+                                    if rwin && !lwin {
+                                        VK_RWIN as usize
+                                    } else {
+                                        VK_LWIN as usize
+                                    },
+                                    Ordering::Relaxed,
+                                );
                                 WIN_V_SWALLOW.store(true, Ordering::Relaxed);
                                 if !WIN_V_DOWN.swap(true, Ordering::Relaxed) {
                                     let raw = PANEL_HWND.load(Ordering::Acquire);
@@ -2868,6 +2924,37 @@ mod platform {
             }
             CallNextHookEx(ptr::null_mut(), n_code, w_param, l_param)
         }
+    }
+
+    /// 启动专用的低级键盘钩子线程。
+    ///
+    /// 低级键盘钩子的回调在安装线程的消息循环中执行：若与面板 UI 共用线程，面板显示、
+    /// 重绘等 UI 工作会延迟钩子回调，超时后系统会静默移除钩子。因此钩子放在独立、
+    /// 轻量的消息循环线程；面板成为前台前还会撤销键盘 Raw Input（见 show_panel），
+    /// 否则 Windows 在自有窗口位于前台时会跳过本进程的钩子。
+    fn start_hook_thread() -> Option<JoinHandle<()>> {
+        let (tx, rx) = mpsc::sync_channel::<isize>(1);
+        let handle = std::thread::Builder::new()
+            .name("wanx-clipboard-hook".into())
+            .spawn(move || unsafe {
+                let hmod = GetModuleHandleW(ptr::null());
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), hmod, 0);
+                if hook.is_null() {
+                    eprintln!("[WanxTools] 剪贴板工具：Win+V 键盘钩子安装失败，替换 Win+V 功能不可用");
+                    let _ = tx.send(0);
+                    return;
+                }
+                let tid = GetCurrentThreadId() as usize;
+                HOOK_THREAD_TID.store(tid, Ordering::Release);
+                let _ = tx.send(tid as isize);
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {}
+                UnhookWindowsHookEx(hook);
+                HOOK_THREAD_TID.store(0, Ordering::Release);
+            })
+            .ok()?;
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        Some(handle)
     }
 
     fn service_loop(ready: mpsc::SyncSender<Result<(), String>>) {
@@ -2944,19 +3031,12 @@ mod platform {
             );
             TIP_HWND.store(tip_hwnd as isize, Ordering::Release);
             AddClipboardFormatListener(hwnd);
-            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), hmod, 0);
-            if hook.is_null() {
-                eprintln!("[WanxTools] 剪贴板工具：Win+V 键盘钩子安装失败，替换 Win+V 功能不可用");
-            }
             PANEL_HWND.store(hwnd as isize, Ordering::Release);
             let _ = ready.send(Ok(()));
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-            }
-            if !hook.is_null() {
-                UnhookWindowsHookEx(hook);
             }
             RemoveClipboardFormatListener(hwnd);
             if !tip_hwnd.is_null() {
@@ -2985,6 +3065,8 @@ mod platform {
 
     pub struct ClipboardService {
         thread: Option<JoinHandle<()>>,
+        /// 专用低级键盘钩子线程；与面板 UI 线程隔离，避免 UI 操作导致钩子失效。
+        hook_thread: Option<JoinHandle<()>>,
     }
 
     impl ClipboardService {
@@ -3000,9 +3082,13 @@ mod platform {
                 .spawn(move || service_loop(ready_tx))
                 .map_err(|e| format!("无法启动剪贴板面板线程：{e}"))?;
             match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
-                Ok(Ok(())) => Ok(Self {
-                    thread: Some(thread),
-                }),
+                Ok(Ok(())) => {
+                    let hook_thread = start_hook_thread();
+                    Ok(Self {
+                        thread: Some(thread),
+                        hook_thread,
+                    })
+                }
                 Ok(Err(e)) => {
                     let _ = thread.join();
                     Err(e)
@@ -3037,6 +3123,15 @@ mod platform {
 
     impl Drop for ClipboardService {
         fn drop(&mut self) {
+            if let Some(t) = self.hook_thread.take() {
+                let tid = HOOK_THREAD_TID.load(Ordering::Acquire);
+                if tid != 0 {
+                    unsafe {
+                        PostThreadMessageW(tid as u32, WM_QUIT, 0, 0);
+                    }
+                }
+                let _ = t.join();
+            }
             post_panel(WM_APP_QUIT);
             if let Some(t) = self.thread.take() {
                 let _ = t.join();

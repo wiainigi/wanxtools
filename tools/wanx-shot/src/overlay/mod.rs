@@ -4974,11 +4974,12 @@ impl Engine {
                 );
             }
         }
-        self.create_pin(
+        let pin_ok = self.create_pin(
             base,
             composed,
             sx,
             sy,
+            1.0,
             translate,
             backup_stem,
             objects,
@@ -4987,6 +4988,12 @@ impl Engine {
             history,
         );
         self.close_overlay();
+        // 贴图弹出后默认把焦点交给新贴图，便于直接使用贴图快捷键/工具栏。
+        if pin_ok {
+            if let Some(pin) = self.pins.last() {
+                force_foreground(pin.hwnd);
+            }
+        }
     }
 
     /// 后台读取文件贴图（资源管理器选中图片）或上一个贴图（贴图历史最新图片）。
@@ -5001,8 +5008,21 @@ impl Engine {
                 let img = if last {
                     load_latest_pin_history()
                 } else {
-                    crate::explorer::selected_image_file()
-                        .and_then(|p| ImageBuf::from_file(&p).ok())
+                    // 按选中顺序尝试所有图片候选：首个图片可能损坏或无法解码，不应直接放弃；
+                    // 解码本身按文件内容嗅探真实格式，兼容扩展名与实际编码不一致的图片。
+                    crate::explorer::selected_file_paths()
+                        .into_iter()
+                        .filter(|p| p.is_file() && crate::explorer::is_image_path(p))
+                        .find_map(|p| match ImageBuf::from_file(&p) {
+                            Ok(img) => Some(img),
+                            Err(e) => {
+                                crate::engine_log(format!(
+                                    "pin image skip {}: {e}",
+                                    p.display()
+                                ));
+                                None
+                            }
+                        })
                 };
                 let boxed = Box::into_raw(Box::new(img));
                 unsafe {
@@ -5019,17 +5039,19 @@ impl Engine {
         }
     }
 
-    /// 在光标所在位置贴出图片（居中于光标并限制在当前显示器工作区内）。
+    /// 文件贴图 / 上一个贴图：等比缩小适配当前显示器工作区（小图不放大）并居中。
     fn pin_image_at_cursor(&mut self, image: ImageBuf, record_history: bool) {
         if image.w <= 0 || image.h <= 0 {
             return;
         }
-        let (x, y) = cursor_pin_origin(image.w, image.h);
+        let border_w = self.shared.settings().border_width.clamp(1, 8) as i32;
+        let (x, y, scale) = fit_pin_to_work_area(image.w, image.h, border_w);
         let ok = self.create_pin(
             image,
             None,
             x,
             y,
+            scale,
             false,
             None,
             Vec::new(),
@@ -5037,7 +5059,13 @@ impl Engine {
             record_history,
             EditHistory::default(),
         );
-        crate::engine_log(format!("pin image at ({x},{y}) ok={ok}"));
+        if ok {
+            // 文件贴图 / 上一个贴图弹出后默认让贴图窗口获得焦点，便于直接使用贴图快捷键。
+            if let Some(pin) = self.pins.last() {
+                force_foreground(pin.hwnd);
+            }
+        }
+        crate::engine_log(format!("pin image at ({x},{y}) scale={scale} ok={ok}"));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5047,6 +5075,7 @@ impl Engine {
         composed: Option<Dib>,
         x: i32,
         y: i32,
+        scale: f32,
         translate: bool,
         backup_stem: Option<String>,
         objects: Vec<Anno>,
@@ -5088,7 +5117,7 @@ impl Engine {
             accent: self.accent,
             drag: None,
             img_pos: (x, y),
-            scale: 1.0,
+            scale,
             opacity: 255,
             focused: false,
             topmost: true,
@@ -7641,8 +7670,8 @@ fn load_latest_pin_history() -> Option<ImageBuf> {
     None
 }
 
-/// 贴图默认位置：居中于当前光标，并限制在光标所在显示器的工作区内。
-fn cursor_pin_origin(w: i32, h: i32) -> (i32, i32) {
+/// 光标所在显示器的工作区（不含任务栏）；无法获取时退回虚拟屏幕范围。
+fn cursor_work_area() -> (i32, i32, i32, i32) {
     let mut pt = POINT { x: 0, y: 0 };
     let cursor = if unsafe { GetCursorPos(&mut pt) } != 0 {
         pt
@@ -7656,29 +7685,39 @@ fn cursor_pin_origin(w: i32, h: i32) -> (i32, i32) {
     let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let (left, top, right, bottom) =
-        if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
-            (
-                mi.rcWork.left,
-                mi.rcWork.top,
-                mi.rcWork.right,
-                mi.rcWork.bottom,
-            )
-        } else {
-            let screen = virtual_screen();
-            (screen.x, screen.y, screen.x + screen.w, screen.y + screen.h)
-        };
-    let x = if w >= right - left {
-        left
+    if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
+        (
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        )
     } else {
-        (cursor.x - w / 2).clamp(left, right - w)
-    };
-    let y = if h >= bottom - top {
-        top
-    } else {
-        (cursor.y - h / 2).clamp(top, bottom - h)
-    };
-    (x, y)
+        let screen = virtual_screen();
+        (screen.x, screen.y, screen.x + screen.w, screen.y + screen.h)
+    }
+}
+
+/// 文件贴图 / 上一个贴图布局：等比缩小至完整适配光标所在显示器工作区（小图不放大），
+/// 并连同边框一起在工作区内居中。返回图片左上角坐标与初始缩放比例。
+fn fit_pin_to_work_area(w: i32, h: i32, bw: i32) -> (i32, i32, f32) {
+    let (left, top, right, bottom) = cursor_work_area();
+    let work_w = (right - left).max(1);
+    let work_h = (bottom - top).max(1);
+    // 预留边框占用的空间，确保贴图窗口（含边框）完整落在工作区内。
+    let avail_w = (work_w - 2 * bw).max(1);
+    let avail_h = (work_h - 2 * bw).max(1);
+    let scale = ((avail_w as f32) / (w as f32))
+        .min((avail_h as f32) / (h as f32))
+        .min(1.0)
+        .max(0.01);
+    let dw = ((w as f32) * scale).round().max(8.0) as i32;
+    let dh = ((h as f32) * scale).round().max(8.0) as i32;
+    let win_w = dw + 2 * bw;
+    let win_h = dh + 2 * bw;
+    let x = left + (work_w - win_w) / 2 + bw;
+    let y = top + (work_h - win_h) / 2 + bw;
+    (x, y, scale)
 }
 
 fn backup_gif(bytes: &[u8]) {

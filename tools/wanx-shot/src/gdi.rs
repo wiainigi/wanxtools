@@ -359,12 +359,19 @@ impl ImageBuf {
             .map_err(|e| e.to_string())
     }
 
-    /// 从图片文件（PNG / JPG / BMP / GIF / WebP / TIFF 等）解码为位图缓冲。
+    /// 从图片文件（PNG / JPG / BMP / GIF / WebP / TIFF / ICO 等）解码为位图缓冲。
+    ///
+    /// 按文件内容嗅探真实格式，不依赖扩展名：部分图片文件扩展名与实际编码不一致
+    /// （例如 PNG 内容被保存为 .jpg），按扩展名选择解码器会直接失败。
     pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
         if !path.is_file() {
             return Err("不是文件".into());
         }
-        let decoded = image::open(path).map_err(|e| e.to_string())?;
+        let reader = image::ImageReader::open(path)
+            .map_err(|e| e.to_string())?
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?;
+        let decoded = reader.decode().map_err(|e| e.to_string())?;
         Self::from_dynamic_image(&decoded)
     }
 

@@ -35,6 +35,41 @@ use wanx_ui::input::{
 };
 use wanx_ui::{Palette, win32};
 
+/// 前台为 WanxTools 自有窗口时暂时撤销键盘原始输入。
+///
+/// Windows 在本进程注册了键盘 Raw Input 且自有窗口位于前台时，会跳过本进程的
+/// `WH_KEYBOARD_LL` 钩子（Win+V 替换、全局热键等会失效）。后台线程轮询前台窗口，
+/// 属于本进程时暂停键盘 Raw Input，离开后恢复；剪贴板面板抢前台前也会主动暂停。
+#[cfg(target_os = "windows")]
+fn spawn_foreground_raw_input_watch() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let _ = std::thread::Builder::new()
+        .name("wanx-foreground-raw-input".into())
+        .spawn(|| {
+            let self_pid = std::process::id();
+            let mut paused = false;
+            loop {
+                let self_foreground = unsafe {
+                    let fg = GetForegroundWindow();
+                    if fg.is_null() {
+                        false
+                    } else {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(fg, &mut pid);
+                        pid == self_pid
+                    }
+                };
+                if self_foreground != paused {
+                    paused = self_foreground;
+                    wanx_keymap::set_keyboard_raw_input_enabled(!paused);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+}
+
 fn main() {
     // 会话内单例：已有实例运行时静默退出，不做任何提示，也不触发配置/钩子/托盘初始化。
     if !win32::acquire_single_instance_lock() {
@@ -82,6 +117,10 @@ fn main() {
         }
     }));
     let routes = hook.routes();
+
+    // 前台为自有窗口时暂停键盘 Raw Input，避免系统跳过本进程的低级键盘钩子。
+    #[cfg(target_os = "windows")]
+    spawn_foreground_raw_input_watch();
 
     let (tx, rx) = mpsc::channel::<HostEvent>();
     let (launcher_tx, launcher_rx) = mpsc::channel::<LauncherCommand>();

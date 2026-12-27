@@ -4269,7 +4269,6 @@ impl SettingsView {
                     .text_size(px(12.))
                     .text_color(rgb(p.text_dim))
                     .cursor_pointer()
-                    .occlude()
                     .hover(move |s| s.border_color(rgb(p.accent)).text_color(rgb(p.accent)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         cx.stop_propagation();
@@ -4353,7 +4352,6 @@ impl SettingsView {
                         .justify_between()
                         .gap(px(6.))
                         .cursor_pointer()
-                        .occlude()
                         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                             cx.stop_propagation();
                             this.toggle_tool_quick(id, field, cx);
@@ -7442,7 +7440,7 @@ impl SettingsView {
                     cx,
                 ))
                 .child(note(
-                    "· 快速贴图默认 Ctrl+F1：按住快捷键拖选区域或单击高亮窗口，松开后直接把选区贴到屏幕；文件贴图默认 F2：仅在选中图片文件时生效，未选中文件或非图片文件时不执行任何操作；上一个贴图默认 Ctrl+F2：读取贴图历史中最近的一张（保留最近 50 张，记录截图贴图与文件贴图）。",
+                    "· 快速贴图默认 Ctrl+F1：按住快捷键拖选区域或单击高亮窗口，松开后直接把选区贴到屏幕；文件贴图默认 Alt+F2：仅在选中图片文件时生效，未选中文件或非图片文件时不执行任何操作；上一个贴图默认 Ctrl+F2：读取贴图历史中最近的一张（保留最近 50 张，记录截图贴图与文件贴图）。",
                 )),
         );
 
@@ -7454,7 +7452,7 @@ impl SettingsView {
                 div()
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("截图工具"),
+                    .child("屏幕工具"),
             )
             .child(capture_card)
             .child(pin_shortcut_card)

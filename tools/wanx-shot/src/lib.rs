@@ -18,6 +18,8 @@ mod audio;
 #[cfg(target_os = "windows")]
 mod overlay;
 #[cfg(target_os = "windows")]
+mod clipboard_fallback;
+#[cfg(target_os = "windows")]
 mod explorer;
 #[cfg(target_os = "windows")]
 mod picker;

@@ -37,6 +37,19 @@ pub fn set_printscreen_intercept(active: bool) {
     let _ = active;
 }
 
+/// 暂停 / 恢复进程内的键盘原始输入注册。
+///
+/// Windows 在本进程注册了键盘 Raw Input 且自有窗口位于前台时，会跳过本进程的
+/// `WH_KEYBOARD_LL` 钩子（影响 Win+V 替换、按键映射等）。在自有窗口位于前台期间
+/// 调用 `enabled = false` 临时撤销键盘 Raw Input，离开前台后调用 `enabled = true`
+/// 恢复。键盘工具未启动时该调用无效果。
+pub fn set_keyboard_raw_input_enabled(enabled: bool) {
+    #[cfg(target_os = "windows")]
+    platform::set_raw_input_enabled(enabled);
+    #[cfg(not(target_os = "windows"))]
+    let _ = enabled;
+}
+
 /// 取出检测模式中被钩子捕获的系统级按键（如 `printscreen`）。
 pub fn take_captured_key() -> Option<String> {
     CAPTURED_KEY
@@ -119,12 +132,16 @@ mod platform {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicU8, AtomicU32};
+    use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU8};
     use std::sync::mpsc;
 
     use crate::settings::{normalize_vk, vk_to_key};
     use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_VALUE_TYPE,
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MapVirtualKeyW, RegisterHotKey,
@@ -132,14 +149,15 @@ mod platform {
     };
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-        RAWINPUTHEADER, RIDEV_INPUTSINK, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEKEYBOARD,
-        RegisterRawInputDevices,
+        RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RID_INPUT,
+        RIM_TYPEKEYBOARD, RegisterRawInputDevices,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PostMessageW, PostThreadMessageW,
-        RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        UnregisterClassW, WH_KEYBOARD_LL, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+        GetMessageW, HC_ACTION, HWND_BROADCAST, KBDLLHOOKSTRUCT, MSG, PostMessageW,
+        PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+        WH_KEYBOARD_LL, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SETTINGCHANGE,
         WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
     };
 
@@ -154,6 +172,8 @@ mod platform {
     const WM_APP_PS_SET: u32 = 0x8000 + 1;
     const PS_HOTKEY_ID: i32 = 0x5758;
     static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+    /// 键盘原始输入的目标窗口句柄（0 表示未注册）。
+    static RAW_INPUT_HWND: AtomicIsize = AtomicIsize::new(0);
     /// 最近一次键盘输入所属设备：0 未知 / 1 本机 / 2 外部。
     static LAST_DEVICE: AtomicU8 = AtomicU8::new(0);
 
@@ -416,6 +436,35 @@ mod platform {
     }
 
     /// 创建消息窗口并注册键盘原始输入，用于识别最近一次按键来自本机还是外部键盘。
+    /// 见顶层 `set_keyboard_raw_input_enabled`：撤销 / 恢复键盘原始输入注册。
+    ///
+    /// Windows 在本进程注册键盘 Raw Input 且自有窗口位于前台时，会跳过本进程的
+    /// `WH_KEYBOARD_LL` 钩子；需要在前台为自有窗口期间临时撤销该注册。
+    pub(super) fn set_raw_input_enabled(enabled: bool) {
+        let raw = RAW_INPUT_HWND.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        let dev = if enabled {
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: raw as HWND,
+            }
+        } else {
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: ptr::null_mut(),
+            }
+        };
+        unsafe {
+            let _ = RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        }
+    }
+
     unsafe fn install_raw_input(hmod: *mut c_void) -> HWND {
         unsafe {
             let class_name = wide("WanxKeymapRawInput");
@@ -634,7 +683,107 @@ mod platform {
         }
     }
 
+    /// 本次检测期间是否改动过系统 PrtSc 截图设置：`Some(prev)` 表示已把
+    /// `PrintScreenKeyForSnippingEnabled` 临时改为 0，`prev` 为原值（`None` 表示原先不存在）。
+    static PS_SNIPPING_BACKUP: std::sync::Mutex<Option<Option<u32>>> =
+        std::sync::Mutex::new(None);
+
+    /// 临时关闭 / 恢复 Windows 11「使用 Print Screen 键打开屏幕截图」。
+    /// 关闭时记录用户原值，检测结束后原样恢复。
+    fn apply_snipping_setting(disable: bool) {
+        let mut guard = PS_SNIPPING_BACKUP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sub = wide("Control Panel\\Keyboard");
+        let name = wide("PrintScreenKeyForSnippingEnabled");
+        unsafe {
+            let mut key: HKEY = ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                &mut key,
+            ) != 0
+            {
+                return;
+            }
+            let mut changed = false;
+            if disable {
+                if guard.is_none() {
+                    let mut data: u32 = 0;
+                    let mut size = std::mem::size_of::<u32>() as u32;
+                    let mut ty: REG_VALUE_TYPE = 0;
+                    let q = RegQueryValueExW(
+                        key,
+                        name.as_ptr(),
+                        ptr::null(),
+                        &mut ty,
+                        &mut data as *mut u32 as *mut u8,
+                        &mut size,
+                    );
+                    let prev = if q == 0 && ty == REG_DWORD && size == 4 {
+                        Some(data)
+                    } else {
+                        None
+                    };
+                    // 本来就关闭时无需改动。
+                    if prev != Some(0) {
+                        let zero: u32 = 0;
+                        let ok = RegSetValueExW(
+                            key,
+                            name.as_ptr(),
+                            0,
+                            REG_DWORD,
+                            &zero as *const u32 as *const u8,
+                            std::mem::size_of::<u32>() as u32,
+                        );
+                        if ok == 0 {
+                            *guard = Some(prev);
+                            changed = true;
+                        }
+                    }
+                }
+            } else if let Some(prev) = guard.take() {
+                match prev {
+                    Some(v) => {
+                        RegSetValueExW(
+                            key,
+                            name.as_ptr(),
+                            0,
+                            REG_DWORD,
+                            &v as *const u32 as *const u8,
+                            std::mem::size_of::<u32>() as u32,
+                        );
+                    }
+                    None => {
+                        RegDeleteValueW(key, name.as_ptr());
+                    }
+                }
+                changed = true;
+            }
+            RegCloseKey(key);
+            if changed {
+                // 通知外壳设置已变更，让 explorer 立即重新读取该开关。
+                let mut result: usize = 0;
+                SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    sub.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    200,
+                    &mut result,
+                );
+            }
+        }
+    }
+
     pub(super) fn ps_set_intercept(active: bool) {
+        // Windows 11 默认开启「使用 Print Screen 键打开屏幕截图」，PrtSc 会在到达低级键盘钩子
+        // 之前被系统直接拿去唤起截图工具，钩子与 RegisterHotKey 都无法抢到。检测期间临时把
+        // 该用户设置关闭（结束后恢复原值），PrtSc 才回到普通按键通道被本程序捕获。
+        apply_snipping_setting(active);
         let hwnd = {
             let mut guard = PS_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
             if *guard == 0 {
@@ -665,11 +814,13 @@ mod platform {
         unsafe {
             let hmod = GetModuleHandleW(ptr::null());
             let raw_hwnd = install_raw_input(hmod);
+            RAW_INPUT_HWND.store(raw_hwnd as isize, Ordering::Release);
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), hmod, 0);
             if hook.is_null() {
                 if !raw_hwnd.is_null() {
                     DestroyWindow(raw_hwnd);
                 }
+                RAW_INPUT_HWND.store(0, Ordering::Release);
                 HOOK_TID.store(0, Ordering::Release);
                 let _ = ready.send(Err("无法安装按键映射所需的全局键盘钩子".into()));
                 return;
@@ -684,6 +835,7 @@ mod platform {
             if !raw_hwnd.is_null() {
                 DestroyWindow(raw_hwnd);
             }
+            RAW_INPUT_HWND.store(0, Ordering::Release);
         }
         HOOK_TID.store(0, Ordering::Release);
     }
@@ -751,11 +903,61 @@ mod platform {
 
     impl Drop for KeymapService {
         fn drop(&mut self) {
+            apply_snipping_setting(false);
             crate::echo::shutdown();
             post_quit();
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn read_snipping_raw() -> Option<u32> {
+            unsafe {
+                let sub = wide("Control Panel\\Keyboard");
+                let name = wide("PrintScreenKeyForSnippingEnabled");
+                let mut key: HKEY = ptr::null_mut();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0
+                {
+                    return None;
+                }
+                let mut data: u32 = 0;
+                let mut size = std::mem::size_of::<u32>() as u32;
+                let mut ty: REG_VALUE_TYPE = 0;
+                let q = RegQueryValueExW(
+                    key,
+                    name.as_ptr(),
+                    ptr::null(),
+                    &mut ty,
+                    &mut data as *mut u32 as *mut u8,
+                    &mut size,
+                );
+                RegCloseKey(key);
+                if q == 0 && ty == REG_DWORD && size == 4 {
+                    Some(data)
+                } else {
+                    None
+                }
+            }
+        }
+
+        #[test]
+        fn snipping_setting_disabled_during_detection_and_restored() {
+            let original = read_snipping_raw();
+            apply_snipping_setting(true);
+            let during = read_snipping_raw();
+            apply_snipping_setting(false);
+            let after = read_snipping_raw();
+            assert_eq!(
+                during,
+                Some(0),
+                "检测期间应写入 PrintScreenKeyForSnippingEnabled=0"
+            );
+            assert_eq!(after, original, "检测结束后应恢复用户原设置");
         }
     }
 }
