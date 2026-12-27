@@ -51,8 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetPropW, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
     WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -3880,6 +3880,9 @@ impl Engine {
         self.overlay = hwnd;
         self.session = Some(session);
         unsafe {
+            // 在显示窗口前标记为非全屏窗口，避免 Shell 将覆盖层判定为全屏应用而自动开启“请勿打扰”
+            let non_rude = wide("NonRudeHWND");
+            SetPropW(hwnd, non_rude.as_ptr(), 1 as windows_sys::Win32::Foundation::HANDLE);
             ShowWindow(hwnd, SW_SHOW);
             SetWindowPos(
                 hwnd,
