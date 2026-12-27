@@ -1013,6 +1013,7 @@ pub enum Icon {
     Download,
     Close,
     Confirm,
+    More,
 }
 
 /// 在 `(cx, cy)` 附近绘制 18×18 的矢量图标（所有图标视觉重心统一对齐画布中心）。
@@ -1268,5 +1269,11 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
             draw_line(hdc, x0 + 3, y0 + 9, x0 + 8, y0 + 14, 3, color);
             draw_line(hdc, x0 + 8, y0 + 14, x0 + 16, y0 + 3, 3, color);
         }
+        Icon::More => {
+            for dx in [-5, 0, 5] {
+                fill_rect(hdc, Rect::new(cx + dx - 1, cy - 1, 3, 3), color);
+            }
+        }
+
     }
 }

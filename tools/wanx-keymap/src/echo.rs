@@ -1,0 +1,955 @@
+//! 按键回显：按键时在屏幕指定方位显示键帽样式浮窗，支持组合键、多条堆叠动画与渐隐。
+//!
+//! - 每个回显项为独立分层小窗（置顶、不抢焦点、鼠标穿透），键帽外观带主题色边框；
+//! - 最多同时显示 5 条；新按键出现在靠屏幕边缘的最新位置，旧按键向屏幕内侧移动；
+//! - 达到回显时长后渐隐消失；超过 5 条时最旧一条在 500ms 内渐隐销毁；
+//! - 位置、回显时长、键帽大小与主题色由统计工具配置控制。
+
+use crate::settings::KEY_ECHO_POSITIONS;
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::KEY_ECHO_POSITIONS;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateRoundRectRgn,
+        CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, GetDC,
+        InvalidateRect, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+        SetTextColor, SetWindowRgn, TRANSPARENT,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer,
+        LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, UnregisterClassW, CREATESTRUCTW, WM_CREATE,
+        WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    const WM_APP: u32 = 0x8000;
+    const WM_APP_ECHO: u32 = WM_APP + 1;
+    const WM_APP_QUIT: u32 = WM_APP + 2;
+    /// 窗口池数量：最多同时显示 5 条，另留 3 个槽位供被顶替的旧键帽渐隐。
+    const POOL: usize = 8;
+    const MAX_ACTIVE: usize = 5;
+    const TIMER_ID: usize = 1;
+    const TICK_MS: u32 = 15;
+    const SLIDE_MS: f32 = 150.0;
+    const FADE_IN_MS: f32 = 90.0;
+    const FADE_OUT_MS: f32 = 260.0;
+    const EVICT_FADE_MS: f32 = 500.0;
+    const MARGIN: f32 = 40.0;
+    const GAP: f32 = 8.0;
+    const BASE_H: f32 = 56.0;
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static POS_IX: AtomicU8 = AtomicU8::new(2);
+    static DURATION_MS: AtomicU32 = AtomicU32::new(2000);
+    static SIZE_PX: AtomicU32 = AtomicU32::new(56);
+    static THEME_DARK: AtomicBool = AtomicBool::new(true);
+    static THEME_ACCENT: AtomicU32 = AtomicU32::new(0x60a5fa);
+    static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
+    static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+    static PENDING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn rgb_to_colorref(rgb: u32) -> u32 {
+        let r = (rgb >> 16) & 0xff;
+        let g = (rgb >> 8) & 0xff;
+        let b = rgb & 0xff;
+        r | (g << 8) | (b << 16)
+    }
+
+/// 将 Windows 虚拟键码转换为回显用的可读按键名。
+fn echo_key_label(vk: u32) -> String {
+    if vk == 0 || vk > 0xFF {
+        return format!("VK_{vk:02X}");
+    }
+    let vk = vk as u8;
+    match vk {
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x10 => "Shift".into(),
+        0x11 => "Ctrl".into(),
+        0x12 => "Alt".into(),
+        0x13 => "Pause".into(),
+        0x14 => "CapsLock".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0x2C => "PrintScreen".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x30..=0x39 => ((b'0' + (vk - 0x30)) as char).to_string(),
+        0x41..=0x5A => ((b'A' + (vk - 0x41)) as char).to_string(),
+        0x5B => "LWin".into(),
+        0x5C => "RWin".into(),
+        0x5D => "Menu".into(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "Num*".into(),
+        0x6B => "Num+".into(),
+        0x6C => "NumEnter".into(),
+        0x6D => "Num-".into(),
+        0x6E => "Num.".into(),
+        0x6F => "Num/".into(),
+        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+        0x90 => "NumLock".into(),
+        0x91 => "ScrollLock".into(),
+        0xA0 => "LShift".into(),
+        0xA1 => "RShift".into(),
+        0xA2 => "LCtrl".into(),
+        0xA3 => "RCtrl".into(),
+        0xA4 => "LAlt".into(),
+        0xA5 => "RAlt".into(),
+        0xBA => ";".into(),
+        0xBB => "=".into(),
+        0xBC => ",".into(),
+        0xBD => "-".into(),
+        0xBE => ".".into(),
+        0xBF => "/".into(),
+        0xC0 => "`".into(),
+        0xDB => "[".into(),
+        0xDC => "\\".into(),
+        0xDD => "]".into(),
+        0xDE => "'".into(),
+        _ => format!("VK_{vk:02X}"),
+    }
+}
+
+fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> String {
+    let base = match echo_key_label(vk).as_str() {
+        "LShift" | "RShift" => "Shift".to_string(),
+        "LCtrl" | "RCtrl" => "Ctrl".to_string(),
+        "LAlt" | "RAlt" => "Alt".to_string(),
+        "LWin" | "RWin" => "Win".to_string(),
+        other => other.to_string(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let is_ctrl = base == "Ctrl";
+    let is_alt = base == "Alt";
+    let is_shift = base == "Shift";
+    let is_win = base == "Win";
+    if ctrl || is_ctrl {
+        parts.push("Ctrl".into());
+    }
+    if alt || is_alt {
+        parts.push("Alt".into());
+    }
+    if shift || is_shift {
+        parts.push("Shift".into());
+    }
+    if win || is_win {
+        parts.push("Win".into());
+    }
+    if !(is_ctrl || is_alt || is_shift || is_win) {
+        parts.push(base);
+    }
+    parts.join(" + ")
+}
+
+    /// 更新回显开关、位置、时长、大小与主题。
+    pub fn configure(
+        enabled: bool,
+        pos: &str,
+        duration_ms: u32,
+        size_px: u32,
+        theme_dark: bool,
+        theme_accent: u32,
+    ) {
+        ENABLED.store(enabled, Ordering::Relaxed);
+        let ix = KEY_ECHO_POSITIONS
+            .iter()
+            .position(|(id, _)| *id == pos)
+            .unwrap_or(2);
+        POS_IX.store(ix as u8, Ordering::Relaxed);
+        DURATION_MS.store(duration_ms.clamp(1000, 5000), Ordering::Relaxed);
+        SIZE_PX.store(size_px.clamp(32, 96), Ordering::Relaxed);
+        THEME_DARK.store(theme_dark, Ordering::Relaxed);
+        THEME_ACCENT.store(theme_accent, Ordering::Relaxed);
+    }
+
+    /// 启动回显窗口线程（幂等）。
+    pub fn start() {
+        let Ok(mut guard) = THREAD.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel::<isize>(1);
+        let handle = std::thread::Builder::new()
+            .name("wanx-key-echo".into())
+            .spawn(move || unsafe { run(tx) });
+        match handle {
+            Ok(h) => {
+                if let Ok(raw) = rx.recv_timeout(Duration::from_secs(2)) {
+                    HWND_VALUE.store(raw, Ordering::Release);
+                }
+                *guard = Some(h);
+            }
+            Err(e) => eprintln!("[WanxTools] 按键回显窗口线程启动失败：{e}"),
+        }
+    }
+
+    /// 显示一条按键回显文案（如 `Ctrl + Shift + K`）。
+    pub fn show_label(label: &str) {
+        if !ENABLED.load(Ordering::Relaxed) || label.is_empty() {
+            return;
+        }
+        let raw = HWND_VALUE.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        if let Ok(mut q) = PENDING.lock() {
+            if q.len() >= 32 {
+                q.pop_front();
+            }
+            q.push_back(label.to_string());
+        }
+        unsafe {
+            PostMessageW(raw as HWND, WM_APP_ECHO, 0, 0);
+        }
+    }
+
+    /// 键盘钩子 / 全局热键回调调用：记录物理按键状态，并在首次按下时显示键帽回显。
+    pub fn handle_key(vk: u32, down: bool, show: bool) {
+        if !down {
+            if let Ok(mut held) = ECHO_DOWN.lock() {
+                held.retain(|k| *k != vk);
+            }
+            return;
+        }
+        let fresh = match ECHO_DOWN.lock() {
+            Ok(mut held) => {
+                if held.iter().any(|k| *k == vk) {
+                    false
+                } else {
+                    held.push(vk);
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if !fresh || !show {
+            return;
+        }
+        // 优先使用本模块维护的按下集合判断修饰键：低级键盘钩子内部调用
+        // GetAsyncKeyState 对部分组合键（如 Alt+Space）并不可靠。
+        let (ctrl, alt, shift, win) = {
+            let held = ECHO_DOWN.lock().map(|g| g.clone()).unwrap_or_default();
+            let tracked = |keys: &[u32]| keys.iter().any(|vk| held.iter().any(|k| k == vk));
+            unsafe {
+                let ctrl = tracked(&[0x11, 0xA2, 0xA3])
+                    || GetAsyncKeyState(0x11) < 0
+                    || GetAsyncKeyState(0xA2) < 0
+                    || GetAsyncKeyState(0xA3) < 0;
+                let alt = tracked(&[0x12, 0xA4, 0xA5])
+                    || GetAsyncKeyState(0x12) < 0
+                    || GetAsyncKeyState(0xA4) < 0
+                    || GetAsyncKeyState(0xA5) < 0;
+                let shift = tracked(&[0x10, 0xA0, 0xA1])
+                    || GetAsyncKeyState(0x10) < 0
+                    || GetAsyncKeyState(0xA0) < 0
+                    || GetAsyncKeyState(0xA1) < 0;
+                let win = tracked(&[0x5B, 0x5C])
+                    || GetAsyncKeyState(0x5B) < 0
+                    || GetAsyncKeyState(0x5C) < 0;
+                (ctrl, alt, shift, win)
+            }
+        };
+        let label = echo_combo_label(vk, ctrl, alt, shift, win);
+        show_label(&label);
+    }
+
+    /// 关闭并回收回显窗口线程。
+    pub fn shutdown() {
+        let Ok(mut guard) = THREAD.lock() else {
+            return;
+        };
+        let Some(handle) = guard.take() else {
+            return;
+        };
+        let raw = HWND_VALUE.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_APP_QUIT, 0, 0);
+            }
+        }
+        let _ = handle.join();
+    }
+
+    struct Anim {
+        from: f32,
+        to: f32,
+        start: Instant,
+        dur_ms: f32,
+    }
+
+    impl Anim {
+        fn at(v: f32) -> Self {
+            Self {
+                from: v,
+                to: v,
+                start: Instant::now(),
+                dur_ms: SLIDE_MS,
+            }
+        }
+
+        fn current(&self, now: Instant) -> f32 {
+            let t = (now.saturating_duration_since(self.start).as_secs_f32() * 1000.0
+                / self.dur_ms.max(1.0))
+            .clamp(0.0, 1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            self.from + (self.to - self.from) * e
+        }
+
+        fn retarget(&mut self, now: Instant, to: f32) {
+            let cur = self.current(now);
+            if (cur - to).abs() < 0.5 {
+                self.from = to;
+                self.to = to;
+                return;
+            }
+            self.from = cur;
+            self.to = to;
+            self.start = now;
+        }
+    }
+
+    struct EchoItem {
+        slot: usize,
+        label: String,
+        w: i32,
+        h: i32,
+        born: Instant,
+        y_anim: Anim,
+        x: f32,
+        cur_y: f32,
+        evict: bool,
+        evict_start: Option<Instant>,
+        alpha: u8,
+    }
+
+    struct EchoState {
+        items: Vec<EchoItem>,
+        /// 堆叠顺序：`order[0]` 为最新（最靠近屏幕边缘）的回显项索引。
+        order: Vec<usize>,
+        hwnds: Vec<HWND>,
+        timer_running: bool,
+        last_tick: Option<Instant>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<EchoState> = RefCell::new(EchoState {
+            items: Vec::new(),
+            order: Vec::new(),
+            hwnds: Vec::new(),
+            timer_running: false,
+            last_tick: None,
+        });
+    }
+
+    /// 当前物理按下的按键集合（全局，而非线程局部）：按键钩子与全局热键钩子运行在不同
+    /// 线程，全局热键（如 Alt+Space）被其他钩子吞掉时由回调直接通知这里，必须共享状态。
+    /// 同时用于过滤长按自动重复与推断修饰键状态。
+    static ECHO_DOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    unsafe fn work_area() -> (f32, f32, f32, f32) {
+        unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            let ok = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut rc as *mut RECT as *mut c_void,
+                0,
+            );
+            if ok != 0 {
+                (rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32)
+            } else {
+                (
+                    0.0,
+                    0.0,
+                    GetSystemMetrics(SM_CXSCREEN) as f32,
+                    GetSystemMetrics(SM_CYSCREEN) as f32,
+                )
+            }
+        }
+    }
+
+    fn measure_text(label: &str, font_h: i32) -> i32 {
+        unsafe {
+            let hdc = GetDC(ptr::null_mut());
+            if hdc.is_null() {
+                return (label.chars().count() as i32) * 12;
+            }
+            let face = wide("Microsoft YaHei UI");
+            let font = CreateFontW(
+                font_h,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                face.as_ptr(),
+            );
+            let old = SelectObject(hdc, font);
+            let text = wide(label);
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            DrawTextW(
+                hdc,
+                text.as_ptr(),
+                -1,
+                &mut rc,
+                windows_sys::Win32::Graphics::Gdi::DT_CALCRECT
+                    | windows_sys::Win32::Graphics::Gdi::DT_SINGLELINE
+                    | windows_sys::Win32::Graphics::Gdi::DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(font);
+            ReleaseDC(ptr::null_mut(), hdc);
+            (rc.right - rc.left).max(1)
+        }
+    }
+
+    fn item_metrics(label: &str, scale: f32) -> (i32, i32) {
+        let h = (BASE_H * scale).round().max(24.0) as i32;
+        let font_h = -((24.0 * scale).round().max(12.0) as i32);
+        let tw = measure_text(label, font_h);
+        let pad = (38.0 * scale).round() as i32;
+        let w = (tw + pad).max(h);
+        (w, h)
+    }
+
+    /// 计算某项在堆叠中的目标位置（`slot` 为 0 表示最新、最靠近屏幕边缘）。
+    fn target_pos(slot: usize, w: i32, h: i32, scale: f32) -> (f32, f32) {
+        let (left, top, right, bottom) = unsafe { work_area() };
+        let margin = (MARGIN * scale).round();
+        let gap = (GAP * scale).round();
+        let step = h as f32 + gap;
+        let ix = POS_IX.load(Ordering::Relaxed) as usize;
+        let pos = KEY_ECHO_POSITIONS
+            .get(ix)
+            .map(|(id, _)| *id)
+            .unwrap_or("tr");
+        let x = match pos {
+            "tl" | "ml" | "bl" => left + margin,
+            "tc" | "bc" => ((left + right - w as f32) / 2.0).round(),
+            _ => right - w as f32 - margin,
+        };
+        let y = match pos {
+            "bl" | "bc" | "br" => bottom - margin - h as f32 - slot as f32 * step,
+            "ml" | "mr" => ((top + bottom - h as f32) / 2.0).round() + slot as f32 * step,
+            _ => top + margin + slot as f32 * step,
+        };
+        (x.round(), y.round())
+    }
+
+    fn allocate_slot(st: &mut EchoState) -> Option<usize> {
+        for slot in 0..POOL {
+            if !st.items.iter().any(|i| i.slot == slot) {
+                return Some(slot);
+            }
+        }
+        // 槽位耗尽时直接移除最旧的淡出项腾出槽位。
+        if let Some(ix) = st
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.evict)
+            .min_by_key(|(_, i)| i.alpha)
+            .map(|(ix, _)| ix)
+        {
+            let slot = st.items.remove(ix).slot;
+            st.order.retain(|&o| o != ix);
+            for o in st.order.iter_mut() {
+                if *o > ix {
+                    *o -= 1;
+                }
+            }
+            return Some(slot);
+        }
+        None
+    }
+
+    fn relayout_targets(st: &mut EchoState, now: Instant) {
+        let scale = (SIZE_PX.load(Ordering::Relaxed) as f32 / BASE_H).max(0.4);
+        let order = st.order.clone();
+        let mut targets: Vec<(usize, f32, f32)> = Vec::new();
+        for (slot_ix, &item_ix) in order.iter().enumerate() {
+            if let Some(item) = st.items.get(item_ix) {
+                let (x, y) = target_pos(slot_ix, item.w, item.h, scale);
+                targets.push((item_ix, x, y));
+            }
+        }
+        for (item_ix, x, y) in targets {
+            if let Some(item) = st.items.get_mut(item_ix) {
+                item.x = x;
+                item.y_anim.retarget(now, y);
+            }
+        }
+    }
+
+    fn push_item(
+        st: &mut EchoState,
+        label: String,
+        now: Instant,
+    ) -> Option<(HWND, i32, i32, i32, i32, f32)> {
+        let scale = (SIZE_PX.load(Ordering::Relaxed) as f32 / BASE_H).max(0.4);
+        let Some(slot) = allocate_slot(st) else {
+            return None;
+        };
+        let (w, h) = item_metrics(&label, scale);
+        // 新项出现在第 0 槽位（靠屏幕边缘）；插入到堆叠最前。
+        st.items.push(EchoItem {
+            slot,
+            label: label.clone(),
+            w,
+            h,
+            born: now,
+            y_anim: Anim::at(0.0),
+            x: 0.0,
+            cur_y: -99999.0,
+            evict: false,
+            evict_start: None,
+            alpha: 0,
+        });
+        let new_ix = st.items.len() - 1;
+        st.order.insert(0, new_ix);
+        // 超过最大同时显示数量：标记最旧的活跃项在 500ms 内渐隐。
+        let mut active = 0usize;
+        for &ix in st.order.iter() {
+            if let Some(item) = st.items.get_mut(ix) {
+                if !item.evict {
+                    active += 1;
+                    if active > MAX_ACTIVE {
+                        item.evict = true;
+                        item.evict_start = Some(now);
+                    }
+                }
+            }
+        }
+        // 新项直接落在最新位置。
+        let (new_x, new_y) = target_pos(0, w, h, scale);
+        if let Some(item) = st.items.get_mut(new_ix) {
+            item.x = new_x;
+            item.y_anim = Anim::at(new_y);
+            item.cur_y = new_y;
+            item.alpha = 1;
+        }
+        let hwnd = st.hwnds.get(slot).copied().unwrap_or(ptr::null_mut());
+        relayout_targets(st, now);
+        if hwnd.is_null() {
+            None
+        } else {
+            Some((hwnd, new_x as i32, new_y as i32, w, h, scale))
+        }
+    }
+
+    /// 在 `STATE` 借用释放后执行窗口显示与立即重绘，避免 `UpdateWindow` 同步触发
+    /// `WM_PAINT` 重入并再次借用 `STATE`（release 模式 panic=abort 会直接闪退）。
+    unsafe fn reveal_item(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, scale: f32) {
+        unsafe {
+            let r = ((12.0 * scale).round() as i32).max(4);
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+            ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
+            InvalidateRect(hwnd, ptr::null(), 1);
+            windows_sys::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        }
+    }
+
+    fn tick(hwnd0: HWND, state: &mut EchoState, now: Instant) {
+        let duration_ms = DURATION_MS.load(Ordering::Relaxed) as f32;
+        let mut remove: Vec<usize> = Vec::new();
+        let mut any_left = false;
+        for ix in 0..state.items.len() {
+            let item = &mut state.items[ix];
+            let age_ms = now.saturating_duration_since(item.born).as_secs_f32() * 1000.0;
+            let mut alpha_f = (age_ms / FADE_IN_MS).clamp(0.0, 1.0);
+            if item.evict {
+                let since = item
+                    .evict_start
+                    .map(|t| now.saturating_duration_since(t).as_secs_f32() * 1000.0)
+                    .unwrap_or(0.0);
+                alpha_f = alpha_f.min((1.0 - since / EVICT_FADE_MS).clamp(0.0, 1.0));
+                if since >= EVICT_FADE_MS {
+                    remove.push(ix);
+                    continue;
+                }
+            } else if age_ms >= duration_ms {
+                let since = age_ms - duration_ms;
+                alpha_f = alpha_f.min((1.0 - since / FADE_OUT_MS).clamp(0.0, 1.0));
+                if since >= FADE_OUT_MS {
+                    remove.push(ix);
+                    continue;
+                }
+            }
+            any_left = true;
+            let alpha = (alpha_f * 255.0).clamp(0.0, 255.0).round() as u8;
+            let y = item.y_anim.current(now);
+            let moved = (y - item.cur_y).abs() >= 0.5;
+            let alpha_changed = alpha != item.alpha;
+            item.cur_y = y;
+            item.alpha = alpha;
+            let hwnd = state.hwnds.get(item.slot).copied().unwrap_or(ptr::null_mut());
+            if !hwnd.is_null() {
+                if moved {
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            item.x.round() as i32,
+                            y.round() as i32,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                if alpha_changed {
+                    unsafe {
+                        SetLayeredWindowAttributes(hwnd, 0, alpha.max(1), LWA_ALPHA);
+                    }
+                }
+            }
+        }
+        if !remove.is_empty() {
+            for ix in remove.into_iter().rev() {
+                let item = state.items.remove(ix);
+                state.order.retain(|&o| o != ix);
+                for o in state.order.iter_mut() {
+                    if *o > ix {
+                        *o -= 1;
+                    }
+                }
+                if let Some(hwnd) = state.hwnds.get(item.slot).copied() {
+                    if !hwnd.is_null() {
+                        unsafe {
+                            ShowWindow(hwnd, 0);
+                        }
+                    }
+                }
+            }
+            relayout_targets(state, now);
+        }
+        let still_animating = !state.items.is_empty();
+        if !still_animating && state.timer_running && !hwnd0.is_null() {
+            unsafe {
+                KillTimer(hwnd0, TIMER_ID);
+            }
+            state.timer_running = false;
+        } else if still_animating && any_left {
+            state.last_tick = Some(now);
+        }
+    }
+
+    fn ensure_timer(st: &mut EchoState, hwnd0: HWND) {
+        if !st.timer_running && !hwnd0.is_null() {
+            unsafe {
+                SetTimer(hwnd0, TIMER_ID, TICK_MS, None);
+            }
+            st.timer_running = true;
+            st.last_tick = Some(Instant::now());
+        }
+    }
+
+    unsafe fn paint(hwnd: HWND, slot: usize) {
+        unsafe {
+            let Some((label, w, h)) = STATE.with(|cell| {
+                let st = cell.borrow();
+                st.items
+                    .iter()
+                    .find(|i| i.slot == slot)
+                    .map(|i| (i.label.clone(), i.w, i.h))
+            }) else {
+                return;
+            };
+            let scale = (SIZE_PX.load(Ordering::Relaxed) as f32 / BASE_H).max(0.4);
+            let dark = THEME_DARK.load(Ordering::Relaxed);
+            let accent = rgb_to_colorref(THEME_ACCENT.load(Ordering::Relaxed));
+            let face_col = if dark { 0x0030_221c } else { 0x00ff_ffff };
+            let text_col = if dark { 0x00ee_e8e6 } else { 0x0029_231f };
+            let border_px = ((2.0 * scale).round() as i32).max(1);
+
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+
+            // 外层键帽底座（主题色边框）+ 内层键帽面（底部留出立体厚度）。
+            let pen = CreatePen(PS_SOLID, border_px, accent);
+            let old_pen = SelectObject(hdc, pen);
+            let outer = CreateSolidBrush(accent);
+            let old_brush = SelectObject(hdc, outer);
+            RoundRect(hdc, 0, 0, w, h, (16.0 * scale) as i32, (16.0 * scale) as i32);
+            SelectObject(hdc, old_brush);
+            DeleteObject(outer);
+
+            let inset = (border_px as f32 + 1.0 * scale).round() as i32;
+            let inner_pen = CreatePen(PS_SOLID, 1, face_col);
+            let old_pen2 = SelectObject(hdc, inner_pen);
+            let face = CreateSolidBrush(face_col);
+            let old_brush2 = SelectObject(hdc, face);
+            let bottom_inset = ((5.0 * scale).round() as i32).max(inset + 2);
+            RoundRect(
+                hdc,
+                inset,
+                inset,
+                w - inset,
+                h - bottom_inset,
+                (12.0 * scale) as i32,
+                (12.0 * scale) as i32,
+            );
+            SelectObject(hdc, old_brush2);
+            DeleteObject(face);
+            SelectObject(hdc, old_pen2);
+            DeleteObject(inner_pen);
+            SelectObject(hdc, old_pen);
+            DeleteObject(pen);
+
+            // 文本
+            let face_name = wide("Microsoft YaHei UI");
+            let font_h = -((24.0 * scale).round().max(12.0) as i32);
+            let font = CreateFontW(
+                font_h,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                face_name.as_ptr(),
+            );
+            let old_font = SelectObject(hdc, font);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, text_col);
+            let text = wide(&label);
+            let mut area = RECT {
+                left: inset,
+                top: inset,
+                right: w - inset,
+                bottom: h - bottom_inset,
+            };
+            DrawTextW(
+                hdc,
+                text.as_ptr(),
+                -1,
+                &mut area,
+                windows_sys::Win32::Graphics::Gdi::DT_CENTER
+                    | windows_sys::Win32::Graphics::Gdi::DT_VCENTER
+                    | windows_sys::Win32::Graphics::Gdi::DT_SINGLELINE
+                    | windows_sys::Win32::Graphics::Gdi::DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_font);
+            DeleteObject(font);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            let slot = GetWindowLongPtrW(hwnd, -21) as usize; // GWLP_USERDATA
+            match msg {
+                WM_CREATE => {
+                    // WM_CREATE 的 lparam 是 CREATESTRUCTW 指针，槽位在 lpCreateParams 中。
+                    let cs = &*(lparam as *const CREATESTRUCTW);
+                    SetWindowLongPtrW(hwnd, -21, cs.lpCreateParams as isize);
+                    0
+                }
+                WM_APP_ECHO => {
+                    let now = Instant::now();
+                    let mut revealed: Vec<(HWND, i32, i32, i32, i32, f32)> = Vec::new();
+                    STATE.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        let hwnd0 = st.hwnds.first().copied().unwrap_or(ptr::null_mut());
+                        for label in PENDING
+                            .lock()
+                            .map(|mut q| q.drain(..).collect::<Vec<_>>())
+                            .unwrap_or_default()
+                        {
+                            if let Some(show) = push_item(&mut st, label, now) {
+                                revealed.push(show);
+                            }
+                        }
+                        st.last_tick = Some(now);
+                        ensure_timer(&mut st, hwnd0);
+                    });
+                    for (hwnd, x, y, w, h, scale) in revealed {
+                        reveal_item(hwnd, x, y, w, h, scale);
+                    }
+                    0
+                }
+                WM_TIMER => {
+                    if wparam == TIMER_ID {
+                        let now = Instant::now();
+                        STATE.with(|cell| {
+                            let mut st = cell.borrow_mut();
+                            let hwnd0 = st.hwnds.first().copied().unwrap_or(ptr::null_mut());
+                            tick(hwnd0, &mut st, now);
+                        });
+                    }
+                    0
+                }
+                WM_PAINT => {
+                    paint(hwnd, slot.min(POOL.saturating_sub(1)));
+                    0
+                }
+                WM_APP_QUIT => {
+                    PostQuitMessage(0);
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    unsafe fn run(tx: mpsc::SyncSender<isize>) {
+        unsafe {
+            let hmod = GetModuleHandleW(ptr::null());
+            let class_name = wide("WanxKeyEchoWindow");
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hmod,
+                hIcon: ptr::null_mut(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+            let title = wide("WanxKeyEcho");
+            let mut hwnds: Vec<HWND> = Vec::new();
+            for slot in 0..POOL {
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    10,
+                    10,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hmod,
+                    slot as *const c_void,
+                );
+                if hwnd.is_null() {
+                    break;
+                }
+                SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+                hwnds.push(hwnd);
+            }
+            if hwnds.is_empty() {
+                let _ = tx.send(0);
+                UnregisterClassW(class_name.as_ptr(), hmod);
+                return;
+            }
+            STATE.with(|cell| {
+                cell.borrow_mut().hwnds = hwnds.clone();
+            });
+            let main_hwnd = hwnds[0];
+            let _ = tx.send(main_hwnd as isize);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            for hwnd in hwnds {
+                DestroyWindow(hwnd);
+            }
+            UnregisterClassW(class_name.as_ptr(), hmod);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod platform {
+    pub fn configure(
+        _enabled: bool,
+        _pos: &str,
+        _duration_ms: u32,
+        _size_px: u32,
+        _theme_dark: bool,
+        _theme_accent: u32,
+    ) {
+    }
+    pub fn start() {}
+    pub fn show_label(_label: &str) {}
+    pub fn handle_key(_vk: u32, _down: bool, _show: bool) {}
+    pub fn shutdown() {}
+}
+
+pub use platform::{configure, handle_key, shutdown, start};

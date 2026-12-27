@@ -1,0 +1,23 @@
+[package]
+name = "wanx-keymap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Global single-key and key-combination remapping for WanX"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+wanx-core.workspace = true
+wanx-hotkey.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

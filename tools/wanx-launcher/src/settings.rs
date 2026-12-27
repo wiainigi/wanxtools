@@ -44,6 +44,19 @@ pub struct LaunchHistoryEntry {
     pub launched_at: u64,
 }
 
+/// 单个启动目标的使用频率与最近使用时间（Unix 秒），用于搜索排序加权。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageStat {
+    pub target: String,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub last_used: u64,
+}
+
+/// 使用统计最多保留的目标数。
+pub const USAGE_MAX: usize = 300;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LauncherSettings {
     /// 最多显示的结果数。
@@ -85,6 +98,9 @@ pub struct LauncherSettings {
     /// 启动历史：最近启动的条目（新的在前）。
     #[serde(default)]
     pub history: Vec<LaunchHistoryEntry>,
+    /// 启动目标使用频率与最近使用时间。
+    #[serde(default)]
+    pub usage: Vec<UsageStat>,
 }
 
 fn default_max_results() -> usize {
@@ -159,6 +175,7 @@ impl Default for LauncherSettings {
             search_dirs: default_search_dirs(),
             quick_items: Vec::new(),
             history: Vec::new(),
+            usage: Vec::new(),
         }
     }
 }
@@ -234,6 +251,12 @@ impl LauncherSettings {
                     .filter_map(|i| serde_json::from_value(i.clone()).ok())
                     .collect();
             }
+            if let Some(items) = obj.get("usage").and_then(|x| x.as_array()) {
+                base.usage = items
+                    .iter()
+                    .filter_map(|i| serde_json::from_value(i.clone()).ok())
+                    .collect();
+            }
         }
         base.normalize();
         base
@@ -266,6 +289,13 @@ impl LauncherSettings {
             };
         }
         self.history.truncate(HISTORY_MAX);
+        // 使用统计：清理空目标并按最近使用时间倒序截断。
+        self.usage.retain(|u| !u.target.trim().is_empty() && u.count > 0);
+        for u in &mut self.usage {
+            u.target = u.target.trim().to_string();
+        }
+        self.usage.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        self.usage.truncate(USAGE_MAX);
     }
 
     /// 记录一次启动：同一目标去重并置于最前，超出上限时丢弃最早记录。
@@ -286,11 +316,28 @@ impl LauncherSettings {
             0,
             LaunchHistoryEntry {
                 title,
-                target,
+                target: target.clone(),
                 launched_at: entry.launched_at,
             },
         );
         self.history.truncate(HISTORY_MAX);
+        // 同步累加使用频率 / 最近使用时间（与历史记录事件一同落盘）。
+        if let Some(u) = self
+            .usage
+            .iter_mut()
+            .find(|u| u.target.eq_ignore_ascii_case(&target))
+        {
+            u.count = u.count.saturating_add(1);
+            u.last_used = entry.launched_at.max(u.last_used);
+        } else {
+            self.usage.push(UsageStat {
+                target,
+                count: 1,
+                last_used: entry.launched_at,
+            });
+        }
+        self.usage.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        self.usage.truncate(USAGE_MAX);
     }
 
     /// 清空启动历史。

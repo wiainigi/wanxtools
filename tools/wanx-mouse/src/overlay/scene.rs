@@ -387,6 +387,24 @@ impl Scene {
         }
     }
 
+    /// 热键直接触发寻找鼠标：从当前光标位置开始显示并重置冷却。
+    pub fn push_find(&mut self, x: i32, y: i32, t: f64) {
+        self.now = self.now.max(t);
+        if self.paused || !self.settings.find_cursor_enabled {
+            return;
+        }
+        let (lx, ly) = self.to_local(x, y);
+        self.cursor = Some((lx, ly));
+        self.find = Some(FindAnim {
+            x: lx,
+            y: ly,
+            start: t,
+            dismiss_start: None,
+            delay: self.settings.find_delay_ms as f64 / 1000.0,
+        });
+        self.find_cooldown_until = t + FIND_COOLDOWN + self.settings.find_delay_ms as f64 / 1000.0;
+    }
+
     /// 寻找鼠标聚光灯的中心：始终跟随当前光标，未收到移动事件时退回触发位置。
     pub fn find_center(&self) -> Option<(f32, f32)> {
         self.find.map(|f| self.cursor.unwrap_or((f.x, f.y)))

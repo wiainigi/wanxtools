@@ -110,6 +110,134 @@ pub fn find_scroll_offset(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
     }
 }
 
+
+/// 横向长截图单次追加的最大宽度上限。
+pub const MAX_STITCH_WIDTH: i32 = 16000;
+
+/// 横向滚动位移（像素）：`next` 左缘对应 `prev` 的第 `dx` 列。
+/// `Some(0)` 表示未滚动，`None` 表示无可信匹配。
+pub fn find_scroll_offset_x(prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
+    if prev.w != next.w || prev.h != next.h || prev.w <= 0 || prev.h <= 0 {
+        return None;
+    }
+    let w = prev.w;
+    let h = prev.h;
+    if w < 32 {
+        return None;
+    }
+    if prev.px == next.px {
+        return Some(0);
+    }
+    let step_y = (h / 160).max(1);
+    let step_x = (w / 240).max(1);
+    let min_overlap = 8.min(w / 2);
+    let max_dx = w - min_overlap;
+    let wu = w as usize;
+
+    let col_cost = |dx: i32, sx: i32, sy: i32| -> f32 {
+        let overlap = w - dx;
+        if overlap < min_overlap {
+            return f32::MAX;
+        }
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        let mut y = 0;
+        while y < h {
+            let row = (y as usize) * wu;
+            let mut x = 0;
+            while x < overlap {
+                let a = prev.px[row + (dx + x) as usize];
+                let b = next.px[row + x as usize];
+                let da = ((a >> 16) & 0xff) + ((a >> 8) & 0xff) + (a & 0xff);
+                let db = ((b >> 16) & 0xff) + ((b >> 8) & 0xff) + (b & 0xff);
+                sum += (da as i64 - db as i64).unsigned_abs();
+                count += 1;
+                x += sx;
+            }
+            y += sy;
+        }
+        if count == 0 {
+            f32::MAX
+        } else {
+            sum as f32 / (count as f32 * 3.0)
+        }
+    };
+
+    let base_cost = col_cost(0, step_x, step_y);
+    let coarse_x = (w / 40).max(step_x);
+    let coarse_y = (h / 48).max(step_y);
+    let mut cands: Vec<(f32, i32)> = Vec::with_capacity((max_dx + 1) as usize);
+    let mut dx = 0;
+    while dx <= max_dx {
+        let cost = col_cost(dx, coarse_x, coarse_y);
+        if cost.is_finite() {
+            cands.push((cost, dx));
+        }
+        dx += 1;
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best_dx = 0;
+    let mut best_cost = base_cost;
+    let mut checked = 0;
+    for &(_, cdx) in cands.iter() {
+        if checked >= 8 {
+            break;
+        }
+        checked += 1;
+        for d in [cdx - 1, cdx, cdx + 1] {
+            if d <= 0 || d > max_dx {
+                continue;
+            }
+            let cost = col_cost(d, step_x, step_y);
+            if cost < best_cost {
+                best_cost = cost;
+                best_dx = d;
+            }
+        }
+        if best_dx > 0 && best_cost < 0.25 {
+            break;
+        }
+    }
+    if best_dx > 0 && best_cost < 2.0 && best_cost * 2.0 < base_cost {
+        Some(best_dx)
+    } else {
+        Some(0)
+    }
+}
+
+/// 把 `next` 中相对上一帧新露出的右侧列追加到 `stitched`（横向长截图）。
+pub fn stitch_append_h(stitched: &mut ImageBuf, prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {
+    let dx = find_scroll_offset_x(prev, next)?;
+    if dx <= 0 {
+        return Some(0);
+    }
+    let add_w = dx.min(MAX_STITCH_WIDTH - stitched.w);
+    if add_w <= 0 {
+        return Some(0);
+    }
+    let old_w = stitched.w as usize;
+    let h = stitched.h as usize;
+    let nw = next.w as usize;
+    let add = add_w as usize;
+    let new_w = old_w + add;
+    let mut out = vec![0u32; new_w * h];
+    let src_x0 = nw - add;
+    for y in 0..h {
+        let dst_row = y * new_w;
+        let old_row = y * old_w;
+        out[dst_row..dst_row + old_w].copy_from_slice(&stitched.px[old_row..old_row + old_w]);
+        let next_row = y * nw;
+        out[dst_row + old_w..dst_row + new_w]
+            .copy_from_slice(&next.px[next_row + src_x0..next_row + nw]);
+    }
+    stitched.px = out;
+    stitched.w += add_w;
+    Some(dx)
+}
+
 /// 把 `next` 中相对上一帧新滚出的底部区域追加到 `stitched`。
 /// 返回 `Some(dy)` 表示成功追加（dy 为滚动位移），`None` 表示未追加。
 pub fn stitch_append(stitched: &mut ImageBuf, prev: &ImageBuf, next: &ImageBuf) -> Option<i32> {

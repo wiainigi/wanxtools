@@ -63,6 +63,11 @@ pub(crate) enum OverlayInput {
         muted: bool,
         monitor: MonitorBox,
     },
+    /// 热键直接触发寻找鼠标（光标屏幕坐标）。
+    Find {
+        x: i32,
+        y: i32,
+    },
 }
 
 const MAX_INPUT_QUEUE: usize = 512;
@@ -137,6 +142,10 @@ impl OverlayShared {
 
     pub(crate) fn push_button_down(&self, button: ClickButton, x: i32, y: i32) {
         self.enqueue(OverlayInput::ButtonDown { button, x, y });
+    }
+
+    pub(crate) fn push_find(&self, x: i32, y: i32) {
+        self.enqueue(OverlayInput::Find { x, y });
     }
 
     pub(crate) fn push_osd(&self, kind: OsdKind, value: i32, muted: bool, monitor: MonitorBox) {

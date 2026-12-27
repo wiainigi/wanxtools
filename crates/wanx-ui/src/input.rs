@@ -66,6 +66,8 @@ pub struct TextInput {
     // ── 多行支持 ──
     multiline: bool,
     max_lines: usize,
+    /// 多行输入框最小显示行数（无内容时也保持该高度）。
+    min_rows: usize,
     line_height: Pixels,
     multi: Option<MultiLayout>,
     measured_rows: usize,
@@ -753,7 +755,10 @@ impl Element for TextElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         if input.multiline {
-            let rows = input.measured_rows.clamp(1, input.max_lines.max(1));
+            let rows = input
+                .measured_rows
+                .clamp(1, input.max_lines.max(1))
+                .max(input.min_rows);
             style.size.height = (line_height * rows as f32).into();
         } else {
             style.size.height = line_height.into();
@@ -1202,6 +1207,7 @@ impl TextInput {
             is_selecting: false,
             multiline: false,
             max_lines: 1,
+            min_rows: 1,
             line_height: px(24.),
             multi: None,
             measured_rows: 1,
@@ -1224,6 +1230,7 @@ impl TextInput {
             is_selecting: false,
             multiline: true,
             max_lines: max_lines.max(1),
+            min_rows: max_lines.max(1),
             line_height: px(22.),
             multi: None,
             measured_rows: 1,

@@ -2,8 +2,9 @@
 //! 全局界面与元素统一使用 8px 圆角；内容超出高度时支持上下滚动。
 
 use crate::host::{
-    HostEvent, HostWindows, hide_settings, mount_launcher, mount_mouse, mount_shot, mount_stats,
-    unmount_launcher, unmount_mouse, unmount_shot, unmount_stats,
+    HostEvent, HostWindows, hide_settings, mount_clipboard, mount_health, mount_keymap,
+    mount_launcher, mount_mouse, mount_shot, mount_stats, unmount_clipboard, unmount_health,
+    unmount_keymap, unmount_launcher, unmount_mouse, unmount_shot, unmount_stats,
 };
 use gpui::{
     Animation, AnimationExt, AppContext, Bounds, ClickEvent, Context, Corners, DispatchPhase, Div,
@@ -30,8 +31,8 @@ use wanx_launcher::{
 };
 use wanx_shot::ShotSettings;
 use wanx_stats::{
-    ChartRange, MouseDayPoint, StatsSettings, axis_scale, format_axis_value, mouse_series,
-    x_label_indices,
+    AppReportKind, ChartRange, MouseDayPoint, StatsSettings, axis_scale, format_axis_value,
+    mouse_series, x_label_indices,
 };
 use wanx_ui::{Palette, RADIUS, TextInput, win32};
 
@@ -59,6 +60,15 @@ const SCROLLBAR_GUTTER_OFFSET: f32 = 14.0;
 
 /// 依据 `ScrollHandle` 的当前视口高度、内容高度与偏移量计算滚动条几何；
 /// 内容未超出视口时返回 None（不绘制滚动条）。
+/// 按键映射页面当前正在自动检测的按键目标。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeymapCaptureField {
+    SingleFrom,
+    SingleTo,
+    ComboFrom,
+    ComboTo,
+}
+
 fn scrollbar_geometry(scroll: &ScrollHandle) -> Option<ScrollbarGeometry> {
     let viewport_h = f32::from(scroll.bounds().size.height);
     let max_scroll = f32::from(scroll.max_offset().y);
@@ -169,6 +179,12 @@ struct QuickDrag {
     from: usize,
 }
 
+/// 工具箱卡片拖拽排序载荷。
+#[derive(Clone)]
+struct ToolDrag {
+    id: String,
+}
+
 /// 鼠标工具设置页的颜色项标识。
 #[derive(Clone, Copy)]
 enum MouseColorField {
@@ -265,6 +281,13 @@ impl Render for DragGhost {
     }
 }
 
+/// 剪贴板设置弹窗中正在编辑的快捷短语：`item_id` 为 None 表示新增。
+#[derive(Clone)]
+struct ClipboardPhraseEdit {
+    group_id: String,
+    item_id: Option<String>,
+}
+
 pub struct SettingsView {
     config: Config,
     saver: ConfigSaver,
@@ -291,11 +314,40 @@ pub struct SettingsView {
     search_dir_input: Entity<TextInput>,
     quick_target_input: Entity<TextInput>,
     start_menu_filter: Entity<TextInput>,
-    /// 鼠标工具：排除应用进程名输入框。
-    mouse_exclude_input: Entity<TextInput>,
-    /// 统计工具：鼠标历史折线图的显示范围与键盘按键排序方向。
+    /// 统计工具：鼠标历史折线图的显示范围、键盘按键排序方向与应用统计报告周期。
     stats_range: ChartRange,
     stats_sort_asc: bool,
+    stats_app_report: AppReportKind,
+    /// 按键映射工具：自动检测的源 / 目标按键草稿与当前检测中的字段。
+    keymap_capture: Option<KeymapCaptureField>,
+    keymap_single_from: Option<String>,
+    keymap_single_to: Option<String>,
+    keymap_combo_from: Vec<String>,
+    keymap_combo_to: Vec<String>,
+    /// 本次按键检测中最近一次按键所属的键盘（本机 / 外部）。
+    keymap_device: Option<String>,
+    /// 进入检测时记录的 CapsLock 状态，用于识别 CapsLock 按键切换。
+    capture_last_capslock: bool,
+    /// 检测期间已按下、尚未与主键组合的修饰键（松开后作为独立修饰键被检测）。
+    capture_mod_held: Vec<String>,
+    /// 剪贴板工具：新增自定义短语 / 新增分组输入框、当前在设置页查看的分组、清除确认状态。
+    clipboard_phrase_input: Entity<TextInput>,
+    clipboard_group_input: Entity<TextInput>,
+    clipboard_group: String,
+    clipboard_clear_confirm: bool,
+    clipboard_notice: Option<String>,
+    /// 剪贴板设置弹窗（从面板设置按钮打开）：分组 / 快捷短语管理状态。
+    clipboard_settings_open: bool,
+    clipboard_settings_group: String,
+    clipboard_rename_group: Option<String>,
+    clipboard_confirm_delete_group: Option<String>,
+    clipboard_confirm_delete_item: Option<(String, String)>,
+    clipboard_phrase_edit: Option<ClipboardPhraseEdit>,
+    clipboard_settings_notice: Option<String>,
+    clipboard_settings_error: Option<String>,
+    clipboard_rename_input: Entity<TextInput>,
+    clipboard_phrase_name_input: Entity<TextInput>,
+    clipboard_phrase_content_input: Entity<TextInput>,
     start_menu_apps: Vec<StartMenuApp>,
     start_menu_open: bool,
     opacity_drag: Option<f32>,
@@ -341,7 +393,13 @@ impl SettingsView {
             let search_dir_input = cx.new(|cx| TextInput::new(cx, "输入搜索目录路径"));
             let quick_target_input = cx.new(|cx| TextInput::new(cx, "应用程序路径 / .lnk / .exe"));
             let start_menu_filter = cx.new(|cx| TextInput::new(cx, "筛选开始菜单应用…"));
-            let mouse_exclude_input = cx.new(|cx| TextInput::new(cx, "进程名，如 game.exe"));
+            let keymap_capture = None;
+            let clipboard_phrase_input = cx.new(|cx| TextInput::new(cx, "输入要添加的自定义短语"));
+            let clipboard_group_input = cx.new(|cx| TextInput::new(cx, "新分组名称（留空自动命名）"));
+            let clipboard_rename_input = cx.new(|cx| TextInput::new(cx, "分组名称"));
+            let clipboard_phrase_name_input = cx.new(|cx| TextInput::new(cx, "快捷短语名称（可选）"));
+            let clipboard_phrase_content_input =
+                cx.new(|cx| TextInput::new_multiline(cx, "快捷短语内容", 5));
 
             let mut subs = Vec::new();
             subs.push(cx.observe(&max_results_input, |this, input, cx| {
@@ -397,9 +455,33 @@ impl SettingsView {
                 search_dir_input,
                 quick_target_input,
                 start_menu_filter,
-                mouse_exclude_input,
                 stats_range: ChartRange::Last7Days,
                 stats_sort_asc: false,
+                stats_app_report: AppReportKind::Daily,
+                keymap_capture,
+                keymap_single_from: None,
+                keymap_single_to: None,
+                keymap_combo_from: Vec::new(),
+                keymap_combo_to: Vec::new(),
+                keymap_device: None,
+                capture_last_capslock: false,
+                capture_mod_held: Vec::new(),
+                clipboard_phrase_input,
+                clipboard_group_input,
+                clipboard_group: wanx_clipboard::DEFAULT_GROUP_ID.to_string(),
+                clipboard_clear_confirm: false,
+                clipboard_notice: None,
+                clipboard_settings_open: false,
+                clipboard_settings_group: wanx_clipboard::DEFAULT_GROUP_ID.to_string(),
+                clipboard_rename_group: None,
+                clipboard_confirm_delete_group: None,
+                clipboard_confirm_delete_item: None,
+                clipboard_phrase_edit: None,
+                clipboard_settings_notice: None,
+                clipboard_settings_error: None,
+                clipboard_rename_input,
+                clipboard_phrase_name_input,
+                clipboard_phrase_content_input,
                 start_menu_apps: Vec::new(),
                 start_menu_open: false,
                 opacity_drag: None,
@@ -450,6 +532,17 @@ impl SettingsView {
         // HUD 配色跟随主题：同步最新深色/强调色到鼠标叠加层。
         let _ = self.tx.send(HostEvent::SyncMouse {
             settings: mouse_settings(&self.config),
+        });
+        // 健康提醒弹窗配色跟随主题。
+        let _ = self.tx.send(HostEvent::SyncStats {
+            settings: stats_settings(&self.config),
+        });
+        // 按键回显（键盘工具）键帽配色跟随主题。
+        let _ = self.tx.send(HostEvent::SyncKeymap {
+            settings: keymap_settings(&self.config),
+        });
+        let _ = self.tx.send(HostEvent::SyncHealth {
+            settings: health_settings(&self.config),
         });
         // 截图覆盖层主题色跟随主题强调色。
         let _ = self.tx.send(HostEvent::SyncShot {
@@ -546,9 +639,7 @@ impl SettingsView {
             return;
         };
         let canonical = hotkey.canonical();
-        self.capture_open = false;
-        self.capture_error = None;
-        wanx_hotkey::set_capture_mode(false);
+        self.stop_capture();
         match self.apply_tool_shortcut(tool_id, &canonical, cx) {
             Ok(()) => {
                 self.error = None;
@@ -561,6 +652,17 @@ impl SettingsView {
         self.repaint();
     }
 
+    /// 退出快捷键 / 按键检测状态并恢复热键与按键映射钩子。
+    fn stop_capture(&mut self) {
+        self.capture_open = false;
+        self.capture_error = None;
+        self.keymap_capture = None;
+        self.capture_mod_held.clear();
+        wanx_hotkey::set_capture_mode(false);
+        wanx_keymap::set_capture_mode(false);
+        wanx_keymap::set_printscreen_intercept(false);
+    }
+
     /// 进入快捷键录制状态：显示小窗、聚焦捕获元素，并暂停全局热键拦截。
     fn begin_shortcut_capture(
         &mut self,
@@ -569,27 +671,98 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.capture_tool_id = tool_id.to_string();
+        self.keymap_capture = None;
         self.capture_open = true;
         self.capture_error = None;
         self.error = None;
+        self.keymap_device = None;
         wanx_hotkey::set_capture_mode(true);
+        wanx_keymap::set_capture_mode(true);
+        wanx_keymap::set_printscreen_intercept(false);
         window.focus(&self.capture_focus, cx);
         cx.notify();
         self.repaint();
+    }
+
+    /// 进入按键映射自动检测状态：复用快捷键录制弹窗，直接按物理按键自动识别。
+    fn begin_keymap_capture(
+        &mut self,
+        field: KeymapCaptureField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keymap_capture = Some(field);
+        self.capture_open = true;
+        self.capture_error = None;
+        self.error = None;
+        self.keymap_device = None;
+        self.capture_last_capslock = window.capslock().on;
+        self.capture_mod_held.clear();
+        wanx_hotkey::set_capture_mode(true);
+        wanx_keymap::set_capture_mode(true);
+        // 检测期间拦截 PrintScreen，避免直接触发 Windows 截图。
+        wanx_keymap::set_printscreen_intercept(true);
+        window.focus(&self.capture_focus, cx);
+        self.poll_captured_keys(cx);
+        cx.notify();
+        self.repaint();
+    }
+
+    /// 轮询底层钩子捕获的系统级按键（如 PrintScreen），交给按键检测流程。
+    fn poll_captured_keys(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await;
+            let Some(key) = wanx_keymap::take_captured_key() else {
+                let active = this
+                    .update(cx, |this, _| {
+                        this.capture_open && this.keymap_capture.is_some()
+                    })
+                    .unwrap_or(false);
+                if active {
+                    continue;
+                }
+                break;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.capture_open && this.keymap_capture.is_some() {
+                    this.handle_keymap_capture_keys(vec![key], cx);
+                }
+            });
+            break;
+        })
+        .detach();
+    }
+
+    /// 按键松开后延迟读取 Raw Input 记录的最新键盘归属（本机 / 外部）。
+    fn poll_keymap_device(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let dev = wanx_keymap::last_keyboard_device().to_string();
+                if this.keymap_device.as_deref() != Some(dev.as_str()) {
+                    this.keymap_device = Some(dev);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn cancel_shortcut_capture(&mut self, cx: &mut Context<Self>) {
         if !self.capture_open {
             return;
         }
-        self.capture_open = false;
-        self.capture_error = None;
-        wanx_hotkey::set_capture_mode(false);
+        self.stop_capture();
         cx.notify();
         self.repaint();
     }
 
     /// 录制弹窗：收到按键后直接校验绑定；Esc 取消；单独按修饰键时继续等待。
+    /// 按键映射检测时则把按键组合交给映射草稿，Esc 可作为普通按键被检测。
     fn on_capture_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -602,6 +775,52 @@ impl SettingsView {
         cx.stop_propagation();
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
+        if self.keymap_capture.is_some() {
+            if is_modifier_key(&key) {
+                return;
+            }
+            self.capture_mod_held.clear();
+            let raw_key = key.as_str();
+            let is_shifted_symbol = matches!(
+                raw_key,
+                "!" | "@"
+                    | "#"
+                    | "$"
+                    | "%"
+                    | "^"
+                    | "&"
+                    | "*"
+                    | "("
+                    | ")"
+                    | "_"
+                    | "+"
+                    | "{"
+                    | "}"
+                    | "|"
+                    | ":"
+                    | "\""
+                    | "<"
+                    | ">"
+                    | "?"
+                    | "~"
+            );
+            let mut raw: Vec<String> = Vec::new();
+            if ks.modifiers.control {
+                raw.push("ctrl".into());
+            }
+            if ks.modifiers.alt {
+                raw.push("alt".into());
+            }
+            if ks.modifiers.shift || is_shifted_symbol {
+                raw.push("shift".into());
+            }
+            if ks.modifiers.platform {
+                raw.push("win".into());
+            }
+            raw.push(gpui_key_to_wanx_key(raw_key));
+            self.handle_keymap_capture_keys(raw, cx);
+            return;
+        }
         if is_modifier_key(&key) {
             return;
         }
@@ -643,9 +862,7 @@ impl SettingsView {
         let target_tool = self.capture_tool_id.clone();
         match self.apply_tool_shortcut(&target_tool, &canonical, cx) {
             Ok(()) => {
-                self.capture_open = false;
-                self.capture_error = None;
-                wanx_hotkey::set_capture_mode(false);
+                self.stop_capture();
                 cx.notify();
                 self.repaint();
             }
@@ -654,6 +871,200 @@ impl SettingsView {
                 cx.notify();
             }
         }
+    }
+
+    /// 检测弹窗中 CapsLock 状态变化：转为 CapsLock 按键参与映射检测。
+    fn on_capture_modifiers_changed(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.capture_open || self.keymap_capture.is_none() {
+            return;
+        }
+        let on = event.capslock.on;
+        if on != self.capture_last_capslock {
+            self.capture_last_capslock = on;
+            self.capture_mod_held.clear();
+            self.handle_keymap_capture_keys(vec!["capslock".into()], cx);
+            return;
+        }
+        let mut current: Vec<String> = Vec::new();
+        if event.modifiers.control {
+            current.push("ctrl".into());
+        }
+        if event.modifiers.alt {
+            current.push("alt".into());
+        }
+        if event.modifiers.shift {
+            current.push("shift".into());
+        }
+        if event.modifiers.platform {
+            current.push("win".into());
+        }
+        if current.is_empty() {
+            if !self.capture_mod_held.is_empty() {
+                let keys = std::mem::take(&mut self.capture_mod_held);
+                self.handle_keymap_capture_keys(keys, cx);
+            }
+        } else {
+            for k in current {
+                if !self.capture_mod_held.contains(&k) {
+                    self.capture_mod_held.push(k);
+                }
+            }
+        }
+    }
+
+    /// 将检测到的按键组合写入对应映射草稿，两侧都检测完成后自动添加映射。
+    fn handle_keymap_capture_keys(&mut self, raw_keys: Vec<String>, cx: &mut Context<Self>) {
+        let Some(field) = self.keymap_capture else {
+            return;
+        };
+        let mut keys: Vec<String> = Vec::new();
+        for k in raw_keys {
+            let Some(normalized) = wanx_keymap::normalize_key(&k) else {
+                self.capture_error = Some(format!("不支持的按键：{k}，请换一个按键"));
+                cx.notify();
+                return;
+            };
+            if !keys.contains(&normalized) {
+                keys.push(normalized);
+            }
+        }
+        match field {
+            KeymapCaptureField::SingleFrom | KeymapCaptureField::SingleTo => {
+                if keys.len() != 1 {
+                    self.capture_error = Some(
+                        "单键映射只能检测单个按键，请直接按下按键（不要同时按修饰键）；组合键请使用多键映射"
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let key = keys.remove(0);
+                if field == KeymapCaptureField::SingleFrom {
+                    self.keymap_single_from = Some(key);
+                    self.poll_keymap_device(cx);
+                } else {
+                    self.keymap_single_to = Some(key);
+                }
+            }
+            KeymapCaptureField::ComboFrom => {
+                if keys.len() < 2 {
+                    self.capture_error = Some(
+                        "源组合键至少需要两个按键（如 Ctrl+Shift+K）；若只有一个按键请使用「单键映射」"
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.keymap_combo_from = keys;
+                self.poll_keymap_device(cx);
+            }
+            KeymapCaptureField::ComboTo => {
+                if keys.is_empty() {
+                    return;
+                }
+                self.keymap_combo_to = keys;
+            }
+        }
+        self.stop_capture();
+        self.error = None;
+        self.try_add_keymap_drafts(cx);
+        cx.notify();
+        self.repaint();
+    }
+
+    /// 单键 / 多键映射的源与目标都检测完成后自动写入配置。
+    fn try_add_keymap_drafts(&mut self, cx: &mut Context<Self>) {
+        // 单键映射
+        if let (Some(from), Some(to)) = (
+            self.keymap_single_from.clone(),
+            self.keymap_single_to.clone(),
+        ) {
+            if from == to {
+                self.error = Some("源按键与目标按键不能相同，请重新检测其中一个按键".into());
+                cx.notify();
+                return;
+            }
+            let device = self
+                .keymap_device
+                .clone()
+                .unwrap_or_else(|| wanx_keymap::last_keyboard_device().to_string());
+            match wanx_keymap::build_single(&from, &to) {
+                Ok(mut mapping) => {
+                    mapping.device = device;
+                    let mut ks = keymap_settings(&self.config);
+                    if let Some(existing) = ks
+                        .singles
+                        .iter_mut()
+                        .find(|m| m.from == mapping.from && m.device == mapping.device)
+                    {
+                        existing.to = mapping.to;
+                        existing.enabled = true;
+                    } else {
+                        ks.singles.push(mapping);
+                    }
+                    self.keymap_single_from = None;
+                    self.keymap_single_to = None;
+                    self.keymap_device = None;
+                    self.error = None;
+                    self.commit_keymap(ks, cx);
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                }
+            }
+        }
+        // 多键映射
+        if !self.keymap_combo_from.is_empty() && !self.keymap_combo_to.is_empty() {
+            let from = self.keymap_combo_from.join("+");
+            let to = self.keymap_combo_to.join("+");
+            let device = self
+                .keymap_device
+                .clone()
+                .unwrap_or_else(|| wanx_keymap::last_keyboard_device().to_string());
+            match wanx_keymap::build_combo(&from, &to) {
+                Ok(mut mapping) => {
+                    mapping.device = device;
+                    let mut ks = keymap_settings(&self.config);
+                    let same_set = |a: &[String], b: &[String]| {
+                        a.len() == b.len() && a.iter().all(|k| b.contains(k))
+                    };
+                    if let Some(existing) = ks.combos.iter_mut().find(|m| {
+                        same_set(&m.from, &mapping.from) && m.device == mapping.device
+                    }) {
+                        existing.to = mapping.to;
+                        existing.enabled = true;
+                    } else {
+                        ks.combos.push(mapping);
+                    }
+                    self.keymap_combo_from.clear();
+                    self.keymap_combo_to.clear();
+                    self.keymap_device = None;
+                    self.error = None;
+                    self.commit_keymap(ks, cx);
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// 清空当前页面尚未成对的按键检测草稿。
+    fn reset_keymap_drafts(&mut self, single: bool, cx: &mut Context<Self>) {
+        if single {
+            self.keymap_single_from = None;
+            self.keymap_single_to = None;
+        } else {
+            self.keymap_combo_from.clear();
+            self.keymap_combo_to.clear();
+        }
+        self.error = None;
+        cx.notify();
     }
 
     fn on_number_input(&mut self, input: &Entity<TextInput>, cx: &mut Context<Self>) {
@@ -671,10 +1082,15 @@ impl SettingsView {
 
     fn select_menu(&mut self, id: String, _window: &mut Window, cx: &mut Context<Self>) {
         if self.capture_open {
-            self.capture_open = false;
-            self.capture_error = None;
-            wanx_hotkey::set_capture_mode(false);
+            self.stop_capture();
         }
+        self.clipboard_settings_open = false;
+        self.clipboard_rename_group = None;
+        self.clipboard_confirm_delete_group = None;
+        self.clipboard_confirm_delete_item = None;
+        self.clipboard_phrase_edit = None;
+        self.clipboard_settings_error = None;
+        self.clipboard_settings_notice = None;
         self.menu = id;
         self.error = None;
         self.scrollbar_drag = None;
@@ -933,6 +1349,27 @@ impl SettingsView {
                 unmount_shot(&self.host);
             }
         }
+        if id == wanx_health::TOOL_ID {
+            if enabled {
+                mount_health(&self.host, health_settings(&self.config));
+            } else {
+                unmount_health(&self.host);
+            }
+        }
+        if id == wanx_keymap::TOOL_ID {
+            if enabled {
+                mount_keymap(&self.host, keymap_settings(&self.config));
+            } else {
+                unmount_keymap(&self.host);
+            }
+        }
+        if id == wanx_clipboard::TOOL_ID {
+            if enabled {
+                mount_clipboard(&self.host, clipboard_settings(&self.config));
+            } else {
+                unmount_clipboard(&self.host);
+            }
+        }
         self.persist(cx);
     }
 
@@ -940,6 +1377,34 @@ impl SettingsView {
     fn on_toolbox_click(&mut self, id: &str, cx: &mut Context<Self>) {
         self.error = None;
         self.toggle_tool_enabled(id, cx);
+    }
+
+    /// 工具箱拖动排序：把 `from` 工具移动到 `to` 工具的位置，并同步到侧边栏。
+    fn reorder_tools(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        let mut ids: Vec<String> = self
+            .config
+            .ordered_tools()
+            .iter()
+            .map(|meta| meta.id.to_string())
+            .collect();
+        let Some(fi) = ids.iter().position(|id| id == from) else {
+            return;
+        };
+        let Some(ti) = ids.iter().position(|id| id == to) else {
+            return;
+        };
+        if fi == ti {
+            return;
+        }
+        let moved = ids.remove(fi);
+        // 向后拖动时目标项在移除后前移一位，直接按原目标索引插入即落在目标之后；
+        // 向前拖动则落在目标之前。
+        ids.insert(ti.min(ids.len()), moved);
+        self.config.ui.tool_order = ids;
+        self.persist(cx);
     }
 
     /// 工具箱卡片右上角设置按钮：进入对应工具的设置页。
@@ -1008,6 +1473,571 @@ impl SettingsView {
             settings: ss,
             accent: Some(self.palette.accent),
         });
+    }
+
+    /// 健康工作：切换单项开关并提交。
+    fn toggle_health_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        let mut hs = health_settings(&self.config);
+        match field {
+            "sedentary" => hs.sedentary_enabled = !hs.sedentary_enabled,
+            "continuous" => hs.continuous_enabled = !hs.continuous_enabled,
+            "eye" => hs.eye_enabled = !hs.eye_enabled,
+            "suppress_fullscreen" => {
+                hs.suppress_in_fullscreen = !hs.suppress_in_fullscreen
+            }
+            _ => return,
+        }
+        self.commit_health(hs, cx);
+    }
+
+    /// 健康工作：调整提醒间隔分钟数（钳制到合法范围）。
+    fn bump_health_number(&mut self, field: &'static str, delta: i32, cx: &mut Context<Self>) {
+        let mut hs = health_settings(&self.config);
+        match field {
+            "sedentary" => {
+                hs.sedentary_minutes = (hs.sedentary_minutes as i32 + delta).clamp(
+                    wanx_health::SEDENTARY_MIN_MINUTES as i32,
+                    wanx_health::SEDENTARY_MAX_MINUTES as i32,
+                ) as u32;
+            }
+            "continuous" => {
+                hs.continuous_minutes = (hs.continuous_minutes as i32 + delta).clamp(
+                    wanx_health::CONTINUOUS_MIN_MINUTES as i32,
+                    wanx_health::CONTINUOUS_MAX_MINUTES as i32,
+                ) as u32;
+            }
+            "eye" => {
+                hs.eye_minutes = (hs.eye_minutes as i32 + delta).clamp(
+                    wanx_health::EYE_MIN_MINUTES as i32,
+                    wanx_health::EYE_MAX_MINUTES as i32,
+                ) as u32;
+            }
+            _ => return,
+        }
+        self.commit_health(hs, cx);
+    }
+
+    /// 提交健康工作配置：写盘并同步到已挂载的服务（运行时立即生效）。
+    fn commit_health(&mut self, hs: wanx_health::HealthSettings, cx: &mut Context<Self>) {
+        let mut hs = hs;
+        hs.clamp();
+        let mut tool = self.config.tool(wanx_health::TOOL_ID);
+        tool.settings = hs.to_value();
+        self.config.set_tool(wanx_health::TOOL_ID, tool);
+        self.persist(cx);
+        let _ = self.tx.send(HostEvent::SyncHealth { settings: hs });
+    }
+
+    /// 提交按键映射配置：清理无效项、写盘并同步到已挂载的钩子服务。
+    fn commit_keymap(&mut self, ks: wanx_keymap::KeymapSettings, cx: &mut Context<Self>) {
+        let mut ks = ks;
+        ks.sanitize();
+        let mut tool = self.config.tool(wanx_keymap::TOOL_ID);
+        tool.settings = ks.to_value();
+        self.config.set_tool(wanx_keymap::TOOL_ID, tool);
+        self.persist(cx);
+        let _ = self.tx.send(HostEvent::SyncKeymap { settings: ks });
+    }
+
+    fn on_remove_single_mapping(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        if ix < ks.singles.len() {
+            ks.singles.remove(ix);
+            self.commit_keymap(ks, cx);
+        }
+    }
+
+    fn toggle_single_mapping(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        if let Some(item) = ks.singles.get_mut(ix) {
+            item.enabled = !item.enabled;
+            self.commit_keymap(ks, cx);
+        }
+    }
+
+    fn on_remove_combo_mapping(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        if ix < ks.combos.len() {
+            ks.combos.remove(ix);
+            self.commit_keymap(ks, cx);
+        }
+    }
+
+    fn toggle_combo_mapping(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        if let Some(item) = ks.combos.get_mut(ix) {
+            item.enabled = !item.enabled;
+            self.commit_keymap(ks, cx);
+        }
+    }
+
+    /// 提交剪贴板配置：写盘并同步到已挂载的服务（运行时立即生效）。
+    fn commit_clipboard(&mut self, cs: wanx_clipboard::ClipboardSettings, cx: &mut Context<Self>) {
+        let mut cs = cs;
+        cs.clamp();
+        let mut tool = self.config.tool(wanx_clipboard::TOOL_ID);
+        tool.settings = cs.to_value();
+        self.config.set_tool(wanx_clipboard::TOOL_ID, tool);
+        self.persist(cx);
+        let _ = self.tx.send(HostEvent::SyncClipboard { settings: cs });
+    }
+
+    fn toggle_clipboard_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        let mut cs = clipboard_settings(&self.config);
+        match field {
+            "replace_win_v" => cs.replace_win_v = !cs.replace_win_v,
+            _ => return,
+        }
+        self.commit_clipboard(cs, cx);
+    }
+
+    fn bump_clipboard_max_items(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let mut cs = clipboard_settings(&self.config);
+        let next = (cs.max_items as i32 + delta)
+            .clamp(wanx_clipboard::MAX_ITEMS_MIN as i32, wanx_clipboard::MAX_ITEMS_MAX as i32)
+            as usize;
+        if next == cs.max_items {
+            return;
+        }
+        cs.max_items = next;
+        self.commit_clipboard(cs, cx);
+    }
+
+    fn on_clear_clipboard_request(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_clear_confirm = true;
+        self.clipboard_notice = None;
+        cx.notify();
+    }
+
+    fn on_clear_clipboard_cancel(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_clear_confirm = false;
+        cx.notify();
+    }
+
+    fn on_clear_clipboard_confirm(&mut self, cx: &mut Context<Self>) {
+        let root = wanx_clipboard::data_root();
+        match wanx_clipboard::clear_history(&root) {
+            Ok(n) => {
+                self.clipboard_notice = Some(format!("已清除 {n} 条剪贴板记录（保留自定义短语与分组内容）"));
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        self.clipboard_clear_confirm = false;
+        cx.notify();
+    }
+
+    fn on_add_clipboard_phrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.clipboard_phrase_input.read(cx).text().trim().to_string();
+        let group = self.clipboard_group.clone();
+        match wanx_clipboard::add_phrase(&wanx_clipboard::data_root(), &group, &text) {
+            Ok(_) => {
+                self.clipboard_phrase_input.update(cx, |i, cx| i.clear(window, cx));
+                self.error = None;
+                self.clipboard_notice = Some("已将自定义短语添加到当前分组".into());
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_add_clipboard_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.clipboard_group_input.read(cx).text().trim().to_string();
+        match wanx_clipboard::add_group(&wanx_clipboard::data_root(), &name) {
+            Ok(group) => {
+                self.clipboard_group_input.update(cx, |i, cx| i.clear(window, cx));
+                self.clipboard_group = group.id;
+                self.error = None;
+                self.clipboard_notice = Some(format!("已新建分组「{}」", group.name));
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_delete_clipboard_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        if self.clipboard_group == group_id {
+            self.clipboard_group = wanx_clipboard::DEFAULT_GROUP_ID.to_string();
+        }
+        match wanx_clipboard::delete_group(&wanx_clipboard::data_root(), &group_id) {
+            Ok(()) => {
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_remove_clipboard_item(
+        &mut self,
+        group_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        match wanx_clipboard::remove_item(&wanx_clipboard::data_root(), &group_id, &item_id) {
+            Ok(()) => {
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_copy_clipboard_item(
+        &mut self,
+        from_group: String,
+        item_id: String,
+        to_group: String,
+        cx: &mut Context<Self>,
+    ) {
+        match wanx_clipboard::add_item_copy(
+            &wanx_clipboard::data_root(),
+            &from_group,
+            &item_id,
+            &to_group,
+        ) {
+            Ok(_) => {
+                self.error = None;
+                self.clipboard_notice = Some("已复制到目标分组（独立副本）".into());
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    // ── 剪贴板设置弹窗：分组与快捷短语管理 ──
+
+    /// 从面板设置按钮进入：切到剪贴板工具页并打开分组 / 短语管理弹窗。
+    pub fn open_clipboard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capture_open {
+            self.stop_capture();
+        }
+        self.menu = format!("tool:{}", wanx_clipboard::TOOL_ID);
+        self.error = None;
+        self.clipboard_settings_open = true;
+        self.clipboard_settings_group = wanx_clipboard::DEFAULT_GROUP_ID.to_string();
+        self.clipboard_settings_notice = None;
+        self.clipboard_settings_error = None;
+        self.clipboard_rename_group = None;
+        self.clipboard_confirm_delete_group = None;
+        self.clipboard_confirm_delete_item = None;
+        self.clipboard_phrase_edit = None;
+        self.scrollbar_drag = None;
+        set_scroll_offset_y(&self.scroll, 0.0);
+        let _ = window;
+        self.persist(cx);
+    }
+
+    fn close_clipboard_settings(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_settings_open = false;
+        self.clipboard_rename_group = None;
+        self.clipboard_confirm_delete_group = None;
+        self.clipboard_confirm_delete_item = None;
+        self.clipboard_phrase_edit = None;
+        self.clipboard_settings_error = None;
+        self.clipboard_settings_notice = None;
+        cx.notify();
+    }
+
+    fn select_clipboard_settings_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        self.clipboard_settings_group = group_id;
+        self.clipboard_rename_group = None;
+        self.clipboard_confirm_delete_group = None;
+        self.clipboard_confirm_delete_item = None;
+        self.clipboard_phrase_edit = None;
+        self.clipboard_settings_notice = None;
+        self.clipboard_settings_error = None;
+        cx.notify();
+    }
+
+    fn begin_clipboard_group_rename(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = wanx_clipboard::data_root();
+        let Some(group) = wanx_clipboard::load_groups(&root)
+            .into_iter()
+            .find(|g| g.id == group_id)
+        else {
+            return;
+        };
+        self.clipboard_settings_error = None;
+        self.clipboard_settings_notice = None;
+        self.clipboard_confirm_delete_group = None;
+        self.clipboard_confirm_delete_item = None;
+        self.clipboard_rename_group = Some(group_id);
+        self.clipboard_rename_input
+            .update(cx, |i, cx| i.set_text(&group.name, window, cx));
+        cx.notify();
+    }
+
+    fn cancel_clipboard_group_rename(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_rename_group = None;
+        self.clipboard_settings_error = None;
+        cx.notify();
+    }
+
+    fn commit_clipboard_group_rename(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group_id) = self.clipboard_rename_group.clone() else {
+            return;
+        };
+        let name = self.clipboard_rename_input.read(cx).text().trim().to_string();
+        match wanx_clipboard::rename_group(&wanx_clipboard::data_root(), &group_id, &name) {
+            Ok(g) => {
+                self.clipboard_rename_group = None;
+                self.clipboard_settings_error = None;
+                self.clipboard_settings_notice = Some(format!("已将分组重命名为「{}」", g.name));
+            }
+            Err(e) => {
+                self.clipboard_settings_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn begin_clipboard_group_delete(&mut self, group_id: String, cx: &mut Context<Self>) {
+        if group_id == wanx_clipboard::DEFAULT_GROUP_ID {
+            return;
+        }
+        self.clipboard_settings_notice = None;
+        self.clipboard_settings_error = None;
+        self.clipboard_rename_group = None;
+        self.clipboard_confirm_delete_group = Some(group_id);
+        self.clipboard_confirm_delete_item = None;
+        cx.notify();
+    }
+
+    fn cancel_clipboard_group_delete(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_confirm_delete_group = None;
+        cx.notify();
+    }
+
+    fn confirm_clipboard_group_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(group_id) = self.clipboard_confirm_delete_group.take() else {
+            return;
+        };
+        match wanx_clipboard::delete_group(&wanx_clipboard::data_root(), &group_id) {
+            Ok(()) => {
+                if self.clipboard_settings_group == group_id {
+                    self.clipboard_settings_group = wanx_clipboard::DEFAULT_GROUP_ID.to_string();
+                }
+                if self.clipboard_group == group_id {
+                    self.clipboard_group = wanx_clipboard::DEFAULT_GROUP_ID.to_string();
+                }
+                self.clipboard_settings_error = None;
+                self.clipboard_settings_notice = Some("已删除分组及其全部快捷短语".into());
+            }
+            Err(e) => {
+                self.clipboard_settings_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn export_clipboard_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        run_system_dialog(
+            cx,
+            || win32::pick_folder(std::ptr::null_mut()),
+            move |this, dir, _window, cx| {
+                let root = wanx_clipboard::data_root();
+                match wanx_clipboard::export_group_txt(&root, &group_id, std::path::Path::new(&dir))
+                {
+                    Ok(path) => {
+                        this.clipboard_settings_error = None;
+                        this.clipboard_settings_notice =
+                            Some(format!("已导出：{}", path.display()));
+                    }
+                    Err(e) => {
+                        this.clipboard_settings_error = Some(e);
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn add_clipboard_settings_group(&mut self, cx: &mut Context<Self>) {
+        match wanx_clipboard::add_group(&wanx_clipboard::data_root(), "") {
+            Ok(g) => {
+                self.clipboard_settings_group = g.id.clone();
+                self.clipboard_group = g.id;
+                self.clipboard_rename_group = None;
+                self.clipboard_confirm_delete_group = None;
+                self.clipboard_confirm_delete_item = None;
+                self.clipboard_phrase_edit = None;
+                self.clipboard_settings_error = None;
+                self.clipboard_settings_notice =
+                    Some(format!("已新建分组「{}」，可点击重命名修改名称", g.name));
+            }
+            Err(e) => {
+                self.clipboard_settings_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_new_clipboard_phrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let group = self.clipboard_settings_group.clone();
+        let group = if group.is_empty() {
+            wanx_clipboard::DEFAULT_GROUP_ID.to_string()
+        } else {
+            group
+        };
+        if group == wanx_clipboard::DEFAULT_GROUP_ID {
+            self.clipboard_settings_error = Some("剪切板分组内不支持新增快捷短语".into());
+            self.clipboard_settings_notice = None;
+            cx.notify();
+            return;
+        }
+        self.clipboard_phrase_edit = Some(ClipboardPhraseEdit {
+            group_id: group,
+            item_id: None,
+        });
+        self.clipboard_phrase_name_input
+            .update(cx, |i, cx| i.clear(window, cx));
+        self.clipboard_phrase_content_input
+            .update(cx, |i, cx| i.clear(window, cx));
+        self.clipboard_settings_error = None;
+        self.clipboard_settings_notice = None;
+        cx.notify();
+    }
+
+    fn on_edit_clipboard_phrase(
+        &mut self,
+        group_id: String,
+        item_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if group_id == wanx_clipboard::DEFAULT_GROUP_ID {
+            self.clipboard_settings_error = Some("剪切板分组内不支持编辑内容".into());
+            self.clipboard_settings_notice = None;
+            cx.notify();
+            return;
+        }
+        let root = wanx_clipboard::data_root();
+        let Some(item) = wanx_clipboard::load_items(&root, &group_id)
+            .into_iter()
+            .find(|i| i.id == item_id)
+        else {
+            self.clipboard_settings_error = Some("条目不存在".into());
+            cx.notify();
+            return;
+        };
+        self.clipboard_phrase_edit = Some(ClipboardPhraseEdit {
+            group_id,
+            item_id: Some(item_id),
+        });
+        self.clipboard_phrase_name_input
+            .update(cx, |i, cx| i.set_text(item.name.trim(), window, cx));
+        self.clipboard_phrase_content_input
+            .update(cx, |i, cx| i.set_text(&item.text, window, cx));
+        self.clipboard_settings_error = None;
+        self.clipboard_settings_notice = None;
+        cx.notify();
+    }
+
+    fn cancel_clipboard_phrase_edit(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_phrase_edit = None;
+        self.clipboard_settings_error = None;
+        cx.notify();
+    }
+
+    fn save_clipboard_phrase(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.clipboard_phrase_edit.clone() else {
+            return;
+        };
+        if edit.group_id == wanx_clipboard::DEFAULT_GROUP_ID {
+            self.clipboard_phrase_edit = None;
+            self.clipboard_settings_error = Some("剪切板分组内不支持编辑或新增内容".into());
+            cx.notify();
+            return;
+        }
+        let name = self.clipboard_phrase_name_input.read(cx).text().trim().to_string();
+        let content = self
+            .clipboard_phrase_content_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let root = wanx_clipboard::data_root();
+        let result = match &edit.item_id {
+            Some(item_id) => wanx_clipboard::update_phrase(
+                &root,
+                &edit.group_id,
+                item_id,
+                &name,
+                &content,
+            )
+            .map(|_| "已保存快捷短语修改"),
+            None => wanx_clipboard::add_named_phrase(&root, &edit.group_id, &name, &content)
+                .map(|_| "已添加快捷短语"),
+        };
+        match result {
+            Ok(msg) => {
+                self.clipboard_phrase_edit = None;
+                self.clipboard_settings_error = None;
+                self.clipboard_settings_notice = Some(msg.into());
+            }
+            Err(e) => {
+                self.clipboard_settings_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
+    fn begin_clipboard_item_delete(
+        &mut self,
+        group_id: String,
+        item_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if group_id == wanx_clipboard::DEFAULT_GROUP_ID {
+            self.clipboard_settings_error = Some("剪切板分组内不支持删除内容".into());
+            self.clipboard_settings_notice = None;
+            cx.notify();
+            return;
+        }
+        self.clipboard_settings_notice = None;
+        self.clipboard_settings_error = None;
+        self.clipboard_confirm_delete_item = Some((group_id, item_id));
+        self.clipboard_confirm_delete_group = None;
+        cx.notify();
+    }
+
+    fn cancel_clipboard_item_delete(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_confirm_delete_item = None;
+        cx.notify();
+    }
+
+    fn confirm_clipboard_item_delete(&mut self, cx: &mut Context<Self>) {
+        let Some((group_id, item_id)) = self.clipboard_confirm_delete_item.take() else {
+            return;
+        };
+        match wanx_clipboard::remove_item(&wanx_clipboard::data_root(), &group_id, &item_id) {
+            Ok(()) => {
+                self.clipboard_settings_error = None;
+                self.clipboard_settings_notice = Some("已删除快捷短语".into());
+            }
+            Err(e) => {
+                self.clipboard_settings_error = Some(e);
+            }
+        }
+        cx.notify();
     }
 
     /// 截图覆盖层内修改配置（Shift 切换颜色模式）后的落盘回调；只更新配置，不重置菜单/滚动。
@@ -1138,15 +2168,70 @@ impl SettingsView {
         .detach();
     }
 
-    /// 切换鼠标 / 键盘统计开关。
+    /// 切换鼠标 / 键盘 / 应用统计开关。
     fn toggle_stats_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
         let mut ss = stats_settings(&self.config);
         match field {
             "mouse" => ss.mouse_enabled = !ss.mouse_enabled,
             "keyboard" => ss.keyboard_enabled = !ss.keyboard_enabled,
+            "app_stats" => ss.app_stats_enabled = !ss.app_stats_enabled,
             _ => return,
         }
         self.commit_stats(ss, cx);
+    }
+
+    /// 切换键盘工具按键回显开关。
+    fn toggle_keymap_echo(&mut self, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        ks.key_echo_enabled = !ks.key_echo_enabled;
+        self.commit_keymap(ks, cx);
+    }
+
+    /// 设置按键回显在屏幕上的显示方位（八方向之一）。
+    fn set_keymap_echo_pos(&mut self, pos: &str, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        if ks.key_echo_pos == pos {
+            return;
+        }
+        ks.key_echo_pos = pos.to_string();
+        self.commit_keymap(ks, cx);
+    }
+
+    /// 调整按键回显的数值项（显示大小 / 回显时长）。
+    fn bump_keymap_echo_number(&mut self, field: &'static str, delta: i32, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        match field {
+            "echo_size" => {
+                let next = (ks.key_echo_size_px as i32 + delta).clamp(
+                    wanx_keymap::KEY_ECHO_SIZE_MIN as i32,
+                    wanx_keymap::KEY_ECHO_SIZE_MAX as i32,
+                ) as u32;
+                if next == ks.key_echo_size_px {
+                    return;
+                }
+                ks.key_echo_size_px = next;
+            }
+            "echo_duration" => {
+                let next = (ks.key_echo_duration_ms as i32 + delta).clamp(
+                    wanx_keymap::KEY_ECHO_DURATION_MIN_MS as i32,
+                    wanx_keymap::KEY_ECHO_DURATION_MAX_MS as i32,
+                ) as u32;
+                if next == ks.key_echo_duration_ms {
+                    return;
+                }
+                ks.key_echo_duration_ms = next;
+            }
+            _ => return,
+        }
+        self.commit_keymap(ks, cx);
+    }
+
+    /// 切换应用统计报告的周期（日报 / 三天日报 / 周报 / 月报）。
+    fn set_stats_app_report(&mut self, kind: AppReportKind, cx: &mut Context<Self>) {
+        if self.stats_app_report != kind {
+            self.stats_app_report = kind;
+            cx.notify();
+        }
     }
 
     /// 切换鼠标历史折线图的显示范围。
@@ -1173,6 +2258,27 @@ impl SettingsView {
         }
     }
 
+    /// 设置寻找鼠标热键按键（ctrl / alt / shift / win）。
+    fn set_mouse_find_hotkey_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let mut ms = mouse_settings(&self.config);
+        if ms.find_hotkey_key == key {
+            return;
+        }
+        ms.find_hotkey_key = key.to_string();
+        self.commit_mouse(ms, cx);
+    }
+
+    /// 设置寻找鼠标热键连按次数（2 双击 / 3 三击）。
+    fn set_mouse_find_hotkey_clicks(&mut self, clicks: u8, cx: &mut Context<Self>) {
+        let mut ms = mouse_settings(&self.config);
+        let clicks = if clicks >= 3 { 3 } else { 2 };
+        if ms.find_hotkey_clicks == clicks {
+            return;
+        }
+        ms.find_hotkey_clicks = clicks;
+        self.commit_mouse(ms, cx);
+    }
+
     /// 切换鼠标工具单项布尔配置并同步到已挂载的钩子 / 叠加层服务。
     fn toggle_mouse_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
         let mut ms = mouse_settings(&self.config);
@@ -1184,6 +2290,7 @@ impl SettingsView {
             "trail_enabled" => ms.trail_enabled = !ms.trail_enabled,
             "highlighter_enabled" => ms.highlighter_enabled = !ms.highlighter_enabled,
             "find_cursor_enabled" => ms.find_cursor_enabled = !ms.find_cursor_enabled,
+            "find_hotkey_enabled" => ms.find_hotkey_enabled = !ms.find_hotkey_enabled,
             "pause_on_fullscreen" => ms.pause_on_fullscreen = !ms.pause_on_fullscreen,
             _ => return,
         }
@@ -1250,6 +2357,12 @@ impl SettingsView {
                 ms.find_expand_radius = (ms.find_expand_radius + delta).clamp(
                     wanx_mouse::FIND_EXPAND_RADIUS_MIN,
                     wanx_mouse::FIND_EXPAND_RADIUS_MAX,
+                );
+            }
+            "find_hotkey_window_ms" => {
+                ms.find_hotkey_window_ms = (ms.find_hotkey_window_ms + delta).clamp(
+                    wanx_mouse::FIND_HOTKEY_WINDOW_MIN_MS,
+                    wanx_mouse::FIND_HOTKEY_WINDOW_MAX_MS,
                 );
             }
             _ => return,
@@ -1349,29 +2462,6 @@ impl SettingsView {
         let mut ms = mouse_settings(&self.config);
         if ms.trail_colors.len() > 1 && ix < ms.trail_colors.len() {
             ms.trail_colors.remove(ix);
-            self.commit_mouse(ms, cx);
-        }
-    }
-
-    fn on_add_mouse_exclude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.mouse_exclude_input.read(cx).text().trim().to_string();
-        if raw.is_empty() {
-            return;
-        }
-        let mut ms = mouse_settings(&self.config);
-        let exists = ms.exclude_apps.iter().any(|a| a.eq_ignore_ascii_case(&raw));
-        if !exists && ms.exclude_apps.len() < 64 {
-            ms.exclude_apps.push(raw);
-            self.commit_mouse(ms, cx);
-        }
-        self.mouse_exclude_input
-            .update(cx, |i, cx| i.clear(window, cx));
-    }
-
-    fn on_remove_mouse_exclude(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let mut ms = mouse_settings(&self.config);
-        if ix < ms.exclude_apps.len() {
-            ms.exclude_apps.remove(ix);
             self.commit_mouse(ms, cx);
         }
     }
@@ -1858,9 +2948,7 @@ impl SettingsView {
 
     fn on_close_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if self.capture_open {
-            self.capture_open = false;
-            self.capture_error = None;
-            wanx_hotkey::set_capture_mode(false);
+            self.stop_capture();
         }
         if self.config.general.close_to_tray {
             hide_settings(&self.host);
@@ -2099,6 +3187,12 @@ impl SettingsView {
                 self.render_stats(cx)
             } else if tool_id == wanx_shot::TOOL_ID {
                 self.render_shot(cx)
+            } else if tool_id == wanx_health::TOOL_ID {
+                self.render_health(cx)
+            } else if tool_id == wanx_keymap::TOOL_ID {
+                self.render_keymap(cx)
+            } else if tool_id == wanx_clipboard::TOOL_ID {
+                self.render_clipboard(cx)
             } else {
                 div().child("未知工具")
             }
@@ -2657,34 +3751,25 @@ impl SettingsView {
         // 每行 4 个工具，宽度不足时自动换行。
         let mut grid = div().flex().flex_wrap().gap(px(10.));
 
-        for meta in TOOL_REGISTRY.iter().filter(|m| !m.hidden) {
+        for meta in self.config.ordered_tools() {
             let tool = self.config.tool(meta.id);
             let enabled = tool.enabled;
             let id = meta.id;
             let tile_bg = if enabled { p.accent_dim } else { p.panel_2 };
             let tile_border = if enabled { p.accent } else { p.border };
             let title_color = if enabled { p.accent } else { p.text };
-            let shortcut_parts = tool
+            let shortcut_parts = match tool
                 .shortcut
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| render_keycaps(&p, Some(s)))
-                .unwrap_or_else(|| {
-                    div().text_size(px(10.)).text_color(rgb(p.faint)).child(
-                        if meta.id == wanx_mouse::TOOL_ID {
-                            "滚轮手势触发"
-                        } else if meta.id == wanx_stats::TOOL_ID {
-                            "后台自动统计"
-                        } else if meta.id == wanx_shot::TOOL_ID {
-                            "按快捷键开始截图"
-                        } else if meta.default_shortcut.is_none() {
-                            "未设置快捷键"
-                        } else {
-                            "未设置快捷键"
-                        },
-                    )
-                });
+            {
+                Some(s) => render_keycaps(&p, Some(s)),
+                None => div()
+                    .text_size(px(10.))
+                    .text_color(rgb(p.faint))
+                    .child("此工具无快捷键"),
+            };
 
             // 第一行：名称，右侧设置图标按钮仅在启用时显示。
             let mut header = div()
@@ -2742,6 +3827,16 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         this.on_toolbox_click(id, cx);
                     }))
+                    .on_drag(
+                        ToolDrag { id: id.to_string() },
+                        move |_drag, _offset, _window, cx| {
+                            let label = meta.name.to_string();
+                            cx.new(move |_| DragGhost { label, palette: p })
+                        },
+                    )
+                    .on_drop::<ToolDrag>(cx.listener(move |this, drag: &ToolDrag, _w, cx| {
+                        this.reorder_tools(&drag.id, id, cx);
+                    }))
                     .child(header)
                     .child(
                         div()
@@ -2769,7 +3864,578 @@ impl SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("工具箱"),
             )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child("按住工具卡片拖动可调整顺序，左侧「工具设置」列表同步变化；点击卡片可启用或停用工具。"),
+            )
             .child(grid)
+    }
+
+    /// 剪贴板设置弹窗：左侧分组（重命名 / 删除二次确认 / 导出 txt），右侧分组下快捷短语
+    /// （修改弹框：名称、内容；删除二次确认；新增短语）。
+    fn render_clipboard_settings_overlay(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        if !self.clipboard_settings_open {
+            return div().id("clipboard-settings-empty");
+        }
+        let p = self.palette;
+        let root = wanx_clipboard::data_root();
+        let groups = wanx_clipboard::load_groups(&root);
+        let active_group = if groups.iter().any(|g| g.id == self.clipboard_settings_group) {
+            self.clipboard_settings_group.clone()
+        } else {
+            wanx_clipboard::DEFAULT_GROUP_ID.to_string()
+        };
+        let active_name = groups
+            .iter()
+            .find(|g| g.id == active_group)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| wanx_clipboard::DEFAULT_GROUP_NAME.to_string());
+        let is_default_group = active_group == wanx_clipboard::DEFAULT_GROUP_ID;
+        let items = wanx_clipboard::load_items(&root, &active_group);
+
+        let mut left = div()
+            .id("clip-settings-groups-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        for (gi, g) in groups.iter().enumerate() {
+            let gid = g.id.clone();
+            let is_active = gid == active_group;
+            let renaming = self.clipboard_rename_group.as_deref() == Some(gid.as_str());
+            let deleting = self.clipboard_confirm_delete_group.as_deref() == Some(gid.as_str());
+            let mut row = div()
+                .w_full()
+                .rounded(px(RADIUS))
+                .bg(rgb(if is_active { p.accent_dim } else { p.panel }))
+                .border_1()
+                .border_color(rgb(if is_active { p.accent } else { p.border }))
+                .px(px(8.))
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(6.));
+            if renaming {
+                row = row
+                    .child(input_shell(self.clipboard_rename_input.clone(), &p))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .child(small_button(
+                                &format!("clip-rename-save-{gi}"),
+                                "保存",
+                                &p,
+                                cx,
+                                |this, window, cx| {
+                                    this.commit_clipboard_group_rename(window, cx)
+                                },
+                            ))
+                            .child(small_button(
+                                &format!("clip-rename-cancel-{gi}"),
+                                "取消",
+                                &p,
+                                cx,
+                                |this, _w, cx| this.cancel_clipboard_group_rename(cx),
+                            )),
+                    );
+            } else {
+                let gid_click = gid.clone();
+                let mut buttons = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(small_button(
+                        &format!("clip-rename-{gi}"),
+                        "重命名",
+                        &p,
+                        cx,
+                        {
+                            let gid = gid.clone();
+                            move |this, window, cx| {
+                                this.begin_clipboard_group_rename(gid.clone(), window, cx)
+                            }
+                        },
+                    ))
+                    .child(small_button(
+                        &format!("clip-export-{gi}"),
+                        "导出",
+                        &p,
+                        cx,
+                        {
+                            let gid = gid.clone();
+                            move |this, _w, cx| this.export_clipboard_group(gid.clone(), cx)
+                        },
+                    ));
+                if gid != wanx_clipboard::DEFAULT_GROUP_ID {
+                    buttons = buttons.child(small_button(
+                        &format!("clip-delete-{gi}"),
+                        "删除",
+                        &p,
+                        cx,
+                        {
+                            let gid = gid.clone();
+                            move |this, _w, cx| {
+                                this.begin_clipboard_group_delete(gid.clone(), cx)
+                            }
+                        },
+                    ));
+                }
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("clip-group-name-{gi}")))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .text_color(rgb(if is_active { p.accent } else { p.text }))
+                                .cursor_pointer()
+                                .child(g.name.clone())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    this.select_clipboard_settings_group(gid_click.clone(), cx);
+                                })),
+                        )
+                        .child(buttons),
+                );
+                if deleting {
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.red))
+                                    .child("确认删除该分组及其全部快捷短语？"),
+                            )
+                            .child(small_button(
+                                &format!("clip-del-group-ok-{gi}"),
+                                "确认删除",
+                                &p,
+                                cx,
+                                |this, _w, cx| this.confirm_clipboard_group_delete(cx),
+                            ))
+                            .child(small_button(
+                                &format!("clip-del-group-no-{gi}"),
+                                "取消",
+                                &p,
+                                cx,
+                                |this, _w, cx| this.cancel_clipboard_group_delete(cx),
+                            )),
+                    );
+                }
+            }
+            left = left.child(row);
+        }
+
+        let mut right_list = div()
+            .id("clip-settings-items-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.));
+        if items.is_empty() {
+            right_list = right_list.child(
+                div()
+                    .p(px(8.))
+                    .child(empty_hint(
+                        if is_default_group {
+                            "剪切板分组内暂无记录，复制内容后会自动出现在这里。"
+                        } else {
+                            "当前分组暂无快捷短语，点击右上角「新增短语」添加。"
+                        },
+                        &p,
+                    )),
+            );
+        }
+        for (ii, item) in items.iter().enumerate() {
+            let item_id = item.id.clone();
+            let group_id = active_group.clone();
+            let deleting = self
+                .clipboard_confirm_delete_item
+                .as_ref()
+                .map(|(g, i)| g == &group_id && i == &item_id)
+                .unwrap_or(false);
+            let mut row = div()
+                .w_full()
+                .rounded(px(RADIUS))
+                .bg(rgb(p.panel))
+                .border_1()
+                .border_color(rgb(p.border))
+                .px(px(10.))
+                .py(px(7.))
+                .flex()
+                .flex_col()
+                .gap(px(4.));
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.text))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(item.phrase_title()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.muted))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(item.display_text()),
+                            ),
+                    )
+                    .when(!is_default_group, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(small_button(
+                                    &format!("clip-edit-{ii}"),
+                                    "修改",
+                                    &p,
+                                    cx,
+                                    {
+                                        let group_id = group_id.clone();
+                                        let item_id = item_id.clone();
+                                        move |this, window, cx| {
+                                            this.on_edit_clipboard_phrase(
+                                                group_id.clone(),
+                                                item_id.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    },
+                                ))
+                                .child(small_button(
+                                    &format!("clip-del-item-{ii}"),
+                                    "删除",
+                                    &p,
+                                    cx,
+                                    {
+                                        let group_id = group_id.clone();
+                                        let item_id = item_id.clone();
+                                        move |this, _w, cx| {
+                                            this.begin_clipboard_item_delete(
+                                                group_id.clone(),
+                                                item_id.clone(),
+                                                cx,
+                                            )
+                                        }
+                                    },
+                                )),
+                        )
+                    }),
+            );
+            if deleting {
+                row = row.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.red))
+                                .child("确认删除该快捷短语？"),
+                        )
+                        .child(small_button(
+                            &format!("clip-del-item-ok-{ii}"),
+                            "确认删除",
+                            &p,
+                            cx,
+                            |this, _w, cx| this.confirm_clipboard_item_delete(cx),
+                        ))
+                        .child(small_button(
+                            &format!("clip-del-item-no-{ii}"),
+                            "取消",
+                            &p,
+                            cx,
+                            |this, _w, cx| this.cancel_clipboard_item_delete(cx),
+                        )),
+                );
+            }
+            right_list = right_list.child(row);
+        }
+
+        let footer_text = match (&self.clipboard_settings_error, &self.clipboard_settings_notice) {
+            (Some(e), _) => e.clone(),
+            (None, Some(n)) => n.clone(),
+            (None, None) => format!("数据目录：{}", root.display()),
+        };
+        let footer_color = if self.clipboard_settings_error.is_some() {
+            p.red
+        } else {
+            p.muted
+        };
+
+        let card = div()
+            .w(px(880.))
+            .h(px(520.))
+            .rounded(px(RADIUS))
+            .bg(rgb(p.bg))
+            .border_1()
+            .border_color(rgb(p.border_hi))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| cx.stop_propagation(),
+            )
+            .p(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("剪切板设置"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(p.muted))
+                                    .child("管理分组与快捷短语（名称、内容）"),
+                            ),
+                    )
+                    .child(small_button(
+                        "clip-settings-close",
+                        "关闭",
+                        &p,
+                        cx,
+                        |this, _w, cx| this.close_clipboard_settings(cx),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w(px(300.))
+                            .min_h(px(0.))
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .p(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(section_label_small("分组", &p))
+                                    .child(small_button(
+                                        "clip-settings-add-group",
+                                        "新增分组",
+                                        &p,
+                                        cx,
+                                        |this, _w, cx| this.add_clipboard_settings_group(cx),
+                                    )),
+                            )
+                            .child(left),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .p(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(section_label_small(
+                                        &format!(
+                                            "「{active_name}」{}",
+                                            if is_default_group {
+                                                "内的剪贴板记录（只读）"
+                                            } else {
+                                                "下的快捷短语"
+                                            }
+                                        ),
+                                        &p,
+                                    ))
+                                    .when(!is_default_group, |row| {
+                                        row.child(small_button(
+                                            "clip-settings-add-phrase",
+                                            "新增短语",
+                                            &p,
+                                            cx,
+                                            |this, window, cx| {
+                                                this.on_new_clipboard_phrase(window, cx)
+                                            },
+                                        ))
+                                    }),
+                            )
+                            .child(right_list),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(footer_color))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(footer_text),
+            );
+
+        let mut overlay = div()
+            .id("clipboard-settings-overlay")
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .w_full()
+            .h_full()
+            .occlude()
+            .bg(rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                    this.close_clipboard_settings(cx);
+                }),
+            )
+            .child(card);
+
+        if let Some(edit) = &self.clipboard_phrase_edit {
+            let is_new = edit.item_id.is_none();
+            let title = if is_new { "新增快捷短语" } else { "修改快捷短语" };
+            let modal = div()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .w_full()
+                .h_full()
+                .occlude()
+                .bg(rgba(0x00000066))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                        this.cancel_clipboard_phrase_edit(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(640.))
+                        .max_w(relative(0.94))
+                        .rounded(px(RADIUS))
+                        .bg(rgb(p.panel))
+                        .border_1()
+                        .border_color(rgb(p.border_hi))
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                                cx.stop_propagation()
+                            },
+                        )
+                        .p(px(18.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(title),
+                        )
+                        .child(field(
+                            "名称（可选，留空时显示内容）",
+                            self.clipboard_phrase_name_input.clone(),
+                            &p,
+                        ))
+                        .child(field(
+                            "内容",
+                            self.clipboard_phrase_content_input.clone(),
+                            &p,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(small_button(
+                                    "clip-phrase-cancel",
+                                    "取消",
+                                    &p,
+                                    cx,
+                                    |this, _w, cx| this.cancel_clipboard_phrase_edit(cx),
+                                ))
+                                .child(small_button(
+                                    "clip-phrase-save",
+                                    "保存",
+                                    &p,
+                                    cx,
+                                    |this, window, cx| {
+                                        this.save_clipboard_phrase(window, cx)
+                                    },
+                                )),
+                        ),
+                );
+            overlay = overlay.child(modal);
+        }
+        overlay
     }
 
     fn render_shortcut_capture(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2777,6 +4443,25 @@ impl SettingsView {
             return div().id("shortcut-capture-empty");
         }
         let p = self.palette;
+        let (title, desc) = match self.keymap_capture {
+            Some(KeymapCaptureField::SingleFrom) => (
+                "检测单键映射的源按键",
+                "请直接按下要映射的按键；点击空白处或「取消」退出",
+            ),
+            Some(KeymapCaptureField::SingleTo) => (
+                "检测单键映射的目标按键",
+                "请直接按下目标按键；点击空白处或「取消」退出",
+            ),
+            Some(KeymapCaptureField::ComboFrom) => (
+                "检测多键映射的源组合键",
+                "请按下至少两个按键的组合（如 Ctrl+Shift+K）；点击空白处或「取消」退出",
+            ),
+            Some(KeymapCaptureField::ComboTo) => (
+                "检测多键映射的目标按键",
+                "请按下目标按键或组合键（如 Ctrl+C）；点击空白处或「取消」退出",
+            ),
+            None => ("等待按下快捷键", "按 Esc 取消"),
+        };
         let mut dialog = div()
             .rounded(px(RADIUS))
             .bg(rgb(p.panel))
@@ -2798,13 +4483,13 @@ impl SettingsView {
                     .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(p.text))
-                    .child("等待按下快捷键"),
+                    .child(title),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(p.muted))
-                    .child("按 Esc 取消"),
+                    .child(desc),
             );
         if let Some(err) = &self.capture_error {
             dialog = dialog.child(
@@ -2832,6 +4517,7 @@ impl SettingsView {
             .occlude()
             .track_focus(&self.capture_focus)
             .on_key_down(cx.listener(Self::on_capture_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_capture_modifiers_changed))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, _w, cx| {
@@ -3056,13 +4742,6 @@ impl SettingsView {
     fn render_mouse(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let ms = mouse_settings(&self.config);
-
-        let note = |text: &str| {
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(p.muted))
-                .child(text.to_string())
-        };
 
         // ── 滚轮手势 ──
         let gestures = div()
@@ -3319,6 +4998,59 @@ impl SettingsView {
                 cx,
                 |this, _w, cx| this.toggle_mouse_bool("find_cursor_enabled", cx),
             ))
+            .child(toggle_row(
+                "mouse-find-hotkey-enabled",
+                "热键连按触发寻找鼠标",
+                "在设定的时间窗口内快速连按指定次数热键触发寻找鼠标（默认 Ctrl 双击、窗口 1000ms）",
+                ms.find_hotkey_enabled,
+                &p,
+                cx,
+                |this, _w, cx| this.toggle_mouse_bool("find_hotkey_enabled", cx),
+            ))
+            .child(section_label_small("热键按键", &p))
+            .child({
+                let mut row = div().flex().items_center().flex_wrap().gap(px(8.));
+                for (key, label) in [
+                    ("ctrl", "Ctrl"),
+                    ("alt", "Alt"),
+                    ("shift", "Shift"),
+                    ("win", "Win"),
+                ] {
+                    row = row.child(pill(
+                        &format!("mouse-find-hotkey-{key}"),
+                        label,
+                        ms.find_hotkey_key == key,
+                        &p,
+                        cx,
+                        move |this, _w, cx| this.set_mouse_find_hotkey_key(key, cx),
+                    ));
+                }
+                row
+            })
+            .child(section_label_small("连按次数", &p))
+            .child({
+                let mut row = div().flex().items_center().flex_wrap().gap(px(8.));
+                for (clicks, label) in [(2u8, "双击"), (3u8, "三击")] {
+                    row = row.child(pill(
+                        &format!("mouse-find-hotkey-clicks-{clicks}"),
+                        label,
+                        ms.find_hotkey_clicks == clicks,
+                        &p,
+                        cx,
+                        move |this, _w, cx| this.set_mouse_find_hotkey_clicks(clicks, cx),
+                    ));
+                }
+                row
+            })
+            .child(stepper_row(
+                "mouse-find-hotkey-window",
+                "连按时间窗口（300–3000 ms，步进 100 ms）",
+                &format!("{} ms", ms.find_hotkey_window_ms),
+                &p,
+                cx,
+                |this, _w, cx| this.bump_mouse_number("find_hotkey_window_ms", -100, cx),
+                |this, _w, cx| this.bump_mouse_number("find_hotkey_window_ms", 100, cx),
+            ))
             .child(stepper_row(
                 "mouse-find-mask-alpha",
                 "遮罩圈透明度",
@@ -3382,38 +5114,7 @@ impl SettingsView {
                 |this, _w, cx| this.bump_mouse_number("find_expand_radius", 20, cx),
             ));
 
-        // ── 暂停与排除 ──
-        let mut exclude_chips = div().flex().flex_wrap().gap(px(8.));
-        for (ix, app) in ms.exclude_apps.iter().enumerate() {
-            exclude_chips = exclude_chips.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .bg(rgb(p.panel_2))
-                    .text_size(px(11.))
-                    .child(app.clone())
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("mouse-exclude-remove-{ix}")))
-                            .cursor_pointer()
-                            .text_color(rgb(p.muted))
-                            .hover(move |s| s.text_color(rgb(p.accent)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.on_remove_mouse_exclude(ix, cx)
-                            }))
-                            .child("×"),
-                    ),
-            );
-        }
-        if ms.exclude_apps.is_empty() {
-            exclude_chips = exclude_chips.child(empty_hint("暂未排除任何应用", &p));
-        }
+        // ── 暂停 ──
         let pause = div()
             .flex()
             .flex_col()
@@ -3426,29 +5127,7 @@ impl SettingsView {
                 &p,
                 cx,
                 |this, _w, cx| this.toggle_mouse_bool("pause_on_fullscreen", cx),
-            ))
-            .child(section_label_small("排除的应用进程（前台为该进程时暂停）", &p))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(input_shell(self.mouse_exclude_input.clone(), &p)),
-                    )
-                    .child(small_button(
-                        "mouse-exclude-add",
-                        "添加",
-                        &p,
-                        cx,
-                        |this, window, cx| this.on_add_mouse_exclude(window, cx),
-                    )),
-            )
-            .child(exclude_chips)
-            .child(note("· 填写进程名（如 game.exe，可省略 .exe，不区分大小写），最多 64 项。"));
+            ));
 
         div()
             .flex()
@@ -3492,8 +5171,8 @@ impl SettingsView {
             ))
             .child(card(
                 &p,
-                "暂停与排除",
-                "全屏应用或指定进程在前台时暂停手势与特效",
+                "暂停",
+                "全屏应用在前台时暂停手势与特效",
                 pause,
             ))
     }
@@ -3509,10 +5188,7 @@ impl SettingsView {
                 .text_color(rgb(p.muted))
                 .child(text.to_string())
         };
-
-        // ── 鼠标统计 ──
-        let total = snapshot.mouse.total;
-        let tile = |label: &str, value: u64, color: u32| -> Div {
+        let tile_text = |label: &str, value: String, caption: &str, color: u32| -> Div {
             div()
                 .flex_1()
                 .min_w(px(120.))
@@ -3543,15 +5219,21 @@ impl SettingsView {
                         .text_size(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.text))
-                        .child(group_digits(value)),
+                        .child(value),
                 )
                 .child(
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(p.faint))
-                        .child("累计次数"),
+                        .child(caption.to_string()),
                 )
         };
+        let tile = |label: &str, value: u64, color: u32| {
+            tile_text(label, group_digits(value), "累计次数", color)
+        };
+
+        // ── 鼠标统计 ──
+        let total = snapshot.mouse.total;
         let totals = div()
             .flex()
             .gap(px(8.))
@@ -3559,6 +5241,33 @@ impl SettingsView {
             .child(tile("中键", total.middle, STATS_SERIES_COLORS[1]))
             .child(tile("右键", total.right, STATS_SERIES_COLORS[2]))
             .child(tile("滚轮", total.wheel, STATS_WHEEL_COLOR));
+        let extended = div()
+            .flex()
+            .gap(px(8.))
+            .child(tile_text(
+                "移动距离",
+                format_distance(total.move_px),
+                "按 1000 DPI 物理位移估算",
+                0x22d3ee,
+            ))
+            .child(tile_text(
+                "拖拽次数",
+                group_digits(total.drags),
+                "按住左键移动超过 5px",
+                0xf472b6,
+            ))
+            .child(tile_text(
+                "滚轮上滑",
+                group_digits(total.wheel_up),
+                "累计格数",
+                STATS_WHEEL_COLOR,
+            ))
+            .child(tile_text(
+                "滚轮下滑",
+                group_digits(total.wheel_down),
+                "累计格数",
+                0x818cf8,
+            ));
 
         let mut range_row = div().flex().items_center().flex_wrap().gap(px(8.));
         for range in ChartRange::ALL {
@@ -3608,11 +5317,12 @@ impl SettingsView {
             .unwrap_or(0);
         let (axis_max, tick_step) = axis_scale(max_value);
         let chart = stats_line_chart(&points, axis_max, tick_step, &p);
+        let heat = stats_heat_map(&snapshot.mouse, &p);
 
         let mouse_card = card(
             &p,
             "鼠标统计",
-            "分别记录左键、中键、右键点击次数与滚轮滚动次数；历史按本地日期保存在 data/statistics/mouse",
+            "记录点击、滚轮方向、移动距离、拖拽次数与屏幕点击热区；历史按本地日期保存在 data/statistics/mouse",
             div()
                 .flex()
                 .flex_col()
@@ -3620,24 +5330,88 @@ impl SettingsView {
                 .child(toggle_row(
                     "stats-mouse-enabled",
                     "统计鼠标",
-                    "记录左键 / 中键 / 右键按下与滚轮滚动次数（不记录鼠标移动轨迹）",
+                    "记录点击、滚轮方向、移动距离、拖拽次数与点击热区分布",
                     ss.mouse_enabled,
                     &p,
                     cx,
                     |this, _w, cx| this.toggle_stats_bool("mouse", cx),
                 ))
                 .child(totals)
+                .child(extended)
+                .child(section_label_small("点击热区分布", &p))
+                .child(heat)
                 .child(section_label_small("历史趋势", &p))
                 .child(range_row)
                 .child(legend)
                 .child(chart)
                 .child(note(
-                    "· 折线图仅展示左键 / 中键 / 右键点击趋势，滚轮不计入折线；鼠标开关关闭后不再累计新事件，已有历史保持不变。",
+                    "· 折线图仅展示左键 / 中键 / 右键点击趋势，滚轮不计入折线；热区按主屏幕宽高归一化为 16×9 网格；鼠标开关关闭后不再累计新事件，已有历史保持不变。",
                 )),
         );
 
         // ── 键盘统计 ──
         let kb = &snapshot.keyboard;
+        let today = wanx_stats::chart::today_epoch_day();
+        let today_str = wanx_stats::chart::format_date(today);
+        let (wpm_txt, kpm_txt, active_txt) = match kb.typing_speed_on(&today_str) {
+            Some((wpm, kpm, active_ms)) => (
+                format!("{wpm:.1}"),
+                format!("{kpm:.1}"),
+                format_duration((active_ms + 500) / 1000),
+            ),
+            None => ("--".to_string(), "--".to_string(), "0 秒".to_string()),
+        };
+        let speed_row = div()
+            .flex()
+            .gap(px(8.))
+            .child(tile_text(
+                "打字速度 WPM",
+                wpm_txt,
+                "今日平均，1 词 = 5 键",
+                0x34d399,
+            ))
+            .child(tile_text(
+                "按键速度 KPM",
+                kpm_txt,
+                "今日每分钟按键数",
+                0x3b82f6,
+            ))
+            .child(tile_text(
+                "今日活跃打字",
+                active_txt,
+                "出现按键的时间累计",
+                0xf59e0b,
+            ));
+        let cats = kb.category_totals();
+        let cat_row = div()
+            .flex()
+            .gap(px(8.))
+            .child(tile_text(
+                "字母键",
+                group_digits(cats[0]),
+                "A-Z",
+                STATS_SERIES_COLORS[0],
+            ))
+            .child(tile_text(
+                "数字键",
+                group_digits(cats[1]),
+                "主键盘与数字小键盘",
+                STATS_SERIES_COLORS[1],
+            ))
+            .child(tile_text(
+                "功能键",
+                group_digits(cats[2]),
+                "F1-F12、修饰键、方向键等",
+                STATS_SERIES_COLORS[2],
+            ))
+            .child(tile_text(
+                "其他键",
+                group_digits(cats[3]),
+                "标点与符号键",
+                STATS_WHEEL_COLOR,
+            ));
+        let layout_map = stats_keyboard_heatmap(kb, &p);
+
         let keys = kb.sorted_keys(self.stats_sort_asc);
         let sort_row = div()
             .flex()
@@ -3674,7 +5448,7 @@ impl SettingsView {
         let keyboard_card = card(
             &p,
             "键盘统计",
-            "分别记录每个按键的使用次数（长按自动重复只计一次）；数据保存在 data/statistics/keyboard",
+            "记录每个按键的使用次数（长按自动重复只计一次）、打字速度与按键分类；数据保存在 data/statistics/keyboard",
             div()
                 .flex()
                 .flex_col()
@@ -3682,12 +5456,18 @@ impl SettingsView {
                 .child(toggle_row(
                     "stats-keyboard-enabled",
                     "统计键盘",
-                    "记录每个物理按键按下的次数，按键以键帽样式展示",
+                    "记录每个物理按键按下的次数、活跃打字时长与分类统计",
                     ss.keyboard_enabled,
                     &p,
                     cx,
                     |this, _w, cx| this.toggle_stats_bool("keyboard", cx),
                 ))
+                .child(section_label_small("今日打字速度", &p))
+                .child(speed_row)
+                .child(section_label_small("按键分类（累计）", &p))
+                .child(cat_row)
+                .child(section_label_small("键盘布局热力图（颜色越深使用越多）", &p))
+                .child(layout_map)
                 .child(
                     div()
                         .flex()
@@ -3707,6 +5487,106 @@ impl SettingsView {
                 .child(keys_body),
         );
 
+        // ── 应用统计 ──
+        let report = wanx_stats::app_report(&snapshot.apps, self.stats_app_report, today);
+        let mut app_kind_row = div().flex().items_center().flex_wrap().gap(px(8.));
+        for kind in AppReportKind::ALL {
+            app_kind_row = app_kind_row.child(pill(
+                &format!("stats-app-report-{}", kind.days()),
+                kind.label(),
+                self.stats_app_report == kind,
+                &p,
+                cx,
+                move |this, _w, cx| this.set_stats_app_report(kind, cx),
+            ));
+        }
+        let avg_secs = report.total_secs / self.stats_app_report.days().max(1) as u64;
+        let report_tiles = div()
+            .flex()
+            .gap(px(8.))
+            .child(tile_text(
+                "使用时长",
+                format_duration(report.total_secs),
+                self.stats_app_report.label(),
+                0x34d399,
+            ))
+            .child(tile_text(
+                "应用切换",
+                group_digits(report.switches),
+                &format!("{} 次", self.stats_app_report.label()),
+                0xf97316,
+            ))
+            .child(tile_text(
+                "日均使用",
+                format_duration(avg_secs),
+                "按时长周期折算",
+                0x3b82f6,
+            ));
+        let app_list = if report.apps.is_empty() {
+            empty_hint(
+                "暂无应用使用记录，开启统计前台应用并正常使用电脑后即可生成报告。",
+                &p,
+            )
+        } else {
+            let max_secs = report
+                .apps
+                .iter()
+                .map(|(_, secs)| *secs)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let mut list = div().flex().flex_col().gap(px(8.));
+            for (name, secs) in report.apps.iter().take(12) {
+                let ratio = (*secs as f32 / max_secs as f32).clamp(0.0, 1.0);
+                list = list.child(stats_app_row(name, format_duration(*secs), ratio, &p));
+            }
+            list
+        };
+        let daily_note = if self.stats_app_report == AppReportKind::Daily {
+            None
+        } else {
+            let parts: Vec<String> = report
+                .daily
+                .iter()
+                .filter(|(_, secs, _)| *secs > 0)
+                .map(|(date, secs, sw)| {
+                    format!("{date} {}（切换 {}）", format_duration(*secs), sw)
+                })
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(note(&format!("· 每日分布：{}", parts.join("；"))))
+            }
+        };
+        let mut app_card_body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(toggle_row(
+                "stats-app-stats-enabled",
+                "统计前台应用",
+                "每秒采样一次当前前台窗口所属进程，累计使用时长与切换次数",
+                ss.app_stats_enabled,
+                &p,
+                cx,
+                |this, _w, cx| this.toggle_stats_bool("app_stats", cx),
+            ))
+            .child(section_label_small("报告周期", &p))
+            .child(app_kind_row)
+            .child(report_tiles)
+            .child(section_label_small("应用使用排行", &p))
+            .child(app_list);
+        if let Some(daily) = daily_note {
+            app_card_body = app_card_body.child(daily);
+        }
+        let app_card = card(
+            &p,
+            "应用统计",
+            "统计前台应用使用时长与切换次数，生成日报、三天日报、周报、月报；数据保存在 data/statistics/apps",
+            app_card_body,
+        );
+
         div()
             .flex()
             .flex_col()
@@ -3719,6 +5599,769 @@ impl SettingsView {
             )
             .child(mouse_card)
             .child(keyboard_card)
+            .child(app_card)
+    }
+
+    fn render_health(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let hs = health_settings(&self.config);
+        let note = |text: &str| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(text.to_string())
+        };
+
+        let sedentary = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(toggle_row(
+                "health-sedentary-enabled",
+                "启用久坐提醒",
+                "持续坐着工作达到设定时长后提醒起身活动",
+                hs.sedentary_enabled,
+                &p,
+                cx,
+                |this, _w, cx| this.toggle_health_bool("sedentary", cx),
+            ))
+            .child(stepper_row(
+                "health-sedentary",
+                "久坐提醒间隔",
+                &format!("每 {} 分钟", hs.sedentary_minutes),
+                &p,
+                cx,
+                |this, _w, cx| this.bump_health_number("sedentary", -5, cx),
+                |this, _w, cx| this.bump_health_number("sedentary", 5, cx),
+            ))
+            .child(note("离开电脑超过 10 分钟视为一次起身活动，久坐计时自动清零重算。"));
+
+        let continuous = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(toggle_row(
+                "health-continuous-enabled",
+                "启用连续使用提醒",
+                "检测不间断使用电脑的时长，长时间连续使用后提醒休息",
+                hs.continuous_enabled,
+                &p,
+                cx,
+                |this, _w, cx| this.toggle_health_bool("continuous", cx),
+            ))
+            .child(stepper_row(
+                "health-continuous",
+                "连续使用提醒间隔（步进 1 分钟）",
+                &format!("每 {} 分钟", hs.continuous_minutes),
+                &p,
+                cx,
+                |this, _w, cx| this.bump_health_number("continuous", -1, cx),
+                |this, _w, cx| this.bump_health_number("continuous", 1, cx),
+            ))
+            .child(note("无键盘与鼠标输入超过 2 分钟视为一次休息，连续使用计时自动清零重算。"));
+
+        let eye = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(toggle_row(
+                "health-eye-enabled",
+                "启用护眼提醒",
+                "按设定时长定时提醒远眺、眨眼放松眼睛",
+                hs.eye_enabled,
+                &p,
+                cx,
+                |this, _w, cx| this.toggle_health_bool("eye", cx),
+            ))
+            .child(stepper_row(
+                "health-eye",
+                "护眼提醒间隔",
+                &format!("每 {} 分钟", hs.eye_minutes),
+                &p,
+                cx,
+                |this, _w, cx| this.bump_health_number("eye", -5, cx),
+                |this, _w, cx| this.bump_health_number("eye", 5, cx),
+            ))
+            .child(note("按固定时间间隔提醒，到点后在屏幕右下角弹出护眼提示。"));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("健康工作"),
+            )
+            .child(
+                note("所有提醒均以温馨小卡片显示在屏幕右下角，可手动关闭，30 秒倒计时结束后自动关闭。"),
+            )
+            .child(
+                div().flex().items_center().gap(px(8.)).child(small_button(
+                    "health-preview-reminder",
+                    "查看弹窗示例",
+                    &p,
+                    cx,
+                    |_this, _w, _cx| {
+                        wanx_health::preview_reminder();
+                    },
+                )),
+            )
+            .child(card(
+                &p,
+                "全屏程序",
+                "检测到全屏程序（如游戏、全屏视频）时暂停弹出提醒，退出全屏后恢复",
+                toggle_row(
+                    "health-suppress-fullscreen",
+                    "全屏程序运行时暂停提醒",
+                    "默认开启；全屏时不弹窗，退出全屏后继续计时",
+                    hs.suppress_in_fullscreen,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_health_bool("suppress_fullscreen", cx),
+                ),
+            ))
+            .child(card(
+                &p,
+                "久坐提醒",
+                "定时提醒起身活动，避免长时间保持坐姿",
+                sedentary,
+            ))
+            .child(card(
+                &p,
+                "连续使用提醒",
+                "检测不间断使用情况，提醒适当休息",
+                continuous,
+            ))
+            .child(card(
+                &p,
+                "护眼提醒",
+                "定时提醒放松眼睛，减少视觉疲劳",
+                eye,
+            ))
+    }
+
+    fn render_keymap(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let ks = keymap_settings(&self.config);
+        let note = |text: &str| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(text.to_string())
+        };
+
+        let mut single_list = div().flex().flex_col().gap(px(8.));
+        if ks.singles.is_empty() {
+            single_list = single_list.child(empty_hint("暂无单键映射", &p));
+        }
+        for (ix, item) in ks.singles.iter().enumerate() {
+            let row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .rounded(px(RADIUS))
+                .bg(rgb(p.panel_2))
+                .px(px(10.))
+                .py(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(keycap_chip(&keycap_label(&item.from), &p))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(p.muted))
+                                .child("→"),
+                        )
+                        .child(keycap_chip(&keycap_label(&item.to), &p)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(keymap_device_tag(&item.device, &p))
+                        .child(pill(
+                            &format!("keymap-single-toggle-{ix}"),
+                            if item.enabled { "已启用" } else { "已停用" },
+                            item.enabled,
+                            &p,
+                            cx,
+                            move |this, _w, cx| this.toggle_single_mapping(ix, cx),
+                        ))
+                        .child(small_button(
+                            &format!("keymap-single-del-{ix}"),
+                            "删除",
+                            &p,
+                            cx,
+                            move |this, _w, cx| this.on_remove_single_mapping(ix, cx),
+                        )),
+                );
+            single_list = single_list.child(row);
+        }
+
+        let mut combo_list = div().flex().flex_col().gap(px(8.));
+        if ks.combos.is_empty() {
+            combo_list = combo_list.child(empty_hint("暂无多键映射", &p));
+        }
+        for (ix, item) in ks.combos.iter().enumerate() {
+            let mut from_row = div().flex().items_center().gap(px(4.));
+            for (kix, key) in item.from.iter().enumerate() {
+                if kix > 0 {
+                    from_row = from_row.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.muted))
+                            .child("+"),
+                    );
+                }
+                from_row = from_row.child(keycap_chip(&keycap_label(key), &p));
+            }
+            let mut to_row = div().flex().items_center().gap(px(4.));
+            for (kix, key) in item.to.iter().enumerate() {
+                if kix > 0 {
+                    to_row = to_row.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.muted))
+                            .child("+"),
+                    );
+                }
+                to_row = to_row.child(keycap_chip(&keycap_label(key), &p));
+            }
+            let row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .rounded(px(RADIUS))
+                .bg(rgb(p.panel_2))
+                .px(px(10.))
+                .py(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(from_row)
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(p.muted))
+                                .child("→"),
+                        )
+                        .child(to_row),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(keymap_device_tag(&item.device, &p))
+                        .child(pill(
+                            &format!("keymap-combo-toggle-{ix}"),
+                            if item.enabled { "已启用" } else { "已停用" },
+                            item.enabled,
+                            &p,
+                            cx,
+                            move |this, _w, cx| this.toggle_combo_mapping(ix, cx),
+                        ))
+                        .child(small_button(
+                            &format!("keymap-combo-del-{ix}"),
+                            "删除",
+                            &p,
+                            cx,
+                            move |this, _w, cx| this.on_remove_combo_mapping(ix, cx),
+                        )),
+                );
+            combo_list = combo_list.child(row);
+        }
+
+        let single_draft_from: Vec<String> = self.keymap_single_from.iter().cloned().collect();
+        let single_draft_to: Vec<String> = self.keymap_single_to.iter().cloned().collect();
+        let single_has_draft =
+            self.keymap_single_from.is_some() || self.keymap_single_to.is_some();
+        let mut single_actions = div().flex().items_center().gap(px(8.));
+        if single_has_draft {
+            single_actions = single_actions.child(small_button(
+                "keymap-single-reset",
+                "清空检测",
+                &p,
+                cx,
+                |this, _w, cx| this.reset_keymap_drafts(true, cx),
+            ));
+        }
+        let single_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(keymap_capture_box(
+                        "keymap-single-from",
+                        "源按键",
+                        &single_draft_from,
+                        "点击后按下一个按键",
+                        KeymapCaptureField::SingleFrom,
+                        &p,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .pt(px(18.))
+                            .flex_none()
+                            .text_size(px(14.))
+                            .text_color(rgb(p.muted))
+                            .child("→"),
+                    )
+                    .child(keymap_capture_box(
+                        "keymap-single-to",
+                        "目标按键",
+                        &single_draft_to,
+                        "点击后按下一个按键",
+                        KeymapCaptureField::SingleTo,
+                        &p,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(note("点击方框后在弹窗中直接按下按键，自动识别后两侧都完成后自动添加映射；支持 CapsLock、PrintScreen 等按键；映射会记录本次检测所用的键盘（本机 / 外部）。")),
+                    )
+                    .child(div().flex_none().child(single_actions)),
+            )
+            .child(section_label_small("已有单键映射", &p))
+            .child(single_list);
+
+        let combo_has_draft =
+            !self.keymap_combo_from.is_empty() || !self.keymap_combo_to.is_empty();
+        let mut combo_actions = div().flex().items_center().gap(px(8.));
+        if combo_has_draft {
+            combo_actions = combo_actions.child(small_button(
+                "keymap-combo-reset",
+                "清空检测",
+                &p,
+                cx,
+                |this, _w, cx| this.reset_keymap_drafts(false, cx),
+            ));
+        }
+        let combo_card = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(keymap_capture_box(
+                        "keymap-combo-from",
+                        "源组合键（至少两个按键）",
+                        &self.keymap_combo_from,
+                        "点击后按下组合键，如 Ctrl+Shift+K",
+                        KeymapCaptureField::ComboFrom,
+                        &p,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .pt(px(18.))
+                            .flex_none()
+                            .text_size(px(14.))
+                            .text_color(rgb(p.muted))
+                            .child("→"),
+                    )
+                    .child(keymap_capture_box(
+                        "keymap-combo-to",
+                        "目标按键 / 组合键",
+                        &self.keymap_combo_to,
+                        "点击后按下目标按键或组合键",
+                        KeymapCaptureField::ComboTo,
+                        &p,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(note(
+                            "点击方框后在弹窗中直接按下组合键自动识别；源组合键至少两个按键，若只有一个按键请使用单键映射。",
+                        )),
+                    )
+                    .child(div().flex_none().child(combo_actions)),
+            )
+            .child(section_label_small("已有多键映射", &p))
+            .child(combo_list);
+
+        // ── 按键回显 ──
+        let mut echo_screen = div()
+            .relative()
+            .w(px(380.))
+            .h(px(200.))
+            .rounded(px(RADIUS))
+            .bg(rgb(p.panel_2))
+            .border_1()
+            .border_color(rgb(p.border_hi))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.faint))
+                    .child("屏幕（点击八方向之一设置回显位置）"),
+            );
+        for (id, label) in wanx_keymap::KEY_ECHO_POSITIONS {
+            let active = ks.key_echo_pos == id;
+            let btn = div()
+                .id(SharedString::from(format!("keymap-echo-pos-{id}")))
+                .absolute()
+                .w(px(64.))
+                .h(px(28.))
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(rgb(if active { p.accent } else { p.border }))
+                .bg(rgb(if active { p.accent_dim } else { p.panel_3 }))
+                .text_size(px(11.))
+                .text_color(rgb(if active { p.accent } else { p.text_dim }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.border_color(rgb(p.accent)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    this.set_keymap_echo_pos(id, cx)
+                }))
+                .child(label);
+            let btn = match id {
+                "tl" => btn.top(px(8.)).left(px(8.)),
+                "tc" => btn.top(px(8.)).left(px(158.)),
+                "tr" => btn.top(px(8.)).right(px(8.)),
+                "ml" => btn.top(px(86.)).left(px(8.)),
+                "mr" => btn.top(px(86.)).right(px(8.)),
+                "bl" => btn.bottom(px(8.)).left(px(8.)),
+                "bc" => btn.bottom(px(8.)).left(px(158.)),
+                _ => btn.bottom(px(8.)).right(px(8.)),
+            };
+            echo_screen = echo_screen.child(btn);
+        }
+        let key_echo_card = card(
+            &p,
+            "按键回显",
+            "按键时以键帽样式在屏幕指定方位显示按键 / 组合键；最多同时显示 5 个，超时渐隐，边框跟随主题色",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(toggle_row(
+                    "keymap-key-echo-enabled",
+                    "按键回显",
+                    "按下任意按键时短暂显示按键名称（组合键显示如 Ctrl + Shift + K），不抢焦点且鼠标可穿透",
+                    ks.key_echo_enabled,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_keymap_echo(cx),
+                ))
+                .child(stepper_row(
+                    "keymap-echo-size",
+                    &format!(
+                        "按键显示大小（{}–{} px，步进 {} px）",
+                        wanx_keymap::KEY_ECHO_SIZE_MIN,
+                        wanx_keymap::KEY_ECHO_SIZE_MAX,
+                        wanx_keymap::KEY_ECHO_SIZE_STEP
+                    ),
+                    &format!("{} px", ks.key_echo_size_px),
+                    &p,
+                    cx,
+                    |this, _w, cx| {
+                        this.bump_keymap_echo_number(
+                            "echo_size",
+                            -(wanx_keymap::KEY_ECHO_SIZE_STEP as i32),
+                            cx,
+                        )
+                    },
+                    |this, _w, cx| {
+                        this.bump_keymap_echo_number(
+                            "echo_size",
+                            wanx_keymap::KEY_ECHO_SIZE_STEP as i32,
+                            cx,
+                        )
+                    },
+                ))
+                .child(stepper_row(
+                    "keymap-echo-duration",
+                    &format!(
+                        "回显时间（{}–{} ms，步进 {} ms）",
+                        wanx_keymap::KEY_ECHO_DURATION_MIN_MS,
+                        wanx_keymap::KEY_ECHO_DURATION_MAX_MS,
+                        wanx_keymap::KEY_ECHO_DURATION_STEP_MS
+                    ),
+                    &format!("{} ms", ks.key_echo_duration_ms),
+                    &p,
+                    cx,
+                    |this, _w, cx| {
+                        this.bump_keymap_echo_number(
+                            "echo_duration",
+                            -(wanx_keymap::KEY_ECHO_DURATION_STEP_MS as i32),
+                            cx,
+                        )
+                    },
+                    |this, _w, cx| {
+                        this.bump_keymap_echo_number(
+                            "echo_duration",
+                            wanx_keymap::KEY_ECHO_DURATION_STEP_MS as i32,
+                            cx,
+                        )
+                    },
+                ))
+                .child(section_label_small("显示位置（屏幕八方向）", &p))
+                .child(echo_screen),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("键盘工具"),
+            )
+            .child(note("按键通过自动检测识别，无需手动输入。单键映射将一个按键映射为另一个按键（如 CapsLock → Esc）；多键映射将按键组合映射为另一个按键或组合键（如 Ctrl+Shift+K → Ctrl+C）。"))
+            .child(card(
+                &p,
+                "单键映射",
+                "将一个按键映射为另一个按键，例如 CapsLock → Esc",
+                single_card,
+            ))
+            .child(card(
+                &p,
+                "多键映射",
+                "将多个按键的组合映射为另一个按键或组合键，例如 Ctrl+Shift+K → Ctrl+C",
+                combo_card,
+            ))
+            .child(key_echo_card)
+    }
+
+    fn render_clipboard(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let cs = clipboard_settings(&self.config);
+        let root = wanx_clipboard::data_root();
+        let note = |text: &str| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(text.to_string())
+        };
+
+        // ── 呼出快捷键 ──
+        let shortcut = self.config.tool(wanx_clipboard::TOOL_ID).shortcut.clone();
+        let shortcut_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(render_keycaps(&p, shortcut.as_deref()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(small_button(
+                        "clipboard-shortcut-default",
+                        "默认快捷键",
+                        &p,
+                        cx,
+                        |this, _w, cx| this.reset_default_shortcut(wanx_clipboard::TOOL_ID, cx),
+                    ))
+                    .child(small_button(
+                        "clipboard-shortcut-set",
+                        "设置快捷键",
+                        &p,
+                        cx,
+                        |this, window, cx| {
+                            this.begin_shortcut_capture(wanx_clipboard::TOOL_ID, window, cx)
+                        },
+                    )),
+            );
+
+        // ── 行为设置 ──
+        let behaviour = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(toggle_row(
+                "clipboard-replace-win-v",
+                "替换 Win+V 热键",
+                "开启后按 Win+V 改为呼出自实现剪贴板面板，替代系统剪贴板历史",
+                cs.replace_win_v,
+                &p,
+                cx,
+                |this, _w, cx| this.toggle_clipboard_bool("replace_win_v", cx),
+            ))
+            .child(stepper_row(
+                "clipboard-max-items",
+                "剪贴板显示最大数量",
+                &format!("{} 条", cs.max_items),
+                &p,
+                cx,
+                |this, _w, cx| this.bump_clipboard_max_items(-10, cx),
+                |this, _w, cx| this.bump_clipboard_max_items(10, cx),
+            ))
+            .child(note("记录复制的文本、图片、视频地址、目录路径与文件；超出最大数量时自动移除最旧的非短语记录。"));
+
+        // ── 清除剪贴板（二次确认）──
+        let history = wanx_clipboard::history_count(&root);
+        let clear_area = if self.clipboard_clear_confirm {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(p.red))
+                        .child(format!(
+                            "确认清除剪贴板中的 {history} 条自动记录？自定义短语与各分组内容不会被修改。"
+                        )),
+                )
+                .child(small_button(
+                    "clipboard-clear-cancel",
+                    "取消",
+                    &p,
+                    cx,
+                    |this, _w, cx| this.on_clear_clipboard_cancel(cx),
+                ))
+                .child(small_button(
+                    "clipboard-clear-confirm",
+                    "确认清除",
+                    &p,
+                    cx,
+                    |this, _w, cx| this.on_clear_clipboard_confirm(cx),
+                ))
+        } else {
+            div().flex().items_center().gap(px(10.)).child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(format!("当前自动记录 {history} 条")),
+            )
+        };
+        let clear_content = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(clear_area);
+        let clear_action = if self.clipboard_clear_confirm {
+            None
+        } else {
+            Some(div().flex().child(small_button(
+                "clipboard-clear",
+                "清除剪贴板",
+                &p,
+                cx,
+                |this, _w, cx| this.on_clear_clipboard_request(cx),
+            )))
+        };
+        let clear_card = card(
+            &p,
+            "清除剪贴板",
+            "清除自动记录的剪贴板历史；不会修改分组结构与自定义短语",
+            clear_content,
+        );
+        let clear_card = if let Some(action) = clear_action {
+            clear_card.child(action)
+        } else {
+            clear_card
+        };
+
+        // ── 分组与自定义短语（统一在分组配置窗口中管理，避免与本页重复）──
+        let groups_card_content = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(note(
+                "分组管理、快捷短语的新增 / 修改 / 删除 / 导出等操作统一在分组配置窗口中完成；与剪贴板面板右上角的设置按钮打开的是同一个窗口。",
+            ))
+            .child(
+                div().flex().child(small_button(
+                    "clipboard-open-group-settings",
+                    "打开分组和自定义短语配置",
+                    &p,
+                    cx,
+                    |this, window, cx| this.open_clipboard_settings(window, cx),
+                )),
+            );
+
+        // ── 页面组装 ──
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("剪贴板"),
+            )
+            .child(card(
+                &p,
+                "呼出快捷键",
+                "按下快捷键在光标输入位置呼出剪贴板面板；面板中 Tab 切换分组、↑/↓ 选择、Enter 确认、Ctrl+1-9 快选",
+                shortcut_bar,
+            ))
+            .child(card(
+                &p,
+                "行为设置",
+                "自定义剪贴板采集与面板显示",
+                behaviour,
+            ))
+            .child(clear_card)
+            .child(card(
+                &p,
+                "分组与自定义短语",
+                "分组内容可添加自定义短语，并可复制到其他分组（值复制，删除互不影响）",
+                groups_card_content,
+            ))
+            .child(note(&format!(
+                "数据目录：{}",
+                root.display()
+            )));
+        if let Some(notice) = &self.clipboard_notice {
+            body = body.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.accent))
+                    .child(notice.clone()),
+            );
+        }
+        body
     }
 
     fn render_shot(&self, cx: &mut Context<Self>) -> Div {
@@ -3763,7 +6406,7 @@ impl SettingsView {
             );
 
         let mut color_row = div().flex().items_center().flex_wrap().gap(px(8.));
-        for mode in [wanx_shot::ColorMode::Hex, wanx_shot::ColorMode::Rgb] {
+        for mode in wanx_shot::ColorMode::ALL {
             color_row = color_row.child(pill(
                 &format!("shot-color-{}", mode.label()),
                 mode.label(),
@@ -4635,6 +7278,7 @@ impl Render for SettingsView {
                     ),
             )
             .child(self.render_shortcut_capture(cx))
+            .child(self.render_clipboard_settings_overlay(cx))
     }
 }
 
@@ -4810,6 +7454,212 @@ fn stats_line_chart(points: &[MouseDayPoint], axis_max: u64, tick_step: u64, p: 
         .child(div().w_full().pl(px(42.)).pr(px(12.)).child(x_el))
 }
 
+/// 把鼠标累计像素折算为距离文本（按 96 DPI：1px ≈ 0.2646mm）。
+fn format_distance(px: u64) -> String {
+    if px == 0 {
+        return "0 米".into();
+    }
+    let meters = px as f64 * 0.000_264_583_3;
+    if meters < 1.0 {
+        return format!("{px} 像素");
+    }
+    if meters < 1000.0 {
+        format!("{meters:.1} 米")
+    } else {
+        format!("{:.2} 千米", meters / 1000.0)
+    }
+}
+
+/// 把秒数格式化为友好的中文时长文本。
+fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs} 秒");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins} 分 {} 秒", secs % 60);
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return format!("{hours} 小时 {} 分", mins % 60);
+    }
+    format!("{} 天 {} 小时", hours / 24, hours % 24)
+}
+
+/// 屏幕点击热区：把累计点击按 16×9 网格渲染为色块热力图。
+fn stats_heat_map(stats: &wanx_stats::MouseStats, p: &Palette) -> Div {
+    let total_clicks: u64 = stats.heat.iter().sum();
+    if total_clicks == 0 {
+        return empty_hint(
+            "暂无点击记录，开启统计鼠标后点击任意位置即可生成热区分布。",
+            p,
+        );
+    }
+    let max = stats.heat.iter().copied().max().unwrap_or(1).max(1);
+    let mut grid = div().w_full().flex().flex_col().gap(px(3.));
+    for row in 0..wanx_stats::HEAT_ROWS {
+        let mut line = div().w_full().flex().gap(px(3.));
+        for col in 0..wanx_stats::HEAT_COLS {
+            let n = stats.heat_at(row * wanx_stats::HEAT_COLS + col);
+            let ratio = (n as f32 / max as f32).clamp(0.0, 1.0).sqrt();
+            let color = if n == 0 {
+                p.panel_3
+            } else {
+                mix_color(p.panel_3, p.accent, ratio.max(0.18))
+            };
+            line = line.child(div().flex_1().h(px(16.)).rounded(px(2.)).bg(rgb(color)));
+        }
+        grid = grid.child(line);
+    }
+    div()
+        .w_full()
+        .rounded(px(RADIUS))
+        .bg(rgb(p.panel_2))
+        .border_1()
+        .border_color(rgb(p.border))
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(grid)
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(p.faint))
+                .child(format!(
+                    "点击热区：按主屏幕宽高均匀划分为 {}×{} 网格，累计 {} 次点击（颜色越深点击越集中）。",
+                    wanx_stats::HEAT_COLS,
+                    wanx_stats::HEAT_ROWS,
+                    group_digits(total_clicks)
+                )),
+        )
+}
+
+/// 键盘布局热力图：按完整 104 键 `KEYBOARD_LAYOUT` 标准键宽与使用次数着色。
+///
+/// 以固定的 1u 像素宽度累加定位，不使用 flex gap，保证所有行左右严格对齐。
+fn stats_keyboard_heatmap(kb: &wanx_stats::KeyboardStats, p: &Palette) -> Div {
+    // UNIT 取 4 的倍数：所有键宽（1、1.25、1.5、2.5 等）换算后都是整数像素，
+    // 避免小数像素在不同行被四舍五入到不同位置，导致数字小键盘等区域上下错位。
+    const UNIT: f32 = 28.0;
+    const KEY_H: f32 = 28.0;
+    const KEY_PAD: f32 = 1.5;
+    const ROW_GAP: f32 = 3.0;
+    let max = kb.keys.values().copied().max().unwrap_or(0).max(1);
+    let max_units = wanx_stats::KEYBOARD_LAYOUT
+        .iter()
+        .map(|row| row.iter().map(|c| c.width).sum::<f32>())
+        .fold(0.0_f32, f32::max);
+    let mut board = div()
+        .flex()
+        .flex_col()
+        .gap(px(ROW_GAP))
+        .w(px(max_units * UNIT));
+    for row in wanx_stats::KEYBOARD_LAYOUT {
+        let mut line = div().flex().flex_row().items_center().w_full();
+        for cap in row.iter() {
+            // 每个按键（含占位空隙）占据固定标准宽度，保证各行与主键区 / 编辑区 / 数字区对齐。
+            let cell_w = cap.width * UNIT;
+            if cap.label.is_empty() {
+                line = line.child(div().w(px(cell_w)).h(px(KEY_H)).flex_none());
+                continue;
+            }
+            let count = kb.keys.get(cap.label).copied().unwrap_or(0);
+            let ratio = (count as f32 / max as f32).clamp(0.0, 1.0).sqrt();
+            let bg = if count == 0 {
+                p.panel_2
+            } else {
+                mix_color(p.panel_2, p.accent, ratio.max(0.2))
+            };
+            let fg = if count > 0 && ratio > 0.55 {
+                p.bg
+            } else {
+                p.text_dim
+            };
+            // 单倍宽的窄键文字较多（NumLk / PrtSc / PgUp 等），单独用略小字号避免裁切。
+            let fsize = if cap.width <= 1.05 { 9.0 } else { 10.5 };
+            line = line.child(
+                div()
+                    .w(px(cell_w))
+                    .h(px(KEY_H))
+                    .flex_none()
+                    .p(px(KEY_PAD))
+                    .child(
+                        div()
+                            .w_full()
+                            .h_full()
+                            .rounded(px(5.))
+                            .bg(rgb(bg))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(fsize))
+                            .line_height(px(12.))
+                            .whitespace_nowrap()
+                            .text_color(rgb(fg))
+                            .child(cap.text.to_string()),
+                    ),
+            );
+        }
+        board = board.child(line);
+    }
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .rounded(px(RADIUS))
+        .bg(rgb(p.panel_2))
+        .border_1()
+        .border_color(rgb(p.border))
+        .p(px(8.))
+        .child(board)
+}
+
+/// 应用统计排行中的单行：应用名 + 时长 + 相对占比条。
+fn stats_app_row(name: &str, secs_text: String, ratio: f32, p: &Palette) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.text))
+                        .child(name.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child(secs_text),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(rgb(p.panel_3))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio.clamp(0.02, 1.0)))
+                        .rounded(px(2.))
+                        .bg(rgb(p.accent)),
+                ),
+        )
+}
+
 // ───────────────────────────── 通用组件 ─────────────────────────────
 
 fn launcher_settings(config: &Config) -> LauncherSettings {
@@ -4817,7 +7667,9 @@ fn launcher_settings(config: &Config) -> LauncherSettings {
 }
 
 fn stats_settings(config: &Config) -> wanx_stats::StatsSettings {
-    wanx_stats::StatsSettings::from_value(&config.tool(wanx_stats::TOOL_ID).settings)
+    let mut ss = wanx_stats::StatsSettings::from_value(&config.tool(wanx_stats::TOOL_ID).settings);
+    ss.clamp();
+    ss
 }
 
 fn shot_settings(config: &Config) -> ShotSettings {
@@ -4833,6 +7685,30 @@ fn mouse_settings(config: &Config) -> wanx_mouse::MouseSettings {
     ms.theme_dark = palette.bg < 0x800000;
     ms.theme_accent = format!("{:06x}", palette.accent);
     ms
+}
+
+fn health_settings(config: &Config) -> wanx_health::HealthSettings {
+    let mut hs =
+        wanx_health::HealthSettings::from_value(&config.tool(wanx_health::TOOL_ID).settings);
+    // 运行时主题信息（不写入配置）：提醒弹窗配色。
+    let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+    hs.theme_dark = palette.bg < 0x800000;
+    hs.theme_accent = palette.accent;
+    hs
+}
+
+fn keymap_settings(config: &Config) -> wanx_keymap::KeymapSettings {
+    let mut ks =
+        wanx_keymap::KeymapSettings::from_value(&config.tool(wanx_keymap::TOOL_ID).settings);
+    // 运行时主题信息（不写入配置）：按键回显键帽配色。
+    let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+    ks.theme_dark = palette.bg < 0x800000;
+    ks.theme_accent = palette.accent;
+    ks
+}
+
+fn clipboard_settings(config: &Config) -> wanx_clipboard::ClipboardSettings {
+    wanx_clipboard::ClipboardSettings::from_value(&config.tool(wanx_clipboard::TOOL_ID).settings)
 }
 
 fn section_label(text: &str) -> Div {
@@ -4997,8 +7873,24 @@ fn is_modifier_key(key: &str) -> bool {
     )
 }
 
-fn keycap_label(key: &str) -> String {
-    match key {
+/// 按键映射来源键盘标签：本机 / 外部 / 全部。
+fn keymap_device_tag(device: &str, p: &Palette) -> Div {
+    let label = match device {
+        wanx_keymap::DEVICE_INTERNAL => "本机键盘",
+        wanx_keymap::DEVICE_EXTERNAL => "外部键盘",
+        _ => "全部键盘",
+    };
+    div()
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(p.panel_3))
+        .text_size(px(10.))
+        .text_color(rgb(p.muted))
+        .child(label)
+}
+
+fn keycap_label(key: &str) -> String {    match key {
         "space" => "Space".into(),
         "enter" | "return" => "Enter".into(),
         "tab" => "Tab".into(),
@@ -5010,6 +7902,10 @@ fn keycap_label(key: &str) -> String {
         "end" => "End".into(),
         "pageup" | "pgup" => "PageUp".into(),
         "pagedown" | "pgdn" => "PageDown".into(),
+        "printscreen" | "prtsc" => "PrtSc".into(),
+        "capslock" => "CapsLock".into(),
+        "numlock" => "NumLock".into(),
+        "scrolllock" => "ScrLock".into(),
         "up" => "↑".into(),
         "down" => "↓".into(),
         "left" => "←".into(),
@@ -5119,6 +8015,102 @@ fn keycap_chip(label: &str, p: &Palette) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(p.text))
         .child(label.to_string())
+}
+
+/// 将 gpui 检测到的按键名转换为按键映射使用的按键名（处理 Shift 符号与 Esc 别名）。
+fn gpui_key_to_wanx_key(key: &str) -> String {
+    let k = key.to_ascii_lowercase();
+    match k.as_str() {
+        "!" => "1".into(),
+        "@" => "2".into(),
+        "#" => "3".into(),
+        "$" => "4".into(),
+        "%" => "5".into(),
+        "^" => "6".into(),
+        "&" => "7".into(),
+        "*" => "8".into(),
+        "(" => "9".into(),
+        ")" => "0".into(),
+        "_" => "-".into(),
+        "+" => "=".into(),
+        "{" => "[".into(),
+        "}" => "]".into(),
+        "|" => "\\".into(),
+        ":" => ";".into(),
+        "\"" => "'".into(),
+        "<" => ",".into(),
+        ">" => ".".into(),
+        "?" => "/".into(),
+        "~" => "`".into(),
+        "escape" => "esc".into(),
+        "menu" => "apps".into(),
+        other => other.to_string(),
+    }
+}
+
+/// 按键映射页的按键检测方框：点击后进入检测弹窗，按物理按键自动识别。
+fn keymap_capture_box(
+    id: &str,
+    label: &str,
+    keys: &[String],
+    placeholder: &str,
+    field: KeymapCaptureField,
+    p: &Palette,
+    cx: &mut Context<SettingsView>,
+) -> Div {
+    let mut inner = div().flex().items_center().gap(px(4.)).flex_wrap();
+    if keys.is_empty() {
+        inner = inner.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(p.muted))
+                .child(placeholder.to_string()),
+        );
+    } else {
+        for (ix, key) in keys.iter().enumerate() {
+            if ix > 0 {
+                inner = inner.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child("+"),
+                );
+            }
+            inner = inner.child(keycap_chip(&keycap_label(key), p));
+        }
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .flex_1()
+        .min_w(px(0.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .id(SharedString::from(id.to_string()))
+                .w_full()
+                .min_h(px(36.))
+                .flex()
+                .items_center()
+                .rounded(px(RADIUS))
+                .bg(rgb(p.panel_2))
+                .border_1()
+                .border_color(rgb(p.border_hi))
+                .px(px(10.))
+                .py(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.border_color(rgb(p.accent)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.begin_keymap_capture(field, window, cx);
+                }))
+                .child(inner),
+        )
 }
 
 fn render_keycaps(p: &Palette, shortcut: Option<&str>) -> Div {

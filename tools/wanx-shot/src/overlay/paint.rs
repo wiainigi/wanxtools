@@ -429,7 +429,49 @@ pub(crate) fn paint_session(s: &mut Session) {
 fn paint_selection(s: &mut Session) {
     paint_selection_scene(s);
     let hdc = s.back.hdc;
+    draw_cursor_color_preview(s, hdc);
     paint_magnifier(s, hdc);
+}
+
+/// 在鼠标下方实时预览当前像素色值（随颜色模式显示 HEX / RGB / HSL）。
+fn draw_cursor_color_preview(s: &Session, hdc: HDC) {
+    let sw = s.screen.w;
+    let sh = s.screen.h;
+    if sw <= 0 || sh <= 0 {
+        return;
+    }
+    let (cx, cy) = s.cursor;
+    let color = s.cursor_color();
+    let value = s.color_mode.format(color);
+    let (tw, th) = measure_text(hdc, &value, 12, 600);
+    let w = 14 + 6 + tw + 14;
+    let h = 26.max(th + 10);
+    let mut x = cx + 18;
+    let mut y = cy + 18;
+    if x + w > sw - 4 {
+        x = cx - 18 - w;
+    }
+    if y + h > sh - 4 {
+        y = cy - 18 - h;
+    }
+    x = x.clamp(4, (sw - w - 4).max(4));
+    y = y.clamp(4, (sh - h - 4).max(4));
+    let r = Rect::new(x, y, w, h);
+    round_rect(hdc, r.offset(0, 3), 8, Some(rgb(0x05070C)), None);
+    round_rect(hdc, r, 8, Some(rgb(0x141A26)), Some((opaque(s.accent), 1)));
+    let swatch = Rect::new(r.x + 8, r.y + (h - 14) / 2, 14, 14);
+    fill_rect(hdc, swatch.inflate(1), rgb(0x000000));
+    fill_rect(hdc, swatch, opaque(color));
+    stroke_rect(hdc, swatch, 1, rgb(0xFFFFFF));
+    text_at(
+        hdc,
+        swatch.right() + 6,
+        r.y + (h - th) / 2,
+        &value,
+        12,
+        rgb(0xF2F4F8),
+        600,
+    );
 }
 
 fn paint_selection_scene(s: &Session) {
@@ -743,6 +785,7 @@ fn paint_edit_scene(s: &mut Session) {
                 &long.stitched,
                 accent,
                 cursor,
+                long.horizontal,
             );
             return;
         }
@@ -878,6 +921,14 @@ fn paint_edit_scene(s: &mut Session) {
     } else {
         s.draw_hover = None;
     }
+    if s.long_menu {
+        let geom = long_menu_geom(&s.toolbar, sw, sh);
+        draw_two_item_menu(hdc, &geom, ["竖向长截图", "横向长截图"], accent, cursor);
+    }
+    if s.more_menu {
+        let geom = more_menu_geom(&s.toolbar, sw, sh);
+        draw_two_item_menu(hdc, &geom, ["OCR 识别文字", "翻译"], accent, cursor);
+    }
 }
 
 fn draw_frame_handles(hdc: HDC, ox: i32, oy: i32, bounds: Rect, accent: u32) {
@@ -927,7 +978,7 @@ fn toolbar_layout(sw: i32, sh: i32, sel: Rect, translate: bool) -> ToolbarLayout
         y = 8;
     }
     let bar = Rect::new(x, y, bw, bh);
-    let mut items = [Rect::default(); 17];
+    let mut items = [Rect::default(); 18];
     for (slot_i, &idx) in indices.iter().enumerate() {
         if idx < items.len() {
             items[idx] = Rect::new(
@@ -1042,6 +1093,7 @@ fn draw_long_preview(
     stitched: &crate::gdi::ImageBuf,
     accent: u32,
     cursor: (i32, i32),
+    horizontal: bool,
 ) {
     round_rect(hdc, panel.offset(0, 5), 13, Some(rgb(0x05070C)), None);
     round_rect(hdc, panel, 12, Some(COL_PANEL), Some((COL_BORDER, 1)));
@@ -1098,7 +1150,11 @@ fn draw_long_preview(
         hdc,
         panel.x + 12,
         finish.y - 22,
-        "滚轮滚动自动拼接，完成即保存",
+        if horizontal {
+            "滚轮 / 横向滚动自动拼接，完成即保存"
+        } else {
+            "滚轮滚动自动拼接，完成即保存"
+        },
         11,
         COL_TEXT_DIM,
         400,
@@ -1384,7 +1440,7 @@ pub(crate) fn dialog_hit(
             }
             None
         }
-        Dialog::Qr { text, .. } => {
+        Dialog::Qr { text, .. } | Dialog::Ocr { text, .. } => {
             let l = SimpleLayout::new(sw, sh, 440, 244, text.is_some());
             if l.ok.contains(x, y) {
                 return Some(DlgHit::Ok);
@@ -1571,6 +1627,52 @@ pub(crate) fn paint_dialog(
             }
             draw_button(hdc, l.ok, "确定", true, accent, hovered(l.ok, cursor));
         }
+        Dialog::Ocr { text, copied } => {
+            let l = SimpleLayout::new(sw, sh, 480, 300, text.is_some());
+            let p = l.panel;
+            draw_panel(hdc, p, accent, "OCR 识别文字");
+            match text {
+                Some(t) if !t.trim().is_empty() => {
+                    round_rect(
+                        hdc,
+                        l.text,
+                        8,
+                        Some(rgb(0x0F141F)),
+                        Some((COL_CHIP_BORDER, 1)),
+                    );
+                    text_block(hdc, l.wrap, &short_display(t), 13, COL_TEXT, 500);
+                    if *copied {
+                        text_at(hdc, p.x + 24, p.y + 158, "已复制到剪贴板", 12, accent, 600);
+                    }
+                    if let Some(c) = l.copy {
+                        draw_button(hdc, c, "复制文本", false, accent, hovered(c, cursor));
+                    }
+                }
+                Some(_) => {
+                    text_at(
+                        hdc,
+                        p.x + 24,
+                        p.y + 66,
+                        "未在当前截图中识别到文字。",
+                        13,
+                        COL_TEXT_DIM,
+                        500,
+                    );
+                }
+                None => {
+                    text_at(
+                        hdc,
+                        p.x + 24,
+                        p.y + 66,
+                        "正在识别文字…",
+                        13,
+                        COL_TEXT_DIM,
+                        500,
+                    );
+                }
+            }
+            draw_button(hdc, l.ok, "确定", true, accent, hovered(l.ok, cursor));
+        }
         Dialog::Message { title, text } => {
             let l = SimpleLayout::new(sw, sh, 400, 206, false);
             draw_panel(hdc, l.panel, accent, title);
@@ -1581,3 +1683,73 @@ pub(crate) fn paint_dialog(
         }
     }
 }
+
+// ───────────────────────────── 工具栏二级菜单 ─────────────────────────────
+
+fn popup_column(anchor: Rect, item_w: i32, item_h: i32, count: i32, sw: i32, sh: i32, right_align: bool) -> ([Rect; 2], Rect) {
+    let pad = 6;
+    let w = item_w + pad * 2;
+    let h = count * item_h + (count - 1) * 2 + pad * 2;
+    let mut x = if right_align {
+        anchor.right() - w
+    } else {
+        anchor.x
+    };
+    x = x.clamp(8, (sw - w - 8).max(8));
+    let mut y = anchor.bottom() + 8;
+    if y + h > sh - 8 {
+        y = anchor.y - h - 8;
+    }
+    y = y.clamp(8, (sh - h - 8).max(8));
+    let panel = Rect::new(x, y, w, h);
+    let r0 = Rect::new(x + pad, y + pad, item_w, item_h);
+    let r1 = Rect::new(x + pad, y + pad + item_h + 2, item_w, item_h);
+    ([r0, r1], panel)
+}
+
+
+/// 截图工具栏末尾「更多」菜单几何：基于工具栏所在屏幕尺寸计算两个选项矩形与面板矩形。
+pub(crate) fn more_menu_geom(layout: &ToolbarLayout, sw: i32, sh: i32) -> ([Rect; 2], Rect) {
+    let anchor = if layout.valid && layout.items[17].w > 0 {
+        layout.items[17]
+    } else {
+        layout.bar
+    };
+    popup_column(anchor, 128, 32, 2, sw, sh, true)
+}
+
+/// 长截图按钮下拉菜单几何：竖向长截图 / 横向长截图。
+pub(crate) fn long_menu_geom(layout: &ToolbarLayout, sw: i32, sh: i32) -> ([Rect; 2], Rect) {
+    let anchor = if layout.valid && layout.items[9].w > 0 {
+        layout.items[9]
+    } else {
+        layout.bar
+    };
+    popup_column(anchor, 136, 32, 2, sw, sh, false)
+}
+
+pub(crate) fn draw_two_item_menu(
+    hdc: HDC,
+    geom: &([Rect; 2], Rect),
+    labels: [&str; 2],
+    accent: u32,
+    cursor: (i32, i32),
+) {
+    let (items, panel) = geom;
+    round_rect(hdc, panel.offset(0, 4), 10, Some(rgb(0x05070C)), None);
+    round_rect(hdc, *panel, 9, Some(rgb(0x141A26)), Some((rgb(0x2F3C54), 1)));
+    for (i, r) in items.iter().enumerate() {
+        let hov = r.contains(cursor.0, cursor.1);
+        let bg = if hov {
+            Some(crate::gdi::mix(rgb(0x141A26), accent, 0.30))
+        } else {
+            None
+        };
+        if let Some(c) = bg {
+            round_rect(hdc, *r, 6, Some(c), None);
+        }
+        let fg = if hov { rgb(0xFFFFFF) } else { rgb(0xD5DBE7) };
+        text_in_rect(hdc, *r, labels[i], 13, fg, 600, 1, 1, false);
+    }
+}
+

@@ -42,6 +42,12 @@ pub const FIND_FOCUS_RADIUS_STEP: i32 = 20;
 pub const FIND_EXPAND_RADIUS_MIN: i32 = 200;
 pub const FIND_EXPAND_RADIUS_MAX: i32 = 400;
 pub const FIND_EXPAND_RADIUS_STEP: i32 = 20;
+/// 寻找鼠标热键连按时间窗口（毫秒，步进 100，默认 1000）。
+/// 只有在窗口时间内连续按完指定次数才会触发寻找鼠标。
+pub const FIND_HOTKEY_WINDOW_MIN_MS: i32 = 300;
+pub const FIND_HOTKEY_WINDOW_MAX_MS: i32 = 3000;
+pub const FIND_HOTKEY_WINDOW_STEP_MS: i32 = 100;
+pub const FIND_HOTKEY_WINDOW_DEFAULT_MS: i32 = 1000;
 
 /// 点击特效样式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -206,14 +212,24 @@ pub struct MouseSettings {
     /// 扩散半径（像素，200–400，步进 20，默认 200）：出现时由该半径聚焦，消失时由聚焦半径扩散到该半径。
     #[serde(default = "default_find_expand_radius")]
     pub find_expand_radius: i32,
+    /// 热键触发寻找鼠标：快速连按触发热键（默认 Ctrl）两次或三次。
+    #[serde(default = "default_true")]
+    pub find_hotkey_enabled: bool,
+    /// 热键名称：ctrl / alt / shift。
+    #[serde(default = "default_find_hotkey_key")]
+    pub find_hotkey_key: String,
+    /// 热键连按次数：2（双击）或 3（三击）。
+    #[serde(default = "default_find_hotkey_clicks")]
+    pub find_hotkey_clicks: u8,
+    /// 热键连按时间窗口（毫秒，300–3000，步进 100，默认 1000）：
+    /// 仅在该时间内连续按完指定次数才触发寻找鼠标。
+    #[serde(default = "default_find_hotkey_window_ms")]
+    pub find_hotkey_window_ms: i32,
 
-    // ── 暂停与排除 ──
+    // ── 暂停 ──
     /// 前台为全屏应用 / 游戏时自动暂停拦截与特效。
     #[serde(default = "default_true")]
     pub pause_on_fullscreen: bool,
-    /// 需要暂停手势与特效的进程名列表（如 `game.exe`，不含路径）。
-    #[serde(default)]
-    pub exclude_apps: Vec<String>,
     /// 配置结构修订号：用于把旧版本默认值一次性迁移到新默认值。
     #[serde(default)]
     pub revision: u32,
@@ -301,6 +317,15 @@ fn default_find_ring_alpha() -> i32 {
 fn default_find_delay_ms() -> i32 {
     1000
 }
+fn default_find_hotkey_key() -> String {
+    "ctrl".into()
+}
+fn default_find_hotkey_clicks() -> u8 {
+    2
+}
+fn default_find_hotkey_window_ms() -> i32 {
+    FIND_HOTKEY_WINDOW_DEFAULT_MS
+}
 
 impl Default for MouseSettings {
     fn default() -> Self {
@@ -332,8 +357,11 @@ impl Default for MouseSettings {
             find_shake_distance: default_find_shake_distance(),
             find_focus_radius: default_find_focus_radius(),
             find_expand_radius: default_find_expand_radius(),
+            find_hotkey_enabled: true,
+            find_hotkey_key: default_find_hotkey_key(),
+            find_hotkey_clicks: default_find_hotkey_clicks(),
+            find_hotkey_window_ms: default_find_hotkey_window_ms(),
             pause_on_fullscreen: true,
-            exclude_apps: Vec::new(),
             revision: CONFIG_REVISION,
             theme_dark: default_theme_dark(),
             theme_accent: default_theme_accent(),
@@ -462,21 +490,20 @@ impl MouseSettings {
             FIND_EXPAND_RADIUS_MIN,
         )
         .clamp(FIND_EXPAND_RADIUS_MIN, FIND_EXPAND_RADIUS_MAX);
+        self.find_hotkey_key = match self.find_hotkey_key.trim().to_ascii_lowercase().as_str() {
+            "alt" => "alt".into(),
+            "shift" => "shift".into(),
+            "win" => "win".into(),
+            _ => "ctrl".into(),
+        };
+        self.find_hotkey_clicks = if self.find_hotkey_clicks >= 3 { 3 } else { 2 };
+        self.find_hotkey_window_ms = round_to_step(
+            self.find_hotkey_window_ms,
+            FIND_HOTKEY_WINDOW_STEP_MS,
+            FIND_HOTKEY_WINDOW_MIN_MS,
+        )
+        .clamp(FIND_HOTKEY_WINDOW_MIN_MS, FIND_HOTKEY_WINDOW_MAX_MS);
         self.theme_accent = normalize_hex(&self.theme_accent, &d.theme_accent);
-        let mut apps: Vec<String> = Vec::new();
-        for raw in self.exclude_apps {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if apps.len() >= 64 {
-                break;
-            }
-            if !apps.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
-                apps.push(trimmed.to_string());
-            }
-        }
-        self.exclude_apps = apps;
         self
     }
 
@@ -531,6 +558,19 @@ impl MouseSettings {
     pub fn find_expand_radius_px(&self) -> f32 {
         self.find_expand_radius
             .clamp(FIND_EXPAND_RADIUS_MIN, FIND_EXPAND_RADIUS_MAX) as f32
+    }
+
+    /// 寻找鼠标热键触发对应的虚拟键码；关闭时返回 0。
+    pub(crate) fn find_hotkey_vk(&self) -> u32 {
+        if !self.find_cursor_enabled || !self.find_hotkey_enabled {
+            return 0;
+        }
+        match self.find_hotkey_key.as_str() {
+            "alt" => 0x12,
+            "shift" => 0x10,
+            "win" => 0x5B,
+            _ => 0x11,
+        }
     }
 
     /// 点击特效按按键取色：左键 / 中键 / 右键，其余按键无独立颜色。
@@ -597,12 +637,6 @@ mod tests {
             ..MouseSettings::default()
         };
         s.trail_colors = vec!["#FF0000".into(), "00FF00".into(), "zzzzzz".into()];
-        s.exclude_apps = vec![
-            " chrome.exe ".into(),
-            "".into(),
-            "Chrome.exe".into(),
-            "game".into(),
-        ];
         s.fast_step = 99;
         s.find_mask_alpha = 500;
         s.highlighter_radius = 1;
@@ -614,6 +648,7 @@ mod tests {
         s.find_ring_alpha = 47;
         s.find_focus_radius = 999;
         s.find_expand_radius = 1;
+        s.find_hotkey_window_ms = 99_999;
         let restored = MouseSettings::from_value(&s.to_value());
         assert_eq!(restored.fast_step, FAST_STEP_MAX);
         assert_eq!(restored.find_mask_alpha, 95);
@@ -626,9 +661,9 @@ mod tests {
         assert_eq!(restored.find_ring_alpha, 50);
         assert_eq!(restored.find_focus_radius, FIND_FOCUS_RADIUS_MAX);
         assert_eq!(restored.find_expand_radius, FIND_EXPAND_RADIUS_MIN);
+        assert_eq!(restored.find_hotkey_window_ms, FIND_HOTKEY_WINDOW_MAX_MS);
         // 非法颜色回退到该位置的默认色。
         assert_eq!(restored.trail_colors, vec!["ff0000", "00ff00", "60a5fa"]);
-        assert_eq!(restored.exclude_apps, vec!["chrome.exe", "game"]);
         assert_eq!(restored.flags(), FLAG_BOTTOM_VOLUME);
     }
 

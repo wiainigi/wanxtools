@@ -34,27 +34,32 @@ impl SaveFormat {
     }
 }
 
-/// 取色颜色显示模式：HEX 或 RGB（在截图放大镜中按 Shift 切换并持久化）。
+/// 取色颜色显示模式：HEX / RGB / HSL（在截图放大镜中按 Shift 循环切换并持久化）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorMode {
     #[default]
     Hex,
     Rgb,
+    Hsl,
 }
 
 impl ColorMode {
+    pub const ALL: [Self; 3] = [Self::Hex, Self::Rgb, Self::Hsl];
+
     pub fn label(self) -> &'static str {
         match self {
             ColorMode::Hex => "HEX",
             ColorMode::Rgb => "RGB",
+            ColorMode::Hsl => "HSL",
         }
     }
 
     pub fn toggled(self) -> Self {
         match self {
             ColorMode::Hex => ColorMode::Rgb,
-            ColorMode::Rgb => ColorMode::Hex,
+            ColorMode::Rgb => ColorMode::Hsl,
+            ColorMode::Hsl => ColorMode::Hex,
         }
     }
 
@@ -66,8 +71,40 @@ impl ColorMode {
         match self {
             ColorMode::Hex => format!("#{r:02X}{g:02X}{b:02X}"),
             ColorMode::Rgb => format!("rgb({r}, {g}, {b})"),
+            ColorMode::Hsl => {
+                let (h, s, l) = rgb_to_hsl(r, g, b);
+                format!("hsl({h:.0}, {s:.0}%, {l:.0}%)")
+            }
         }
     }
+}
+
+/// 0..255 RGB 转 HSL：H 0..360、S/L 0..100。
+pub fn rgb_to_hsl(r: u32, g: u32, b: u32) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-6 {
+        return (0.0, 0.0, l * 100.0);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - rf).abs() < 1e-6 {
+        (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
+    } else if (max - gf).abs() < 1e-6 {
+        (bf - rf) / d + 2.0
+    } else {
+        (rf - gf) / d + 4.0
+    };
+    h *= 60.0;
+    (h, s * 100.0, l * 100.0)
 }
 
 /// 画质档位（GIF / 视频录制共用）。
@@ -299,6 +336,20 @@ impl ShotSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_mode_cycles_and_formats_hsl() {
+        let mut m = ColorMode::Hex;
+        m = m.toggled();
+        assert_eq!(m, ColorMode::Rgb);
+        m = m.toggled();
+        assert_eq!(m, ColorMode::Hsl);
+        assert_eq!(m.toggled(), ColorMode::Hex);
+        assert_eq!(ColorMode::Hsl.format(0xff0000), "hsl(0, 100%, 50%)");
+        assert_eq!(ColorMode::Hsl.format(0x00ff00), "hsl(120, 100%, 50%)");
+        assert_eq!(ColorMode::Hsl.format(0x0000ff), "hsl(240, 100%, 50%)");
+        assert_eq!(ColorMode::Hsl.format(0x808080), "hsl(0, 0%, 50%)");
+    }
 
     #[test]
     fn save_format_order_and_default_is_jpg() {

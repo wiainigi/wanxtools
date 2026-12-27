@@ -3,6 +3,7 @@
 //! 默认 `Alt + Space` 唤出居中无边框面板：大输入框 + 胶囊选项卡 + 结果列表。
 
 pub mod cache;
+pub mod calc;
 pub mod index;
 pub mod pinyin;
 pub mod settings;
@@ -18,7 +19,7 @@ pub use pinyin::{
 };
 pub use settings::{
     CustomCommand, HISTORY_MAX, LaunchHistoryEntry, LauncherSettings, LauncherTab, QuickLaunchItem,
-    default_placeholder,
+    USAGE_MAX, UsageStat, default_placeholder,
 };
 pub use view::{LauncherCommand, LauncherView, file_work_pending};
 

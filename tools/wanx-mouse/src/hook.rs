@@ -3,10 +3,13 @@
 //! 钩子线程（本线程消息循环收到 `WH_MOUSE_LL` 回调）只做轻量采集：
 //! - 移动 / 按键事件转发到叠加层共享队列（不吞掉事件）；
 //! - 边缘滚轮判定（含 Ctrl 快速档），命中后投递 `(动作, 步数, 步进, 坐标)` 给工作线程并吞掉该滚轮；
-//! - 前台为全屏应用 / 排除名单进程时暂停拦截与特效。
+//! - 前台为全屏应用时暂停拦截与特效。
 //! 工作线程负责 WMI 亮度 / Core Audio 音量调用、静音边界语义、HUD 推送与暂停状态轮询。
 
-use crate::{ClickButton, MouseSettings};
+use crate::{
+    ClickButton, FIND_HOTKEY_WINDOW_DEFAULT_MS, FIND_HOTKEY_WINDOW_MAX_MS,
+    FIND_HOTKEY_WINDOW_MIN_MS, MouseSettings,
+};
 
 #[cfg(target_os = "windows")]
 mod win {
@@ -18,26 +21,25 @@ mod win {
     use std::cell::RefCell;
     use std::ptr;
     use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU8, AtomicU32, Ordering};
+    use std::time::Instant;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
-    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowRect,
-        GetWindowThreadProcessId, HC_ACTION, IsWindowVisible, MSG, MSLLHOOKSTRUCT,
-        PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN,
-        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+        CallNextHookEx, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindowRect, HC_ACTION, IsWindowVisible, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+        PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     /// 叠加层需要的移动事件（轨迹 / 荧光笔 / 寻找鼠标）。
@@ -59,12 +61,63 @@ mod win {
     static LAST_ACTION: AtomicI8 = AtomicI8::new(-1);
     /// 钩子线程 id，用于投递 WM_QUIT。
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    /// 寻找鼠标热键虚拟键码（0 表示关闭）、连按次数与连按时间窗口（毫秒）。
+    static FIND_HOTKEY_VK: AtomicU32 = AtomicU32::new(0);
+    static FIND_HOTKEY_CLICKS: AtomicU8 = AtomicU8::new(2);
+    static FIND_HOTKEY_WINDOW_MS: AtomicU32 = AtomicU32::new(FIND_HOTKEY_WINDOW_DEFAULT_MS as u32);
 
     thread_local! {
         /// 低层钩子回调在当前（钩子）线程访问的叠加层句柄。
         static HOOK_OVERLAY: RefCell<Option<OverlayHandle>> = const { RefCell::new(None) };
         /// 低层钩子回调在当前线程读取的配置快照（仅滚轮事件时用于暂停判定）。
         static HOOK_CFG: RefCell<Option<Arc<Mutex<MouseSettings>>>> = const { RefCell::new(None) };
+        /// 热键连按检测状态（按键抬起时计数）。
+        static HOTKEY_TAP: RefCell<HotkeyTap> = const { RefCell::new(HotkeyTap {
+            down: false,
+            vk: 0,
+            taps: Vec::new(),
+        }) };
+    }
+
+    struct HotkeyTap {
+        down: bool,
+        vk: u32,
+        taps: Vec<Instant>,
+    }
+
+    /// 记录一次热键按下并判断在 `window_ms` 内是否已连按达到 `need` 次（滑动时间窗）。
+    fn register_hotkey_tap(taps: &mut Vec<Instant>, now: Instant, window_ms: u128, need: u8) -> bool {
+        taps.retain(|t| now.saturating_duration_since(*t).as_millis() <= window_ms);
+        taps.push(now);
+        if taps.len() >= need.max(2) as usize {
+            taps.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_find_hotkey(settings: &MouseSettings) {
+        FIND_HOTKEY_VK.store(settings.find_hotkey_vk(), Ordering::Relaxed);
+        FIND_HOTKEY_CLICKS.store(settings.find_hotkey_clicks.clamp(2, 3), Ordering::Relaxed);
+        FIND_HOTKEY_WINDOW_MS.store(
+            settings
+                .find_hotkey_window_ms
+                .clamp(FIND_HOTKEY_WINDOW_MIN_MS, FIND_HOTKEY_WINDOW_MAX_MS)
+                as u32,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// 左右修饰键统一为通用虚拟键，便于热键匹配。
+    fn normalize_vk(vk: u32) -> u32 {
+        match vk {
+            0xA0 | 0xA1 => 0x10, // Shift
+            0xA2 | 0xA3 => 0x11, // Ctrl
+            0xA4 | 0xA5 => 0x12, // Alt
+            0x5C => 0x5B,        // 右 Win
+            other => other,
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -93,6 +146,7 @@ mod win {
         FAST_STEP.store(settings.fast_step.max(1), Ordering::Relaxed);
         ACCUM.store(0, Ordering::Relaxed);
         LAST_ACTION.store(-1, Ordering::Relaxed);
+        sync_find_hotkey(&settings);
 
         let cfg = Arc::new(Mutex::new(settings.clone()));
 
@@ -163,6 +217,7 @@ mod win {
         FAST_STEP.store(settings.fast_step.max(1), Ordering::Relaxed);
         ACCUM.store(0, Ordering::Relaxed);
         LAST_ACTION.store(-1, Ordering::Relaxed);
+        sync_find_hotkey(&settings);
         if let Some(handle) = &service.overlay_handle {
             handle.update_settings(settings);
         }
@@ -235,11 +290,17 @@ mod win {
         if let Ok(mut guard) = TX.lock() {
             *guard = Some(cmd_tx);
         }
-        let hook = unsafe {
-            let hmod = GetModuleHandleW(ptr::null());
-            SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse), hmod, 0)
-        };
+        let hmod = unsafe { GetModuleHandleW(ptr::null()) };
+        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse), hmod, 0) };
+        // 键盘钩子用于寻找鼠标热键连按检测；安装失败不影响鼠标手势。
+        let key_hook =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), hmod, 0) };
         if hook.is_null() {
+            if !key_hook.is_null() {
+                unsafe {
+                    UnhookWindowsHookEx(key_hook);
+                }
+            }
             let code = unsafe { GetLastError() };
             if let Ok(mut guard) = TX.lock() {
                 *guard = None;
@@ -256,6 +317,9 @@ mod win {
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {}
             UnhookWindowsHookEx(hook);
+            if !key_hook.is_null() {
+                UnhookWindowsHookEx(key_hook);
+            }
         }
         HOOK_OVERLAY.with(|cell| *cell.borrow_mut() = None);
         HOOK_CFG.with(|cell| *cell.borrow_mut() = None);
@@ -272,6 +336,57 @@ mod win {
                 f(handle);
             }
         });
+    }
+
+    /// 低层键盘钩子：仅检测寻找鼠标热键的快速连按，不拦截任何按键。
+    unsafe extern "system" fn low_level_keyboard(
+        n_code: i32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if n_code == HC_ACTION as i32 {
+                let target = FIND_HOTKEY_VK.load(Ordering::Relaxed);
+                if target != 0 {
+                    let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
+                    let vk = normalize_vk(kb.vkCode);
+                    if vk == target {
+                        let msg = w_param as u32;
+                        let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                        let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                        if down || up {
+                            HOTKEY_TAP.with(|cell| {
+                                let mut st = cell.borrow_mut();
+                                if down {
+                                    // 忽略长按自动重复：只在真正按下（抬起后的首次按下）计数。
+                                    if st.down {
+                                        return;
+                                    }
+                                    st.down = true;
+                                    if st.vk != vk {
+                                        st.vk = vk;
+                                        st.taps.clear();
+                                    }
+                                    let now = Instant::now();
+                                    let window_ms =
+                                        FIND_HOTKEY_WINDOW_MS.load(Ordering::Relaxed) as u128;
+                                    let need = FIND_HOTKEY_CLICKS.load(Ordering::Relaxed).max(2);
+                                    if register_hotkey_tap(&mut st.taps, now, window_ms, need) {
+                                        let mut pt = POINT { x: 0, y: 0 };
+                                        if GetCursorPos(&mut pt) != 0 {
+                                            with_overlay(|ov| ov.shared().push_find(pt.x, pt.y));
+                                        }
+                                    }
+                                } else if up && st.down {
+                                    st.down = false;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            CallNextHookEx(ptr::null_mut(), n_code, w_param, l_param)
+        }
     }
 
     unsafe extern "system" fn low_level_mouse(
@@ -395,9 +510,9 @@ mod win {
         paused
     }
 
-    /// 前台为排除名单进程或全屏应用时返回 true（暂停拦截与特效）。
+    /// 前台为全屏应用时返回 true（暂停拦截与特效）。
     pub(crate) fn should_pause(settings: &MouseSettings) -> bool {
-        if !settings.pause_on_fullscreen && settings.exclude_apps.is_empty() {
+        if !settings.pause_on_fullscreen {
             return false;
         }
         unsafe {
@@ -405,54 +520,8 @@ mod win {
             if hwnd.is_null() {
                 return false;
             }
-            if !settings.exclude_apps.is_empty() {
-                if let Some((full, name, stem)) = foreground_process(hwnd)
-                    && settings
-                        .exclude_apps
-                        .iter()
-                        .any(|entry| app_matches(entry, &full, &name, &stem))
-                {
-                    return true;
-                }
-            }
-            settings.pause_on_fullscreen && is_fullscreen(hwnd)
+            is_fullscreen(hwnd)
         }
-    }
-
-    /// 取得进程完整路径（小写）、文件名（小写）与去扩展名的主名（小写）。
-    unsafe fn foreground_process(hwnd: HWND) -> Option<(String, String, String)> {
-        unsafe {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == 0 {
-                return None;
-            }
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return None;
-            }
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
-            CloseHandle(process);
-            if ok == 0 || len == 0 {
-                return None;
-            }
-            let full = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-            let name = full
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(full.as_str())
-                .to_string();
-            let stem = name.strip_suffix(".exe").unwrap_or(&name).to_string();
-            Some((full, name, stem))
-        }
-    }
-
-    /// 配置项与进程名 / 主名 / 完整路径任一等价即命中（不区分大小写）。
-    fn app_matches(entry: &str, full: &str, name: &str, stem: &str) -> bool {
-        let entry = entry.trim().to_ascii_lowercase();
-        !entry.is_empty() && (entry == full || entry == name || entry == stem)
     }
 
     /// 判断前台窗口是否覆盖其所在显示器的完整物理区域（排除桌面 / 任务栏外壳窗口）。
@@ -495,25 +564,43 @@ mod win {
         use super::*;
 
         #[test]
-        fn app_matches_name_stem_and_full_path() {
-            let full = r"c:\program files\chrome\chrome.exe";
-            let name = "chrome.exe";
-            let stem = "chrome";
-            assert!(app_matches("chrome.exe", full, name, stem));
-            assert!(app_matches("  Chrome ", full, name, stem));
-            assert!(app_matches(
-                r"C:\Program Files\Chrome\chrome.exe",
-                full,
-                name,
-                stem
+        fn hotkey_window_uses_sliding_span() {
+            let base = Instant::now();
+            // 三连按必须在同一 1000ms 窗口内：t=0、600、1200 不触发。
+            let mut taps = Vec::new();
+            assert!(!register_hotkey_tap(&mut taps, base, 1000, 3));
+            assert!(!register_hotkey_tap(
+                &mut taps,
+                base + Duration::from_millis(600),
+                1000,
+                3
             ));
-            assert!(!app_matches(
-                "chrome",
-                r"c:\x\notchrome.exe",
-                "notchrome.exe",
-                "notchrome"
+            assert!(!register_hotkey_tap(
+                &mut taps,
+                base + Duration::from_millis(1200),
+                1000,
+                3
             ));
-            assert!(!app_matches("", full, name, stem));
+            // 时间跨度超过 1000ms 后最早的敲击滑出窗口，因此 2300/2500 仍不足三次。
+            assert!(!register_hotkey_tap(
+                &mut taps,
+                base + Duration::from_millis(2300),
+                1000,
+                3
+            ));
+            assert!(!register_hotkey_tap(
+                &mut taps,
+                base + Duration::from_millis(2500),
+                1000,
+                3
+            ));
+            // 2300/2500/2700 三次落在同一 1000ms 窗口内触发。
+            assert!(register_hotkey_tap(
+                &mut taps,
+                base + Duration::from_millis(2700),
+                1000,
+                3
+            ));
         }
 
         #[test]

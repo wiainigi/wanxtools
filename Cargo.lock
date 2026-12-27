@@ -4930,13 +4930,26 @@ dependencies = [
  "serde",
  "serde_json",
  "unicode-segmentation",
+ "wanx-clipboard",
  "wanx-core",
+ "wanx-health",
  "wanx-hotkey",
+ "wanx-keymap",
  "wanx-launcher",
  "wanx-mouse",
  "wanx-shot",
  "wanx-stats",
  "wanx-ui",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "wanx-clipboard"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wanx-core",
  "windows-sys 0.61.2",
 ]
 
@@ -4950,10 +4963,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "wanx-health"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wanx-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "wanx-hotkey"
 version = "0.1.0"
 dependencies = [
  "wanx-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "wanx-keymap"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wanx-core",
+ "wanx-hotkey",
  "windows-sys 0.61.2",
 ]
 

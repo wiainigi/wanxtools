@@ -31,6 +31,22 @@ pub fn suppress_click_outside(ms: u64) {
     let _ = ms;
 }
 
+/// 被全局热键钩子吞掉的按键回调：参数为虚拟键码与是否按下。
+/// 供按键回显等旁路功能感知被热键抢占的按键（如默认启动器快捷键 Alt+Space）。
+pub fn set_key_observer(f: impl Fn(u32, bool) + Send + Sync + 'static) {
+    *KEY_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+static KEY_OBSERVER: Mutex<Option<Arc<dyn Fn(u32, bool) + Send + Sync>>> = Mutex::new(None);
+
+fn notify_key_observer(vk: u32, down: bool) {
+    if let Ok(guard) = KEY_OBSERVER.lock() {
+        if let Some(f) = guard.as_ref() {
+            f(vk, down);
+        }
+    }
+}
+
 /// 快捷键录制模式：开启后键盘钩子不拦截已注册热键，也不触发工具，让按键正常送达设置窗口。
 pub fn set_capture_mode(active: bool) {
     #[cfg(target_os = "windows")]
@@ -278,6 +294,8 @@ mod windows {
                                             shortcut: hotkey.canonical(),
                                         });
                                     }
+                                    // 通知旁路观察者（如按键回显）：该按键即将被吞掉，不调用链中其它钩子。
+                                    notify_key_observer(vk, true);
                                     // 拦截按键，避免 Alt+Space 弹出系统菜单或向输入框输入空格。
                                     return 1;
                                 }

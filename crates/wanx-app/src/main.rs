@@ -201,6 +201,30 @@ fn main() {
                 wanx_stats::StatsSettings::from_value(&config.tool(wanx_stats::TOOL_ID).settings);
             host::mount_stats(&windows, stats_settings);
         }
+        if config.is_enabled(wanx_health::TOOL_ID) {
+            let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+            let mut health_settings = wanx_health::HealthSettings::from_value(
+                &config.tool(wanx_health::TOOL_ID).settings,
+            );
+            health_settings.theme_dark = palette.bg < 0x800000;
+            health_settings.theme_accent = palette.accent;
+            host::mount_health(&windows, health_settings);
+        }
+        if config.is_enabled(wanx_keymap::TOOL_ID) {
+            let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+            let mut keymap_settings = wanx_keymap::KeymapSettings::from_value(
+                &config.tool(wanx_keymap::TOOL_ID).settings,
+            );
+            keymap_settings.theme_dark = palette.bg < 0x800000;
+            keymap_settings.theme_accent = palette.accent;
+            host::mount_keymap(&windows, keymap_settings);
+        }
+        if config.is_enabled(wanx_clipboard::TOOL_ID) {
+            let clipboard_settings = wanx_clipboard::ClipboardSettings::from_value(
+                &config.tool(wanx_clipboard::TOOL_ID).settings,
+            );
+            host::mount_clipboard(&windows, clipboard_settings);
+        }
         if config.is_enabled(wanx_shot::TOOL_ID) {
             let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
             let shot_settings =
@@ -257,16 +281,24 @@ fn main() {
                 // 空闲时跳过 GPUI 更新调度：仅在有事件、主题检查周期、待处理重绘、
                 // 后台文件搜索或图标更新时进入主线程更新，避免每 50ms 空转。
                 let theme_tick = ticks % 40 == 0;
+                let clipboard_settings_request = wanx_clipboard::take_open_settings_request();
                 let need_update = theme_tick
                     || !batch.is_empty()
                     || win_loop.repaint_pending()
                     || wanx_launcher::file_work_pending()
                     || wanx_launcher::icons_dirty_pending()
-                    || wanx_stats::changed_pending();
+                    || wanx_stats::changed_pending()
+                    || clipboard_settings_request;
                 if !need_update {
                     continue;
                 }
                 let _ = cx.update(|cx| {
+                    if clipboard_settings_request {
+                        host::hide_launcher(&win_loop);
+                        host::show_settings(&win_loop);
+                        host::open_clipboard_settings(&win_loop, cx);
+                        cx.activate(true);
+                    }
                     // 每约 2 秒检测一次系统深浅色切换，供「跟随系统」实时响应用户设置。
                     if theme_tick {
                         let light = win32::system_uses_light_theme();
@@ -285,6 +317,8 @@ fn main() {
                                     host::trigger_shot(&win_loop);
                                 } else if tool_id == wanx_shot::TRANSLATE_TOOL_ID {
                                     host::trigger_shot_translate(&win_loop);
+                                } else if tool_id == wanx_clipboard::TOOL_ID {
+                                    host::toggle_clipboard(&win_loop);
                                 }
                             }
                             HostEvent::ClickOutside => host::hide_launcher(&win_loop),
@@ -372,6 +406,15 @@ fn main() {
                             }
                             HostEvent::PersistShot { settings } => {
                                 host::persist_shot(&win_loop, cx, settings);
+                            }
+                            HostEvent::SyncHealth { settings } => {
+                                host::sync_health(&win_loop, settings);
+                            }
+                            HostEvent::SyncKeymap { settings } => {
+                                host::sync_keymap(&win_loop, settings);
+                            }
+                            HostEvent::SyncClipboard { settings } => {
+                                host::sync_clipboard(&win_loop, settings);
                             }
                         }
                     }

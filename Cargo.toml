@@ -9,6 +9,9 @@ members = [
     "tools/wanx-mouse",
     "tools/wanx-stats",
     "tools/wanx-shot",
+    "tools/wanx-keymap",
+    "tools/wanx-health",
+    "tools/wanx-clipboard",
 ]
 
 [workspace.package]
@@ -33,6 +36,9 @@ wanx-launcher = { path = "tools/wanx-launcher" }
 wanx-mouse = { path = "tools/wanx-mouse" }
 wanx-stats = { path = "tools/wanx-stats" }
 wanx-shot = { path = "tools/wanx-shot" }
+wanx-keymap = { path = "tools/wanx-keymap" }
+wanx-health = { path = "tools/wanx-health" }
+wanx-clipboard = { path = "tools/wanx-clipboard" }
 
 [profile.dev]
 debug = "line-tables-only"

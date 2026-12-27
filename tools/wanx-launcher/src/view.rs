@@ -214,6 +214,8 @@ pub struct LauncherView {
     quick_cols: usize,
     quick_scroll: ScrollHandle,
     search_scroll: ScrollHandle,
+    /// 即时计算结果 / 命令执行动态条目在 `items` 中的下标。
+    dynamic_indices: Vec<usize>,
 }
 
 impl LauncherView {
@@ -254,6 +256,7 @@ impl LauncherView {
                 quick_cols: 1,
                 quick_scroll: ScrollHandle::new(),
                 search_scroll: ScrollHandle::new(),
+                dynamic_indices: Vec::new(),
             };
             this.refresh("");
             this
@@ -342,10 +345,47 @@ impl LauncherView {
 
     fn rebuild_items(&mut self, query: &str) {
         self.items.clear();
+        self.dynamic_indices.clear();
         self.items.extend(self.base_items.iter().cloned());
         self.items.extend(self.file_items.iter().cloned());
         self.items
             .extend(history_items(&self.settings).into_iter().map(Arc::new));
+        // 即时计算与命令执行：仅在搜索 / 命令相关页签生效。
+        let trimmed = query.trim();
+        if !trimmed.is_empty()
+            && matches!(self.active_tab.as_str(), "search" | "all" | "commands")
+        {
+            if let Some(rest) = trimmed.strip_prefix('>').map(str::trim).filter(|s| !s.is_empty()) {
+                let item = Arc::new(LauncherItem {
+                    id: "dyn-command".into(),
+                    title: rest.to_string(),
+                    subtitle: "命令执行 · 回车运行".into(),
+                    keywords: "命令 执行 command".into(),
+                    tab: "all".into(),
+                    tag: "命令执行".into(),
+                    initials: String::new(),
+                    full_pinyin: Vec::new(),
+                    action: LauncherAction::RunCommand(rest.to_string()),
+                });
+                self.dynamic_indices.push(self.items.len());
+                self.items.push(item);
+            } else if let Some(v) = crate::calc::eval(trimmed) {
+                let result = crate::calc::format_result(v);
+                let item = Arc::new(LauncherItem {
+                    id: "dyn-calc".into(),
+                    title: result.clone(),
+                    subtitle: format!("{trimmed} = {result} · 回车复制结果"),
+                    keywords: "计算 结果".into(),
+                    tab: "all".into(),
+                    tag: "计算结果".into(),
+                    initials: String::new(),
+                    full_pinyin: Vec::new(),
+                    action: LauncherAction::CopyText(result),
+                });
+                self.dynamic_indices.push(self.items.len());
+                self.items.push(item);
+            }
+        }
         let quick_len = self.settings.quick_items.len();
         if quick_len == 0 {
             self.quick_active = 0;
@@ -361,7 +401,30 @@ impl LauncherView {
         } else {
             self.settings.max_results
         };
-        self.matches = filter_items(&self.items, query, &self.active_tab, limit, &self.settings);
+        let dyn_n = self.dynamic_indices.len();
+        let dyn_match: Vec<usize> = self
+            .dynamic_indices
+            .iter()
+            .copied()
+            .filter(|&i| i < self.items.len())
+            .collect();
+        let item_limit = limit.saturating_sub(dyn_match.len()).max(1);
+        let mut matches = filter_items(
+            &self.items,
+            query,
+            &self.active_tab,
+            item_limit,
+            &self.settings,
+        );
+        // 动态条目优先置顶，不参与关键词匹配过滤。
+        if !dyn_match.is_empty() {
+            matches.retain(|i| !dyn_match.contains(i));
+            for &i in dyn_match.iter().rev() {
+                matches.insert(0, i);
+            }
+        }
+        self.matches = matches;
+        let _ = dyn_n;
         if self.active >= self.matches.len() {
             self.active = 0;
         }
@@ -711,7 +774,56 @@ impl LauncherView {
             LauncherAction::Open(target) => {
                 self.spawn_launch(item.title.clone(), target.clone(), cx)
             }
+            LauncherAction::CopyText(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                self.notice = Some(format!("已复制：{text}"));
+                cx.notify();
+            }
+            LauncherAction::RunCommand(cmdline) => {
+                self.spawn_command(cmdline.clone(), cx);
+            }
         }
+    }
+
+    /// 在后台线程执行 `>` 前缀命令（无窗口），成功后隐藏启动器。
+    fn spawn_command(&mut self, cmdline: String, cx: &mut Context<Self>) {
+        let tx = self.tx.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
+                        std::process::Command::new(shell)
+                            .args(["/C", &cmdline])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|e| format!("命令执行失败：{e}"))
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = cmdline;
+                        Err("仅 Windows 支持命令执行".to_string())
+                    }
+                })
+                .await;
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(LauncherCommand::HideLauncher);
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(e);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// 启动快速启动宫格中第 `ix` 项。
@@ -1145,6 +1257,8 @@ impl Render for LauncherView {
             )
             .relative()
             .size_full()
+            .rounded(px(RADIUS))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -1478,7 +1592,9 @@ fn star_icon(filled: bool, p: Palette) -> impl IntoElement {
 fn item_icon(item: &LauncherItem) -> Option<String> {
     match &item.action {
         LauncherAction::Open(target) => icon_for_render(target),
-        LauncherAction::Builtin(_) => None,
+        LauncherAction::Builtin(_) | LauncherAction::CopyText(_) | LauncherAction::RunCommand(_) => {
+            None
+        }
     }
 }
 

@@ -509,6 +509,7 @@ fn thread_main(
                     muted,
                     monitor,
                 } => scene.push_osd(kind, value, muted, monitor, ts),
+                OverlayInput::Find { x, y } => scene.push_find(x, y, ts),
             }
             dirty = true;
         }

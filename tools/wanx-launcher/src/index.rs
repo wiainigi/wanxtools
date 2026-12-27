@@ -28,6 +28,10 @@ pub enum BuiltinCommand {
 pub enum LauncherAction {
     Builtin(BuiltinCommand),
     Open(String),
+    /// 复制纯文本结果（算式计算结果）。
+    CopyText(String),
+    /// 执行命令行（`>` 前缀触发，交给系统命令行解释器）。
+    RunCommand(String),
 }
 
 #[derive(Debug, Clone)]
@@ -967,6 +971,7 @@ pub fn filter_items(
     } else {
         Vec::new()
     };
+    let now = cache::now_secs();
     let mut scored: Vec<(i32, usize)> = Vec::with_capacity(limit.min(items.len()));
     for (ix, item) in items.iter().enumerate() {
         if !tab_allows(tab, item, &q, settings) {
@@ -1002,7 +1007,13 @@ pub fn filter_items(
                 }
             }
         } else {
-            score_item(item, &q)
+            let mut s = score_item(item, &q);
+            if s >= 0 {
+                if let LauncherAction::Open(target) = &item.action {
+                    s += usage_bonus(settings, target, now);
+                }
+            }
+            s
         };
         if score >= 0 {
             scored.push((score, ix));
@@ -1011,6 +1022,31 @@ pub fn filter_items(
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.truncate(limit);
     scored.into_iter().map(|(_, ix)| ix).collect()
+}
+
+/// 按使用频率与最近使用时间计算排序加权分（0..=160）。
+fn usage_bonus(settings: &LauncherSettings, target: &str, now: u64) -> i32 {
+    let Some(u) = settings
+        .usage
+        .iter()
+        .find(|u| u.target.eq_ignore_ascii_case(target))
+    else {
+        return 0;
+    };
+    let freq = ((u.count as f32).ln_1p() * 28.0).min(80.0).round() as i32;
+    let age = now.saturating_sub(u.last_used);
+    let recency = if age <= 3_600 {
+        80
+    } else if age <= 86_400 {
+        60
+    } else if age <= 7 * 86_400 {
+        40
+    } else if age <= 30 * 86_400 {
+        20
+    } else {
+        5
+    };
+    freq + recency
 }
 
 fn tab_allows(tab: &str, item: &LauncherItem, q: &str, settings: &LauncherSettings) -> bool {

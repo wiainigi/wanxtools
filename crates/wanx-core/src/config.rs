@@ -111,6 +111,9 @@ pub struct UiState {
     pub settings_menu: String,
     #[serde(default)]
     pub settings_tool: String,
+    /// 工具箱卡片顺序（工具 ID）；未列出的工具按注册表顺序追加在后。
+    #[serde(default)]
+    pub tool_order: Vec<String>,
 }
 
 /// 工具静态元信息，编译期注册；实际启用状态由 config.json 决定。
@@ -159,6 +162,36 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         default_shortcut: None,
         default_enabled: true,
         cache_dir: "wanx-stats",
+        hidden: false,
+    },
+    ToolMeta {
+        id: "health_tool",
+        name: "健康工作",
+        group: "工具设置",
+        description: "久坐提醒、连续使用提醒与护眼提醒，右下角温馨小卡片提示",
+        default_shortcut: None,
+        default_enabled: true,
+        cache_dir: "wanx-health",
+        hidden: false,
+    },
+    ToolMeta {
+        id: "key_mapping",
+        name: "键盘工具",
+        group: "工具设置",
+        description: "按键映射（单键 / 多键组合）与按键回显",
+        default_shortcut: None,
+        default_enabled: true,
+        cache_dir: "wanx-keymap",
+        hidden: false,
+    },
+    ToolMeta {
+        id: "clipboard_tool",
+        name: "剪贴板",
+        group: "工具设置",
+        description: "记录复制的文本、图片、视频地址与目录路径，支持分组、自定义短语与快捷面板",
+        default_shortcut: Some("alt-`"),
+        default_enabled: true,
+        cache_dir: "wanx-clipboard",
         hidden: false,
     },
     ToolMeta {
@@ -447,6 +480,43 @@ impl Config {
                 }
             }
         }
+        self.migrate_key_echo_settings();
+    }
+
+    /// 旧版按键回显配置保存在统计工具下；迁移到键盘工具（仅当键盘工具尚无回显配置时）。
+    fn migrate_key_echo_settings(&mut self) {
+        const KEYS: [&str; 4] = [
+            "key_echo_enabled",
+            "key_echo_pos",
+            "key_echo_duration_ms",
+            "key_echo_size_px",
+        ];
+        let Some(stats) = self
+            .tools
+            .get("stats_tool")
+            .and_then(|t| t.settings.as_object())
+            .cloned()
+        else {
+            return;
+        };
+        if !KEYS.iter().any(|k| stats.contains_key(*k)) {
+            return;
+        }
+        let Some(km) = self
+            .tools
+            .get_mut("key_mapping")
+            .and_then(|t| t.settings.as_object_mut())
+        else {
+            return;
+        };
+        if km.contains_key("key_echo_enabled") {
+            return;
+        }
+        for k in KEYS {
+            if let Some(v) = stats.get(k) {
+                km.insert(k.to_string(), v.clone());
+            }
+        }
     }
 
     pub fn tool(&self, id: &str) -> ToolConfig {
@@ -478,11 +548,32 @@ impl Config {
         out
     }
 
-    /// 已启用工具的静态元信息，供左侧「工具设置」分组渲染。
+    /// 工具箱中可见的全部工具（按用户拖动排序后的顺序）。
+    pub fn ordered_tools(&self) -> Vec<&'static ToolMeta> {
+        let mut out: Vec<&'static ToolMeta> = Vec::new();
+        for id in &self.ui.tool_order {
+            if let Some(meta) = TOOL_REGISTRY
+                .iter()
+                .find(|meta| !meta.hidden && meta.id == id.as_str())
+            {
+                if !out.iter().any(|m| m.id == meta.id) {
+                    out.push(meta);
+                }
+            }
+        }
+        for meta in TOOL_REGISTRY.iter().filter(|meta| !meta.hidden) {
+            if !out.iter().any(|m| m.id == meta.id) {
+                out.push(meta);
+            }
+        }
+        out
+    }
+
+    /// 已启用工具的静态元信息，供左侧「工具设置」分组渲染（与工具箱顺序一致）。
     pub fn enabled_tools(&self) -> Vec<&'static ToolMeta> {
-        TOOL_REGISTRY
-            .iter()
-            .filter(|meta| !meta.hidden && self.is_enabled(meta.id))
+        self.ordered_tools()
+            .into_iter()
+            .filter(|meta| self.is_enabled(meta.id))
             .collect()
     }
 }

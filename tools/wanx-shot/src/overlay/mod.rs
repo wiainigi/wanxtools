@@ -50,13 +50,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer,
     LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
     SetForegroundWindow, SetLayeredWindowAttributes, SetPropW, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
     WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_PAINT, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -99,6 +99,8 @@ const WM_APP_CANCEL_REC: u32 = WM_APP + 0x320;
 const WM_APP_OCR_DONE: u32 = WM_APP + 0x322;
 /// 后台贴图翻译完成：`wparam` = 钉图窗口句柄，`lparam` = `Box<PinTranslateDone>`。
 const WM_APP_PIN_TRANSLATE_DONE: u32 = WM_APP + 0x323;
+/// 截图工具栏 OCR 完成：`lparam` = `Box<Result<OcrDoc, String>>`。
+const WM_APP_SHOT_OCR_DONE: u32 = WM_APP + 0x324;
 
 const T_LONG_POLL: usize = 1;
 /// 长截图滚动检测间隔（毫秒）：约 100Hz，配合低层滚轮钩子逐格转发，避免漏帧。
@@ -128,6 +130,7 @@ pub(crate) enum TbAction {
     Download,
     Close,
     Confirm,
+    More,
 }
 
 /// 工具栏按钮顺序、图标与提示文本（17 个，全部图标）。
@@ -153,17 +156,20 @@ pub(crate) const TOOLBAR_ACTIONS: &[(TbAction, Icon, &str)] = &[
     (TbAction::Download, Icon::Download, "保存"),
     (TbAction::Close, Icon::Close, "关闭"),
     (TbAction::Confirm, Icon::Confirm, "确定"),
+    (TbAction::More, Icon::More, "更多"),
 ];
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ToolbarLayout {
     pub bar: Rect,
-    pub items: [Rect; 17],
+    pub items: [Rect; 18],
     pub valid: bool,
 }
 
-/// 普通模式工具栏显示全部 17 个动作。
-pub(crate) const TB_ALL: [usize; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+/// 普通模式工具栏显示全部 18 个动作（末尾为「更多」二级扩展菜单）。
+pub(crate) const TB_ALL: [usize; 18] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+];
 /// 截图翻译模式工具栏仅显示：保存、取消（关闭）、确定。
 pub(crate) const TB_TRANSLATE: [usize; 3] = [14, 15, 16];
 
@@ -205,6 +211,8 @@ pub(crate) enum Dialog {
     Gif(GifDialog),
     Video(VideoDialog),
     Qr { text: Option<String>, copied: bool },
+    /// 截图工具栏 OCR 结果：`text` 为 `None` 表示正在识别。
+    Ocr { text: Option<String>, copied: bool },
     Message { title: String, text: String },
 }
 
@@ -258,6 +266,8 @@ impl Dialog {
 pub(crate) struct LongState {
     /// 屏幕坐标下的抓取区域 (x, y, w, h)。
     pub region: (i32, i32, i32, i32),
+    /// 横向长截图：沿水平方向检测滚动并拼接右侧新增列；false 为竖向拼接底部新增行。
+    pub horizontal: bool,
     /// 最近一次抓取的整帧（长截图模式叠层内显示实时滚动画面）。
     pub last_frame: ImageBuf,
     /// 已拼接的长图。
@@ -500,6 +510,10 @@ pub(crate) struct Session {
     pub surrogate: Option<u16>,
     /// 截图翻译模式：工具栏仅显示 保存 / 取消 / 确定，确定后贴图并原位显示译文。
     pub translate: bool,
+    /// 长截图按钮下拉菜单是否展开（竖向 / 横向长截图）。
+    pub long_menu: bool,
+    /// 工具栏末尾「更多」二级扩展菜单（OCR / 翻译）是否展开。
+    pub more_menu: bool,
 }
 
 impl Session {
@@ -762,9 +776,21 @@ impl Session {
                         ObjDrag::Creating { index } => {
                             if let Some(obj) = edit.objects.get_mut(index) {
                                 match &mut obj.kind {
-                                    AnnoKind::Rect { p1, .. }
-                                    | AnnoKind::Ellipse { p1, .. }
-                                    | AnnoKind::Line { p1, .. }
+                                    AnnoKind::Rect { p0, p1 }
+                                    | AnnoKind::Ellipse { p0, p1 } => {
+                                        let mut nx = ix;
+                                        let mut ny = iy;
+                                        if shift_down() {
+                                            let (dx, dy) = (ix - p0.0, iy - p0.1);
+                                            let size = dx.abs().max(dy.abs());
+                                            nx = p0.0
+                                                + if dx < 0 { -size } else { size };
+                                            ny = p0.1
+                                                + if dy < 0 { -size } else { size };
+                                        }
+                                        *p1 = (nx, ny);
+                                    }
+                                    AnnoKind::Line { p1, .. }
                                     | AnnoKind::Arrow { p1, .. } => {
                                         *p1 = (ix, iy);
                                     }
@@ -939,6 +965,37 @@ impl Session {
                 }
             }
             return None;
+        }
+        // 长截图 / 更多二级菜单展开时优先处理菜单项
+        if matches!(&self.mode, Mode::Editing(e) if e.long.is_none()) {
+            if self.long_menu {
+                let (items, _) =
+                    paint::long_menu_geom(&self.toolbar, self.screen.w, self.screen.h);
+                if items[0].contains(x, y) {
+                    self.long_menu = false;
+                    self.start_long_shot(false);
+                    return None;
+                }
+                if items[1].contains(x, y) {
+                    self.long_menu = false;
+                    self.start_long_shot(true);
+                    return None;
+                }
+                self.long_menu = false;
+            }
+            if self.more_menu {
+                let (items, _) =
+                    paint::more_menu_geom(&self.toolbar, self.screen.w, self.screen.h);
+                if items[0].contains(x, y) {
+                    self.more_menu = false;
+                    return Some(Action::Ocr);
+                }
+                if items[1].contains(x, y) {
+                    self.more_menu = false;
+                    return Some(Action::Translate);
+                }
+                self.more_menu = false;
+            }
         }
         // 工具栏 / 绘制设置栏（在进入编辑分支的可变借用前处理，避免借用冲突）
         if matches!(&self.mode, Mode::Editing(e) if e.long.is_none()) {
@@ -1431,7 +1488,7 @@ impl Session {
                     return match self.dialog.as_ref()? {
                         Dialog::Gif(_) => Some(Action::StartGif),
                         Dialog::Video(_) => Some(Action::StartVideo),
-                        Dialog::Qr { .. } => {
+                        Dialog::Qr { .. } | Dialog::Ocr { .. } => {
                             self.dialog = None;
                             self.dialog_bg = None;
                             None
@@ -1721,6 +1778,16 @@ impl Session {
                 }
                 None
             }
+            (Dialog::Ocr { text, .. }, DlgHit::CopyText) => {
+                if let Some(t) = text {
+                    copy_text_to_clipboard(t);
+                    self.dialog = Some(Dialog::Ocr {
+                        text: Some(t.clone()),
+                        copied: true,
+                    });
+                }
+                None
+            }
             _ => {
                 if let Some(next) = dialog.button_hit(hit) {
                     self.dialog = Some(next);
@@ -1753,39 +1820,13 @@ impl Session {
                 None
             }
             TbAction::LongShot => {
-                if let Some(session_accent) = Some(self.accent) {
-                    let _ = session_accent;
-                }
-                let Mode::Editing(edit) = &mut self.mode else {
-                    return None;
-                };
-                if edit.long.is_some() {
-                    return None;
-                }
-                let sel = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
-                let vis = sel.intersect(&Rect::new(0, 0, self.screen.w, self.screen.h));
-                if vis.w < 4 || vis.h < 4 {
-                    return None;
-                }
-                let sx = self.screen.x + vis.x;
-                let sy = self.screen.y + vis.y;
-                // 初始帧取自选区纯净截图（不含选区边框/标注），避免边框像素干扰滚动位移匹配
-                let frame =
-                    edit.base
-                        .crop(vis.x - edit.origin.0, vis.y - edit.origin.1, vis.w, vis.h);
-                edit.long = Some(LongState {
-                    region: (sx, sy, vis.w, vis.h),
-                    last_frame: frame.clone(),
-                    stitched: frame,
-                    baselined: false,
-                });
-                edit.selected = None;
-                edit.tool = Tool::Pointer;
-                edit.text_edit = None;
-                edit.drag = None;
-                edit.frame_resize = None;
-                edit.frame_move = None;
-                edit.movable = false;
+                self.long_menu = !self.long_menu;
+                self.more_menu = false;
+                None
+            }
+            TbAction::More => {
+                self.more_menu = !self.more_menu;
+                self.long_menu = false;
                 None
             }
             TbAction::Pin => Some(Action::Pin),
@@ -1813,6 +1854,45 @@ impl Session {
             TbAction::Close => Some(Action::Close),
             TbAction::Confirm => Some(Action::Confirm),
         }
+    }
+}
+
+impl Session {
+    /// 进入长截图模式：根据方向截取选区作为基准帧并初始化长截图状态。
+    fn start_long_shot(&mut self, horizontal: bool) {
+        self.long_menu = false;
+        self.more_menu = false;
+        let Mode::Editing(edit) = &mut self.mode else {
+            return;
+        };
+        if edit.long.is_some() {
+            return;
+        }
+        let sel = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
+        let vis = sel.intersect(&Rect::new(0, 0, self.screen.w, self.screen.h));
+        if vis.w < 4 || vis.h < 4 {
+            return;
+        }
+        let sx = self.screen.x + vis.x;
+        let sy = self.screen.y + vis.y;
+        // 初始帧取自选区纯净截图（不含选区边框/标注），避免边框像素干扰滚动位移匹配
+        let frame = edit
+            .base
+            .crop(vis.x - edit.origin.0, vis.y - edit.origin.1, vis.w, vis.h);
+        edit.long = Some(LongState {
+            region: (sx, sy, vis.w, vis.h),
+            horizontal,
+            last_frame: frame.clone(),
+            stitched: frame,
+            baselined: false,
+        });
+        edit.selected = None;
+        edit.tool = Tool::Pointer;
+        edit.text_edit = None;
+        edit.drag = None;
+        edit.frame_resize = None;
+        edit.frame_move = None;
+        edit.movable = false;
     }
 }
 
@@ -1863,6 +1943,8 @@ pub(crate) enum Action {
     Pin,
     Download,
     Qr,
+    Ocr,
+    Translate,
     ToggleColorMode,
     CopyColor,
     SetDrawStyle {
@@ -1875,6 +1957,11 @@ pub(crate) enum Action {
 }
 
 // ───────────────────────────── 刷新 / 光标 ─────────────────────────────
+
+/// 当前是否按住 Shift（左右任一）。
+fn shift_down() -> bool {
+    unsafe { (GetKeyState(0x10) as u16 & 0x8000) != 0 }
+}
 
 pub(crate) fn invalidate(hwnd: HWND) {
     if !hwnd.is_null() {
@@ -2298,6 +2385,8 @@ fn set_ime_caret(hwnd: HWND, client_x: i32, client_y: i32, screen_x: i32, screen
 
 /// 长截图模式下，覆盖层透明区域内的向下滚轮按格排队、逐格转发，避免快速滚动跳帧漏截。
 static LONG_WHEEL_QUEUE: AtomicI32 = AtomicI32::new(0);
+/// 当前长截图是否为横向模式（钩子线程读取）。
+static LONG_HORIZONTAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_HOOK_L: AtomicI32 = AtomicI32::new(0);
 static LONG_HOOK_T: AtomicI32 = AtomicI32::new(0);
 static LONG_HOOK_R: AtomicI32 = AtomicI32::new(0);
@@ -2313,17 +2402,28 @@ fn enqueue_long_wheel(notches: i32) {
 }
 
 unsafe extern "system" fn long_mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && wp as u32 == WM_MOUSEWHEEL {
-        let info = unsafe { &*(lp as *const MSLLHOOKSTRUCT) };
-        if info.pt.x >= LONG_HOOK_L.load(Ordering::Relaxed)
-            && info.pt.x < LONG_HOOK_R.load(Ordering::Relaxed)
-            && info.pt.y >= LONG_HOOK_T.load(Ordering::Relaxed)
-            && info.pt.y < LONG_HOOK_B.load(Ordering::Relaxed)
-        {
-            let delta = (((info.mouseData >> 16) & 0xffff) as i16) as i32;
-            if delta < 0 {
-                enqueue_long_wheel(((-delta) / 120).clamp(1, 8));
-                return 1;
+    if code >= 0 {
+        let msg = wp as u32;
+        if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+            let info = unsafe { &*(lp as *const MSLLHOOKSTRUCT) };
+            if info.pt.x >= LONG_HOOK_L.load(Ordering::Relaxed)
+                && info.pt.x < LONG_HOOK_R.load(Ordering::Relaxed)
+                && info.pt.y >= LONG_HOOK_T.load(Ordering::Relaxed)
+                && info.pt.y < LONG_HOOK_B.load(Ordering::Relaxed)
+            {
+                let delta = (((info.mouseData >> 16) & 0xffff) as i16) as i32;
+                let horizontal = LONG_HORIZONTAL.load(Ordering::Relaxed);
+                let want = if horizontal {
+                    // 横向模式：向下滚轮或向右倾斜滚轮都驱动横向拼接
+                    (msg == WM_MOUSEWHEEL && delta < 0)
+                        || (msg == WM_MOUSEHWHEEL && delta > 0)
+                } else {
+                    msg == WM_MOUSEWHEEL && delta < 0
+                };
+                if want {
+                    enqueue_long_wheel(((delta.abs()) / 120).clamp(1, 8));
+                    return 1;
+                }
             }
         }
     }
@@ -2336,6 +2436,17 @@ fn forward_wheel(sx: i32, sy: i32, delta: i32) {
         let lp = (((sy & 0xffff) as usize) << 16) | ((sx & 0xffff) as usize);
         unsafe {
             PostMessageW(target, WM_MOUSEWHEEL, wp, lp as isize);
+        }
+    }
+}
+
+/// 向目标窗口转发横向滚轮（正向为向右滚动）。
+fn forward_hwheel(sx: i32, sy: i32, delta: i32) {
+    if let Some(target) = find_target_at(sx, sy) {
+        let wp = ((delta as i32 & 0xffff) as usize) << 16;
+        let lp = (((sy & 0xffff) as usize) << 16) | ((sx & 0xffff) as usize);
+        unsafe {
+            PostMessageW(target, WM_MOUSEHWHEEL, wp, lp as isize);
         }
     }
 }
@@ -2380,6 +2491,14 @@ enum PinCmd {
     Toolbar,
     Border,
     Topmost,
+    Penetrate,
+    FlipH,
+    FlipV,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    ResetFlip,
+    ResetRotate,
     Close,
 }
 
@@ -2398,6 +2517,10 @@ struct PinMenuState {
     topmost_on: bool,
     ocr_on: bool,
     translate_on: bool,
+    penetrate_on: bool,
+    flip_h_on: bool,
+    flip_v_on: bool,
+    rotation: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -2469,9 +2592,137 @@ struct Pin {
     backup_stem: Option<String>,
     /// 绘图撤销 / 重做历史（截图转贴图时接手原会话历史；贴图关闭后清除并释放）。
     history: EditHistory,
+    /// 鼠标穿透：开启后点击/滚轮穿透贴图落到下层窗口（右键菜单可从贴图工具栏打开关闭）。
+    penetrate: bool,
+    /// 水平翻转 / 垂直翻转 / 顺时针旋转（0/90/180/270）。
+    flip_h: bool,
+    flip_v: bool,
+    rotation: u16,
+    /// 旋转/翻转后的离屏像素缓存（与 comp/image 同分辨率，方向按变换结果）。
+    xf: Option<Dib>,
 }
 
 impl Pin {
+    fn has_transform(&self) -> bool {
+        self.flip_h || self.flip_v || self.rotation % 360 != 0
+    }
+
+    /// 变换后的图像像素尺寸（未缩放）。
+    fn transformed_dims(&self, w: i32, h: i32) -> (i32, i32) {
+        if self.rotation % 180 == 90 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// 原图像素坐标 → 变换后显示像素坐标（未缩放）。
+    fn map_img_to_disp(&self, x: i32, y: i32) -> (i32, i32) {
+        let (w, h) = (self.image.w, self.image.h);
+        let bx = if self.flip_h { w - 1 - x } else { x };
+        let by = if self.flip_v { h - 1 - y } else { y };
+        match self.rotation % 360 {
+            90 => (h - 1 - by, bx),
+            180 => (w - 1 - bx, h - 1 - by),
+            270 => (by, w - 1 - bx),
+            _ => (bx, by),
+        }
+    }
+
+    /// 变换后显示像素坐标（未缩放）→ 原图像素坐标。
+    fn map_disp_to_img(&self, dx: i32, dy: i32) -> (i32, i32) {
+        let (w, h) = (self.image.w, self.image.h);
+        let (bx, by) = match self.rotation % 360 {
+            90 => (dy, h - 1 - dx),
+            180 => (w - 1 - dx, h - 1 - dy),
+            270 => (w - 1 - dy, dx),
+            _ => (dx, dy),
+        };
+        let x = if self.flip_h { w - 1 - bx } else { bx };
+        let y = if self.flip_v { h - 1 - by } else { by };
+        (x, y)
+    }
+
+    fn map_img_rect_to_disp(&self, r: Rect) -> Rect {
+        let pts = [
+            self.map_img_to_disp(r.x, r.y),
+            self.map_img_to_disp(r.right(), r.y),
+            self.map_img_to_disp(r.right(), r.bottom()),
+            self.map_img_to_disp(r.x, r.bottom()),
+        ];
+        let x0 = pts.iter().map(|p| p.0).min().unwrap_or(0);
+        let x1 = pts.iter().map(|p| p.0).max().unwrap_or(x0);
+        let y0 = pts.iter().map(|p| p.1).min().unwrap_or(0);
+        let y1 = pts.iter().map(|p| p.1).max().unwrap_or(y0);
+        Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+    }
+
+    /// 窗口内局部像素（以缩放后的显示图左上角为原点）→ 原图像素坐标。
+    fn disp_px_to_img(&self, px_in_img: f32, py_in_img: f32) -> (i32, i32) {
+        let sc = self.scale.max(0.01);
+        let dx = (px_in_img / sc).floor() as i32;
+        let dy = (py_in_img / sc).floor() as i32;
+        let (w, h) = self.transformed_dims(self.image.w, self.image.h);
+        self.map_disp_to_img(dx.clamp(0, w - 1), dy.clamp(0, h - 1))
+    }
+
+    /// 构建/复用旋转翻转后的离屏像素缓存。
+    fn ensure_xf(&mut self) {
+        self.ensure_comp();
+        if !self.has_transform() {
+            self.xf = None;
+            return;
+        }
+        let (w, h) = (self.image.w, self.image.h);
+        let (dw, dh) = self.transformed_dims(w, h);
+        if let Some(d) = &self.xf {
+            if d.w == dw && d.h == dh {
+                return;
+            }
+        }
+        let Some(mut out) = Dib::new_uninit(dw, dh) else {
+            return;
+        };
+        {
+            let src: &[u32] = match &self.comp {
+                Some(c) if c.w == w && c.h == h => c.px(),
+                _ => &self.image.px,
+            };
+            let dst = out.px_mut();
+            for dy in 0..dh {
+                for dx in 0..dw {
+                    let (bx, by) = match self.rotation % 360 {
+                        90 => (dy, h - 1 - dx),
+                        180 => (w - 1 - dx, h - 1 - dy),
+                        270 => (w - 1 - dy, dx),
+                        _ => (dx, dy),
+                    };
+                    let sx = if self.flip_h { w - 1 - bx } else { bx };
+                    let sy = if self.flip_v { h - 1 - by } else { by };
+                    let sx = sx.clamp(0, w - 1) as usize;
+                    let sy = sy.clamp(0, h - 1) as usize;
+                    dst[(dy * dw + dx) as usize] = src[sy * w as usize + sx];
+                }
+            }
+        }
+        self.xf = Some(out);
+    }
+
+    /// 当前可见图像（含标注与旋转/翻转效果），用于保存与复制。
+    fn render_image(&mut self) -> ImageBuf {
+        self.ensure_xf();
+        if self.has_transform() {
+            if let Some(x) = &self.xf {
+                return x.to_image();
+            }
+        }
+        self.ensure_comp();
+        match &self.comp {
+            Some(c) => c.to_image(),
+            None => (*self.image).clone(),
+        }
+    }
+
     fn snapshot(&self) -> EditSnapshot {
         EditSnapshot {
             objects: self.objects.clone(),
@@ -2509,6 +2760,7 @@ impl Pin {
                 }
             }
             self.comp_dirty = false;
+            self.xf = None;
         }
     }
 
@@ -2518,25 +2770,17 @@ impl Pin {
         format: SaveFormat,
         quality: u32,
     ) -> Result<(), String> {
-        self.ensure_comp();
-        if let Some(c) = &self.comp {
-            let img = c.to_image();
-            img.save_image(path, format, quality)
-        } else {
-            self.image.save_image(path, format, quality)
-        }
+        let img = self.render_image();
+        img.save_image(path, format, quality)
     }
 
     fn copy_current_to_clipboard(&mut self) -> Option<(i32, i32)> {
-        self.ensure_comp();
-        let ok = match &self.comp {
-            Some(c) => {
-                let img = c.to_image();
-                img.copy_to_clipboard()
-            }
-            None => self.image.copy_to_clipboard(),
-        };
-        ok.then(|| (self.image.w, self.image.h))
+        let img = self.render_image();
+        if img.copy_to_clipboard() {
+            Some((img.w, img.h))
+        } else {
+            None
+        }
     }
 
     fn qr_current(&mut self) -> Option<String> {
@@ -3149,7 +3393,7 @@ fn paint_translated_blocks(
 
 /// 在原文字位置绘制译文（排版在 OCR 完成后已按原文位置优化）。
 fn paint_pin_translation(hdc: *mut c_void, pin: &Pin, g: &PinGeom) {
-    if !pin.show_translate {
+    if !pin.show_translate || pin.has_transform() {
         return;
     }
     let Some(blocks) = pin.translated.as_ref() else {
@@ -3551,13 +3795,14 @@ fn paint_ocr_selection(buf: &mut Dib, pin: &Pin, g: &PinGeom) {
             if hi <= lo {
                 continue;
             }
-            let wx = g.img_x + (word.x as f32 * sc).round() as i32;
-            let wy = g.img_y + (word.y as f32 * sc).round() as i32;
-            let ww = ((word.w as f32) * sc).round().max(1.0) as i32;
-            let wh = ((word.h as f32) * sc).round().max(1.0) as i32;
-            let hx0 = wx + ((lo as f32 / n as f32) * ww as f32).round() as i32;
-            let hx1 = wx + ((hi as f32 / n as f32) * ww as f32).round() as i32;
-            let r = Rect::new(hx0, wy, (hx1 - hx0).max(1), wh).intersect(&clip);
+            let ix = word.x + ((lo as f32 / n as f32) * word.w as f32).round() as i32;
+            let iw = (((hi - lo) as f32 / n as f32) * word.w as f32).round().max(1.0) as i32;
+            let d = pin.map_img_rect_to_disp(Rect::new(ix, word.y, iw, word.h.max(1)));
+            let hx0 = g.img_x + (d.x as f32 * sc).round() as i32;
+            let hy0 = g.img_y + (d.y as f32 * sc).round() as i32;
+            let hw = (d.w as f32 * sc).round().max(1.0) as i32;
+            let hh = (d.h as f32 * sc).round().max(1.0) as i32;
+            let r = Rect::new(hx0, hy0, hw, hh).intersect(&clip);
             if r.w > 0 && r.h > 0 {
                 crate::gdi::blend_rect(px, w, h, r, pin.accent, 0.38);
             }
@@ -3575,8 +3820,9 @@ struct PinGeom {
 }
 
 fn pin_disp(pin: &Pin) -> (i32, i32) {
-    let dw = ((pin.image.w as f32) * pin.scale).round().max(8.0) as i32;
-    let dh = ((pin.image.h as f32) * pin.scale).round().max(8.0) as i32;
+    let (iw, ih) = pin.transformed_dims(pin.image.w, pin.image.h);
+    let dw = ((iw as f32) * pin.scale).round().max(8.0) as i32;
+    let dh = ((ih as f32) * pin.scale).round().max(8.0) as i32;
     (dw, dh)
 }
 
@@ -3659,6 +3905,30 @@ fn pin_toolbar_sync_window(pin: &Pin, g: &PinGeom) {
     }
 }
 
+/// 切换鼠标穿透：设置 WS_EX_TRANSPARENT 让点击/滚轮落到下层窗口。
+fn pin_apply_penetrate(pin: &Pin) {
+    unsafe {
+        let ex = GetWindowLongPtrW(pin.hwnd, GWL_EXSTYLE);
+        let next = if pin.penetrate {
+            ex | (WS_EX_TRANSPARENT as isize)
+        } else {
+            ex & !(WS_EX_TRANSPARENT as isize)
+        };
+        if next != ex {
+            SetWindowLongPtrW(pin.hwnd, GWL_EXSTYLE, next);
+            SetWindowPos(
+                pin.hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 /// 切换置顶状态时才调整 Z 序。
 fn pin_apply_zorder(pin: &Pin) {
     let g = pin_geometry(pin);
@@ -3686,7 +3956,11 @@ fn pin_toolbar_actions() -> Vec<(TbAction, Icon, &'static str)> {
         .filter(|(a, _, _)| {
             !matches!(
                 a,
-                TbAction::Pin | TbAction::Gif | TbAction::Video | TbAction::LongShot
+                TbAction::Pin
+                    | TbAction::Gif
+                    | TbAction::Video
+                    | TbAction::LongShot
+                    | TbAction::More
             )
         })
         .copied()
@@ -3713,6 +3987,14 @@ fn pin_cmd_meta(cmd: PinCmd, m: &PinMenuState) -> (&'static str, &'static str, O
         PinCmd::Toolbar => ("工具栏", "Space", Some(m.toolbar_on)),
         PinCmd::Border => ("边框", "", Some(m.border_on)),
         PinCmd::Topmost => ("置顶显示", "", Some(m.topmost_on)),
+        PinCmd::Penetrate => ("鼠标穿透", "", Some(m.penetrate_on)),
+        PinCmd::FlipH => ("水平翻转", "", Some(m.flip_h_on)),
+        PinCmd::FlipV => ("垂直翻转", "", Some(m.flip_v_on)),
+        PinCmd::Rotate90 => ("旋转 90°", "", Some(m.rotation == 90)),
+        PinCmd::Rotate180 => ("旋转 180°", "", Some(m.rotation == 180)),
+        PinCmd::Rotate270 => ("旋转 270°", "", Some(m.rotation == 270)),
+        PinCmd::ResetFlip => ("重置翻转", "", None),
+        PinCmd::ResetRotate => ("重置旋转", "", None),
         PinCmd::Close => ("关闭", "ESC", None),
     }
 }
@@ -3851,6 +4133,8 @@ impl Engine {
             picking: false,
             surrogate: None,
             translate,
+            long_menu: false,
+            more_menu: false,
         };
         let hwnd = unsafe {
             let class = wide(OVERLAY_CLASS);
@@ -4112,6 +4396,37 @@ impl Engine {
                         let h = pin.hwnd;
                         invalidate(h);
                     }
+                }
+                0
+            }
+            WM_APP_SHOT_OCR_DONE => {
+                let boxed = lp as *mut Result<crate::ocr::OcrDoc, String>;
+                if !boxed.is_null() {
+                    let res = unsafe { *Box::from_raw(boxed) };
+                    if let Some(s) = self.session.as_mut() {
+                        match res {
+                            Ok(doc) => {
+                                let text: String = doc
+                                    .lines
+                                    .iter()
+                                    .map(ocr_line_text)
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                s.dialog = Some(Dialog::Ocr {
+                                    text: Some(text),
+                                    copied: false,
+                                });
+                            }
+                            Err(e) => {
+                                s.dialog = Some(Dialog::Message {
+                                    title: "OCR 识别失败".into(),
+                                    text: e,
+                                });
+                            }
+                        }
+                        s.dialog_bg = None;
+                    }
+                    invalidate(self.overlay);
                 }
                 0
             }
@@ -4448,6 +4763,8 @@ impl Engine {
             }
             Action::Download => self.do_download(),
             Action::Qr => self.do_qr(),
+            Action::Ocr => self.do_shot_ocr(),
+            Action::Translate => self.do_pin(true),
             Action::ToggleColorMode => self.toggle_color_mode(),
             Action::CopyColor => {
                 // 复制颜色后退出截图状态
@@ -4481,6 +4798,34 @@ impl Engine {
                 }
                 invalidate(self.overlay);
             }
+        }
+    }
+
+    /// 对当前选区合成图执行 OCR，结果通过 `WM_APP_SHOT_OCR_DONE` 回到覆盖层弹窗展示。
+    fn do_shot_ocr(&mut self) {
+        let Some(img) = self.current_image() else {
+            return;
+        };
+        if let Some(s) = self.session.as_mut() {
+            s.dialog = Some(Dialog::Ocr {
+                text: None,
+                copied: false,
+            });
+            s.dialog_bg = None;
+        }
+        invalidate(self.overlay);
+        let ctrl = self.ctrl as isize;
+        let spawned = std::thread::Builder::new()
+            .name("wanx-shot-ocr".into())
+            .spawn(move || {
+                let res = crate::ocr::recognize(&img);
+                let boxed = Box::into_raw(Box::new(res));
+                unsafe {
+                    PostMessageW(ctrl as HWND, WM_APP_SHOT_OCR_DONE, 0, boxed as isize);
+                }
+            });
+        if let Err(e) = spawned {
+            crate::engine_log(format!("shot ocr thread spawn failed: {e}"));
         }
     }
 
@@ -4675,6 +5020,11 @@ impl Engine {
             translate_hint: translate && !ready,
             backup_stem,
             history,
+            penetrate: false,
+            flip_h: false,
+            flip_v: false,
+            rotation: 0,
+            xf: None,
         };
         let g = pin_geometry(&pin);
         let class = wide(PIN_CLASS);
@@ -4867,18 +5217,19 @@ impl Engine {
 
     fn open_pin_menu(&mut self, pin_hwnd: HWND, screen_pt: (i32, i32)) {
         self.close_pin_menu();
-        let (toolbar_on, border_on, topmost_on, ocr_on, translate_on, has_translate) =
-            match self.pins.iter().find(|p| p.hwnd == pin_hwnd) {
-                Some(p) => (
-                    p.show_toolbar,
-                    p.show_border,
-                    p.topmost,
-                    p.ocr_visible,
-                    p.show_translate,
-                    p.translated.is_some(),
-                ),
-                None => return,
-            };
+        let Some(p) = self.pins.iter().find(|p| p.hwnd == pin_hwnd) else {
+            return;
+        };
+        let (toolbar_on, border_on, topmost_on, ocr_on, translate_on, has_translate) = (
+            p.show_toolbar,
+            p.show_border,
+            p.topmost,
+            p.ocr_visible,
+            p.show_translate,
+            p.translated.is_some(),
+        );
+        let (penetrate_on, flip_h_on, flip_v_on, rotation) =
+            (p.penetrate, p.flip_h, p.flip_v, p.rotation);
         let mut defs = vec![
             PinCmd::Copy,
             PinCmd::SaveAs,
@@ -4892,10 +5243,23 @@ impl Engine {
             PinCmd::Toolbar,
             PinCmd::Border,
             PinCmd::Topmost,
+            PinCmd::Penetrate,
+            PinCmd::FlipH,
+            PinCmd::FlipV,
+            PinCmd::Rotate90,
+            PinCmd::Rotate180,
+            PinCmd::Rotate270,
+            PinCmd::ResetFlip,
+            PinCmd::ResetRotate,
             PinCmd::Close,
         ]);
         let mut items: Vec<PinMenuItem> = Vec::new();
         let mut y = PIN_MENU_PAD;
+        let sep_after = [
+            defs.len().saturating_sub(11),
+            defs.len().saturating_sub(7),
+            defs.len().saturating_sub(1),
+        ];
         for (i, cmd) in defs.iter().enumerate() {
             items.push(PinMenuItem {
                 cmd: Some(*cmd),
@@ -4907,7 +5271,7 @@ impl Engine {
                 ),
             });
             y += PIN_MENU_ITEM_H;
-            if i + 2 == defs.len() {
+            if sep_after.contains(&(i + 1)) && i + 1 < defs.len() {
                 items.push(PinMenuItem {
                     cmd: None,
                     rect: Rect::new(PIN_MENU_PAD, y + 4, PIN_MENU_W - PIN_MENU_PAD * 2, 1),
@@ -4975,6 +5339,10 @@ impl Engine {
             topmost_on,
             ocr_on,
             translate_on,
+            penetrate_on,
+            flip_h_on,
+            flip_v_on,
+            rotation,
         });
     }
 
@@ -5043,6 +5411,55 @@ impl Engine {
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
                     pin.topmost = !pin.topmost;
                     pin_apply_zorder(pin);
+                }
+            }
+            PinCmd::Penetrate => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.penetrate = !pin.penetrate;
+                    pin_apply_penetrate(pin);
+                }
+            }
+            PinCmd::FlipH => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.flip_h = !pin.flip_h;
+                    pin.xf = None;
+                    invalidate(pin.hwnd);
+                }
+            }
+            PinCmd::FlipV => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.flip_v = !pin.flip_v;
+                    pin.xf = None;
+                    invalidate(pin.hwnd);
+                }
+            }
+            PinCmd::Rotate90 | PinCmd::Rotate180 | PinCmd::Rotate270 => {
+                let deg = match cmd {
+                    PinCmd::Rotate90 => 90,
+                    PinCmd::Rotate180 => 180,
+                    _ => 270,
+                };
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.rotation = deg;
+                    pin.xf = None;
+                    pin_sync_window(pin);
+                    invalidate(pin.hwnd);
+                }
+            }
+            PinCmd::ResetFlip => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.flip_h = false;
+                    pin.flip_v = false;
+                    pin.xf = None;
+                    invalidate(pin.hwnd);
+                }
+            }
+            PinCmd::ResetRotate => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.rotation = 0;
+                    pin.xf = None;
+                    pin_sync_window(pin);
+                    invalidate(pin.hwnd);
                 }
             }
             PinCmd::Close => unsafe {
@@ -5124,9 +5541,9 @@ impl Engine {
         let tool = self.pins[idx].tool;
         // OCR 文字层：按住文字开始拖选（优先于拖动窗口）；点击图像空白则清除旧选区并照常拖动
         if in_img && tool == Tool::Pointer && pin_ocr_active(&self.pins[idx]) {
-            let sc = self.pins[idx].scale.max(0.01);
+            let (ox, oy) = self.pins[idx].disp_px_to_img(ix as f32, iy as f32);
             let hit = pin_active_ocr(&self.pins[idx])
-                .and_then(|doc| ocr_hit_strict(doc, ix as f32 / sc, iy as f32 / sc));
+                .and_then(|doc| ocr_hit_strict(doc, ox as f32, oy as f32));
             if let Some(pos) = hit {
                 let pin = &mut self.pins[idx];
                 pin.ocr_sel = Some(OcrSelect {
@@ -5159,8 +5576,7 @@ impl Engine {
         }
         let settings = self.shared.settings();
         let accent = self.accent;
-        let px = ((ix as f32) / self.pins[idx].scale).round() as i32;
-        let py = ((iy as f32) / self.pins[idx].scale).round() as i32;
+        let (px, py) = self.pins[idx].disp_px_to_img(ix as f32, iy as f32);
         let pin = &mut self.pins[idx];
         // 贴图标注绘制 / 擦除前记录历史
         let before = pin.snapshot();
@@ -5281,13 +5697,11 @@ impl Engine {
         if self.pins[idx].ocr_dragging {
             let pin = &mut self.pins[idx];
             let g = pin_geometry(pin);
-            let sc = pin.scale.max(0.01);
-            let ix = (x - g.img_x) as f32 / sc;
-            let iy = (y - g.img_y) as f32 / sc;
+            let (ox, oy) = pin.disp_px_to_img((x - g.img_x) as f32, (y - g.img_y) as f32);
             let mut changed = false;
             let doc = active_ocr_doc(&pin.ocr, &pin.translate_ocr, pin.show_translate);
             if let (Some(sel), Some(doc)) = (pin.ocr_sel.as_mut(), doc) {
-                if let Some(pos) = ocr_hit_nearest(doc, ix, iy) {
+                if let Some(pos) = ocr_hit_nearest(doc, ox as f32, oy as f32) {
                     if sel.focus != pos {
                         sel.focus = pos;
                         changed = true;
@@ -5314,19 +5728,26 @@ impl Engine {
         let Some(drag) = pin.drag_obj else {
             return;
         };
-        let ix = x - g.img_x;
-        let iy = y - g.img_y;
-        let px = (ix as f32 / pin.scale).round() as i32;
-        let py = (iy as f32 / pin.scale).round() as i32;
+        let (px, py) = pin.disp_px_to_img((x - g.img_x) as f32, (y - g.img_y) as f32);
         let mut changed = false;
         match drag {
             PinDrag::Creating(oi) => {
                 if let Some(obj) = pin.objects.get_mut(oi) {
                     match &mut obj.kind {
-                        AnnoKind::Rect { p1, .. }
-                        | AnnoKind::Ellipse { p1, .. }
-                        | AnnoKind::Line { p1, .. }
-                        | AnnoKind::Arrow { p1, .. } => {
+                        AnnoKind::Rect { p0, p1 }
+                        | AnnoKind::Ellipse { p0, p1 } => {
+                            let mut nx = px;
+                            let mut ny = py;
+                            if shift_down() {
+                                let (dx, dy) = (px - p0.0, py - p0.1);
+                                let size = dx.abs().max(dy.abs());
+                                nx = p0.0 + if dx < 0 { -size } else { size };
+                                ny = p0.1 + if dy < 0 { -size } else { size };
+                            }
+                            *p1 = (nx, ny);
+                            changed = true;
+                        }
+                        AnnoKind::Line { p1, .. } | AnnoKind::Arrow { p1, .. } => {
                             *p1 = (px, py);
                             changed = true;
                         }
@@ -5856,11 +6277,9 @@ impl Engine {
                         ScreenToClient(hwnd, &mut pt);
                     }
                     let g = pin_geometry(pin);
-                    let sc = pin.scale.max(0.01);
-                    let ix = (pt.x - g.img_x) as f32 / sc;
-                    let iy = (pt.y - g.img_y) as f32 / sc;
+                    let (ox, oy) = pin.disp_px_to_img((pt.x - g.img_x) as f32, (pt.y - g.img_y) as f32);
                     over_ocr = pin_active_ocr(pin)
-                        .is_some_and(|doc| ocr_hit_strict(doc, ix, iy).is_some());
+                        .is_some_and(|doc| ocr_hit_strict(doc, ox as f32, oy as f32).is_some());
                 }
                 let cursor = if over_ocr {
                     IDC_IBEAM
@@ -5885,7 +6304,7 @@ impl Engine {
         let Some(idx) = self.pin_index(hwnd) else {
             return;
         };
-        self.pins[idx].ensure_comp();
+        self.pins[idx].ensure_xf();
         let pin = &self.pins[idx];
         let g = pin_geometry(pin);
         if g.win.w <= 0 || g.win.h <= 0 {
@@ -5898,33 +6317,52 @@ impl Engine {
         let hdc = buf.hdc;
         let accent = pin.accent | 0xFF00_0000;
         crate::gdi::fill_rect(hdc, Rect::new(0, 0, g.win.w, g.win.h), rgb(0x0B0E14));
-        match &pin.comp {
-            Some(c) => crate::gdi::stretch_dib_pixels(
-                hdc,
-                g.img_x,
-                g.img_y,
-                g.disp_w,
-                g.disp_h,
-                c.px().as_ptr() as *const std::ffi::c_void,
-                c.w,
-                c.h,
-                0,
-                0,
-                c.w,
-                c.h,
-            ),
-            None => crate::gdi::stretch_dib(
-                hdc,
-                g.img_x,
-                g.img_y,
-                g.disp_w,
-                g.disp_h,
-                &pin.image,
-                0,
-                0,
-                pin.image.w,
-                pin.image.h,
-            ),
+        if pin.has_transform() {
+            if let Some(x) = &pin.xf {
+                crate::gdi::stretch_dib_pixels(
+                    hdc,
+                    g.img_x,
+                    g.img_y,
+                    g.disp_w,
+                    g.disp_h,
+                    x.px().as_ptr() as *const std::ffi::c_void,
+                    x.w,
+                    x.h,
+                    0,
+                    0,
+                    x.w,
+                    x.h,
+                );
+            }
+        } else {
+            match &pin.comp {
+                Some(c) => crate::gdi::stretch_dib_pixels(
+                    hdc,
+                    g.img_x,
+                    g.img_y,
+                    g.disp_w,
+                    g.disp_h,
+                    c.px().as_ptr() as *const std::ffi::c_void,
+                    c.w,
+                    c.h,
+                    0,
+                    0,
+                    c.w,
+                    c.h,
+                ),
+                None => crate::gdi::stretch_dib(
+                    hdc,
+                    g.img_x,
+                    g.img_y,
+                    g.disp_w,
+                    g.disp_h,
+                    &pin.image,
+                    0,
+                    0,
+                    pin.image.w,
+                    pin.image.h,
+                ),
+            }
         }
         // 截图翻译贴图：在原文位置原位绘制译文（可在右键菜单切换回原文）
         paint_pin_translation(hdc, pin, &g);
@@ -6747,11 +7185,13 @@ impl Engine {
         let Some(long) = edit.long.as_mut() else {
             return false;
         };
+        let horizontal = long.horizontal;
         let LongState {
             region,
             last_frame,
             stitched,
             baselined,
+            ..
         } = long;
         let (sx, sy, w, h) = *region;
         if w <= 0 || h <= 0 {
@@ -6768,9 +7208,13 @@ impl Engine {
             invalidate(overlay);
             return false;
         }
-        let res = crate::stitch::stitch_append(stitched, last_frame, &frame);
+        let res = if horizontal {
+            crate::stitch::stitch_append_h(stitched, last_frame, &frame)
+        } else {
+            crate::stitch::stitch_append(stitched, last_frame, &frame)
+        };
         let changed = match res {
-            Some(dy) if dy > 0 => {
+            Some(d) if d > 0 => {
                 *last_frame = frame;
                 true
             }
@@ -6808,15 +7252,19 @@ impl Engine {
     fn update_long_hook(&mut self) {
         let region = match self.session.as_ref() {
             Some(s) if !s.picking => match &s.mode {
-                Mode::Editing(edit) => edit.long.as_ref().map(|l| l.region),
+                Mode::Editing(edit) => edit
+                    .long
+                    .as_ref()
+                    .map(|l| (l.region, l.horizontal)),
                 _ => None,
             },
             _ => None,
         };
-        let Some((sx, sy, w, h)) = region else {
+        let Some(((sx, sy, w, h), horizontal)) = region else {
             self.stop_long_hook();
             return;
         };
+        LONG_HORIZONTAL.store(horizontal, Ordering::Relaxed);
         if w <= 0 || h <= 0 {
             self.stop_long_hook();
             return;
@@ -6874,12 +7322,19 @@ impl Engine {
         let pending = LONG_WHEEL_QUEUE.load(Ordering::Relaxed);
         if pending > 0 && !self.long_inflight {
             let region = self.session.as_ref().and_then(|s| match &s.mode {
-                Mode::Editing(edit) => edit.long.as_ref().map(|l| l.region),
+                Mode::Editing(edit) => edit
+                    .long
+                    .as_ref()
+                    .map(|l| (l.region, l.horizontal)),
                 _ => None,
             });
-            if let Some((sx, sy, w, h)) = region {
+            if let Some(((sx, sy, w, h), horizontal)) = region {
                 if w > 0 && h > 0 {
-                    forward_wheel(sx + w / 2, sy + h / 2, -120);
+                    if horizontal {
+                        forward_hwheel(sx + w / 2, sy + h / 2, 120);
+                    } else {
+                        forward_wheel(sx + w / 2, sy + h / 2, -120);
+                    }
                     LONG_WHEEL_QUEUE.fetch_sub(1, Ordering::Relaxed);
                     self.long_inflight = true;
                     self.long_inflight_at = now;
@@ -7832,6 +8287,11 @@ mod tests {
             translate_hint: false,
             backup_stem: None,
             history: EditHistory::default(),
+            penetrate: false,
+            flip_h: false,
+            flip_v: false,
+            rotation: 0,
+            xf: None,
         }
     }
 

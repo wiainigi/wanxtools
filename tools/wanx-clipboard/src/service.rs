@@ -1,0 +1,2727 @@
+//! 剪贴板服务：剪贴板监听、数据采集、自实现面板窗口（GDI）与 Win+V 拦截。
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+
+use crate::settings::ClipboardSettings;
+
+static MAX_ITEMS: AtomicUsize = AtomicUsize::new(crate::settings::MAX_ITEMS_DEFAULT);
+static REPLACE_WIN_V: AtomicBool = AtomicBool::new(false);
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+static WIN_V_DOWN: AtomicBool = AtomicBool::new(false);
+/// 拦截 Win+V 后需要连带吞掉随后的 Win 键抬起，避免触发开始菜单。
+static WIN_V_SWALLOW: AtomicBool = AtomicBool::new(false);
+/// 面板点击设置按钮后置位，由主线程轮询并打开设置界面。
+static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use crate::store::{
+        self, ClipGroup, ClipItem, ClipKind, data_root, image_full_path, load_items, push_capture,
+    };
+    use crate::DEFAULT_GROUP_ID;
+    use std::cell::{Cell, RefCell};
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::sync::atomic::{AtomicIsize, AtomicU64};
+    use std::sync::mpsc;
+
+    use windows_sys::Win32::Foundation::{
+        GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CLEARTYPE_QUALITY, ClientToScreen, CreateFontW, CreateRoundRectRgn,
+        CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK,
+        DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FillRgn, GetDC, GetMonitorInfoW,
+        GetTextExtentPoint32W, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromPoint, PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
+        SetTextColor, SetWindowRgn, TRANSPARENT,
+    };
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows_sys::Win32::System::DataExchange::{
+        AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RemoveClipboardFormatListener, SetClipboardData,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::Ime::{
+        CANDIDATEFORM, CFS_EXCLUDE, CFS_RECT, COMPOSITIONFORM, ImmGetContext,
+        ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture,
+        SendInput, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, DragQueryFileW, HDROP,
+        SHBrowseForFolderW, SHGetPathFromIDListW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+        GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO, HC_ACTION, HWND_TOPMOST,
+        IDC_ARROW, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
+        SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+        TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WM_ACTIVATE,
+        WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ERASEBKGND, WM_IME_COMPOSITION,
+        WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
+    };
+
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+
+    const WM_APP: u32 = 0x8000;
+    const WM_APP_TOGGLE: u32 = WM_APP + 1;
+    const WM_APP_HIDE: u32 = WM_APP + 2;
+    const WM_APP_RELOAD: u32 = WM_APP + 3;
+    const WM_APP_QUIT: u32 = WM_APP + 4;
+
+    const CF_FMT_DIB: u32 = 8;
+    const CF_FMT_UNICODE: u32 = 13;
+    const CF_FMT_HDROP: u32 = 15;
+    const LLKHF_INJECTED: u32 = 0x10;
+    const VK_BACK: u32 = 0x08;
+    const VK_TAB: u32 = 0x09;
+    const VK_RETURN: u32 = 0x0D;
+    const VK_ESCAPE: u32 = 0x1B;
+    const VK_UP: u32 = 0x26;
+    const VK_DOWN: u32 = 0x28;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_SHIFT: i32 = 0x10;
+    const VK_MENU: i32 = 0x12;
+    const VK_LWIN: i32 = 0x5B;
+    const VK_RWIN: i32 = 0x5C;
+    const VK_V: u32 = 0x56;
+
+    // 窗口尺寸与紧凑布局。
+    const PANEL_W: i32 = 540;
+    const PANEL_H: i32 = 530;
+    const TAB_X0: i32 = 12;
+    const TAB_Y: i32 = 10;
+    const TAB_H: i32 = 30;
+    const TAB_GAP: i32 = 6;
+    const SET_W: i32 = 30;
+    const SEARCH_Y: i32 = 46;
+    const SEARCH_H: i32 = 30;
+    const DIVIDER_Y: i32 = 82;
+    const LIST_TOP: i32 = 88;
+    const ROW_H: i32 = 40;
+    const ROW_GAP: i32 = 4;
+    const LIST_ROWS: usize = 10;
+    const MAX_QUERY_CHARS: usize = 60;
+    const RADIUS: i32 = 8;
+    const MENU_W: i32 = 220;
+    const MENU_ITEM_H: i32 = 28;
+    const MENU_SEP_H: i32 = 8;
+    const MENU_PAD: i32 = 4;
+    /// 分组标签左右内边距与字号（自适应宽度）。
+    const TAB_PAD_X: i32 = 7;
+    const TAB_FONT_H: i32 = -14;
+    /// 鼠标悬停多久后显示详情浮窗，以及浮窗最大行数。
+    const HOVER_DELAY_MS: u32 = 500;
+    const TIMER_HOVER: usize = 2;
+    const TIP_W: i32 = 360;
+    const TIP_LINE_H: i32 = 19;
+    const TIP_MAX_LINES: i32 = 15;
+    const TIP_PAD_X: i32 = 12;
+    const TIP_PAD_Y: i32 = 10;
+
+    // COLORREF 为 0x00BBGGRR。
+    const COL_BG: u32 = 0x0026_1E1E;
+    const COL_PANEL: u32 = 0x0031_2626;
+    const COL_PANEL_2: u32 = 0x003A_2D2D;
+    const COL_BORDER: u32 = 0x004A_3A3A;
+    const COL_TEXT: u32 = 0x00F0_E8E8;
+    const COL_TEXT_DIM: u32 = 0x00D8_D0D0;
+    const COL_MUTED: u32 = 0x00A8_9A9A;
+    const COL_ACCENT: u32 = 0x00FA_A560;
+    const COL_ACCENT_DIM: u32 = 0x005E_3F2B;
+    const COL_ROW: u32 = 0x0031_2626;
+    const COL_SELECTED: u32 = 0x005B_3F32;
+    const COL_CHIP_BG: u32 = 0x0038_3030;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn next_local_id(prefix: &str) -> String {
+        let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}_{}_{}", now_ms(), n)
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 自实现右键菜单的动作。
+    #[derive(Clone)]
+    enum ClipMenuAction {
+        Delete,
+        AddTo { group_id: String, name: String },
+        Export,
+    }
+
+    #[derive(Clone)]
+    enum ClipMenuEntry {
+        Item { label: String, action: ClipMenuAction },
+        Separator,
+    }
+
+    /// 自实现右键菜单状态（GDI 绘制在面板内，不使用系统弹出菜单）。
+    #[derive(Clone)]
+    struct ClipContextMenu {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        item_id: String,
+        entries: Vec<ClipMenuEntry>,
+        hover: Option<usize>,
+    }
+
+    /// 鼠标悬停目标：顶部分组标签或列表行（`usize` 为分组索引 / 视图位置）。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HoverTarget {
+        Tab(usize),
+        Row(usize),
+    }
+
+    struct PanelState {
+        root: PathBuf,
+        groups: Vec<ClipGroup>,
+        active: usize,
+        items: Vec<ClipItem>,
+        view: Vec<usize>,
+        query: String,
+        selected: usize,
+        scroll: usize,
+        visible: bool,
+        skip_seq: Option<u32>,
+        /// 弹出面板前的前台窗口（确认选择后恢复焦点并回填粘贴）。
+        prev_fg: HWND,
+        /// 拖动中：起点光标坐标 + 窗口左上角坐标。
+        drag: Option<(POINT, i32, i32)>,
+        /// 右键菜单/目录对话框打开期间抑制失焦自动隐藏。
+        modal_open: bool,
+        /// 操作结果提示（显示在底部提示栏）。
+        notice: Option<String>,
+        /// 自实现右键菜单。
+        context_menu: Option<ClipContextMenu>,
+        /// 当前悬停目标（用于 500ms 后显示详情浮窗）。
+        hover: Option<HoverTarget>,
+        /// 是否已向系统注册 WM_MOUSELEAVE 跟踪。
+        tracking_leave: bool,
+    }
+
+    impl PanelState {
+        fn new() -> Self {
+            let root = data_root();
+            let mut st = Self {
+                root,
+                groups: Vec::new(),
+                active: 0,
+                items: Vec::new(),
+                view: Vec::new(),
+                query: String::new(),
+                selected: 0,
+                scroll: 0,
+                visible: false,
+                skip_seq: None,
+                prev_fg: ptr::null_mut(),
+                drag: None,
+                modal_open: false,
+                notice: None,
+                context_menu: None,
+                hover: None,
+                tracking_leave: false,
+            };
+            let root = st.root.clone();
+            reload_state(&mut st, &root);
+            st
+        }
+    }
+
+    /// 详情浮窗文本内容（独立小窗口绘制）。
+    struct TipData {
+        text: String,
+    }
+
+    static TIP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    thread_local! {
+        static STATE: RefCell<PanelState> = RefCell::new(PanelState::new());
+        /// IME 定位重入保护：`ImmSetCompositionWindow` 等调用可能同步触发
+        /// `WM_IME_*` 消息，若处理函数再次定位会无限递归导致线程栈溢出。
+        static IME_PLACING: Cell<bool> = const { Cell::new(false) };
+        static TIP_DATA: RefCell<TipData> = RefCell::new(TipData { text: String::new() });
+    }
+
+    fn rebuild_view(st: &mut PanelState) {
+        let max_items = MAX_ITEMS.load(Ordering::Relaxed).max(1);
+        let q = st.query.trim().to_lowercase();
+        let mut order: Vec<usize> = (0..st.items.len()).collect();
+        order.sort_by(|&a, &b| {
+            let ia = &st.items[a];
+            let ib = &st.items[b];
+            ib.pinned
+                .cmp(&ia.pinned)
+                .then_with(|| ib.created_at.cmp(&ia.created_at))
+                .then_with(|| b.cmp(&a))
+        });
+        st.view = order
+            .into_iter()
+            .filter(|&i| q.is_empty() || st.items[i].search_text().contains(&q))
+            .take(max_items)
+            .collect();
+        if st.view.is_empty() {
+            st.selected = 0;
+            st.scroll = 0;
+        } else {
+            if st.selected >= st.view.len() {
+                st.selected = st.view.len() - 1;
+            }
+            let max_scroll = st.view.len().saturating_sub(LIST_ROWS);
+            if st.scroll > max_scroll {
+                st.scroll = max_scroll;
+            }
+        }
+    }
+
+    fn load_active(st: &mut PanelState, root: &Path) {
+        let Some(g) = st.groups.get(st.active) else {
+            st.items.clear();
+            st.view.clear();
+            return;
+        };
+        st.items = load_items(root, &g.id);
+        st.selected = 0;
+        st.scroll = 0;
+        rebuild_view(st);
+    }
+
+    fn reload_state(st: &mut PanelState, root: &Path) {
+        let current_id = st.groups.get(st.active).map(|g| g.id.clone());
+        let groups = store::ensure_layout(root).unwrap_or_default();
+        st.groups = groups;
+        let active = current_id
+            .and_then(|id| st.groups.iter().position(|g| g.id == id))
+            .unwrap_or(0);
+        st.active = active.min(st.groups.len().saturating_sub(1));
+        load_active(st, root);
+    }
+
+    fn ensure_selected_visible(st: &mut PanelState) {
+        if st.selected < st.scroll {
+            st.scroll = st.selected;
+        }
+        if st.selected >= st.scroll + LIST_ROWS {
+            st.scroll = st.selected + 1 - LIST_ROWS;
+        }
+        let max_scroll = st.view.len().saturating_sub(LIST_ROWS);
+        if st.scroll > max_scroll {
+            st.scroll = max_scroll;
+        }
+    }
+
+    fn settings_button_x() -> i32 {
+        PANEL_W - TAB_X0 - SET_W
+    }
+
+    /// 测量分组标签文本宽度（与标签绘制使用同一字号 / 字体）。
+    fn measure_tab_text(text: &str) -> i32 {
+        unsafe {
+            let hdc = GetDC(ptr::null_mut());
+            if hdc.is_null() {
+                return (text.chars().count() as i32) * 10;
+            }
+            let face = wide("Microsoft YaHei UI");
+            let font = make_font(TAB_FONT_H, FW_SEMIBOLD, &face);
+            let old = SelectObject(hdc, font);
+            let w = wide(text);
+            let mut size: SIZE = std::mem::zeroed();
+            GetTextExtentPoint32W(
+                hdc,
+                w.as_ptr(),
+                (w.len() as i32).saturating_sub(1),
+                &mut size,
+            );
+            SelectObject(hdc, old);
+            DeleteObject(font);
+            ReleaseDC(ptr::null_mut(), hdc);
+            size.cx
+        }
+    }
+
+    /// 顶部分组标签：宽度随文案自适应，左右内边距更紧凑；超出可用宽度时逐步压缩。
+    fn visible_tabs(groups: &[ClipGroup]) -> Vec<(i32, i32)> {
+        let n = groups.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let right_limit = settings_button_x();
+        let avail = (right_limit - 4 - TAB_GAP - TAB_X0).max(32);
+        let gaps = TAB_GAP * (n as i32 - 1);
+        let mut widths: Vec<i32> = groups
+            .iter()
+            .map(|g| (measure_tab_text(&g.name) + TAB_PAD_X * 2).clamp(28, 160))
+            .collect();
+        let mut total: i32 = widths.iter().sum::<i32>() + gaps;
+        if total > avail {
+            while total > avail {
+                let Some((ix, _)) = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| **w > 28)
+                    .max_by_key(|(_, w)| **w)
+                else {
+                    break;
+                };
+                widths[ix] -= 1;
+                total -= 1;
+            }
+        }
+        let mut out = Vec::new();
+        let mut x = TAB_X0;
+        for w in widths {
+            if x + w > right_limit - 4 {
+                break;
+            }
+            out.push((x, w));
+            x += w + TAB_GAP;
+        }
+        out
+    }
+
+    /// 当前鼠标位置对应的悬停目标（分组标签或列表条目）。
+    fn hover_at(st: &PanelState, x: i32, y: i32) -> Option<HoverTarget> {
+        if !st.visible || st.context_menu.is_some() || st.drag.is_some() {
+            return None;
+        }
+        if y >= TAB_Y && y <= TAB_Y + TAB_H {
+            let tabs = visible_tabs(&st.groups);
+            for (i, &(tx, tw)) in tabs.iter().enumerate() {
+                if x >= tx && x <= tx + tw {
+                    return Some(HoverTarget::Tab(i));
+                }
+            }
+            return None;
+        }
+        if y >= LIST_TOP
+            && y < LIST_TOP + LIST_ROWS as i32 * ROW_H
+            && x >= 12
+            && x <= PANEL_W - 12
+        {
+            let row = ((y - LIST_TOP) / ROW_H) as usize;
+            if row < LIST_ROWS {
+                let pos = st.scroll + row;
+                if pos < st.view.len() {
+                    return Some(HoverTarget::Row(pos));
+                }
+            }
+        }
+        None
+    }
+
+    /// 悬停目标的详情文本：列表条目显示完整内容，分组标签显示分组名与内容概要。
+    fn tip_content(st: &PanelState, target: HoverTarget) -> Option<String> {
+        match target {
+            HoverTarget::Row(pos) => {
+                let item = st.items.get(*st.view.get(pos)?)?;
+                let mut out = String::new();
+                if item.pinned {
+                    let name = item.name.trim();
+                    if !name.is_empty() {
+                        out.push_str(name);
+                        out.push('\n');
+                    }
+                }
+                let body = item.text.trim();
+                if body.is_empty() {
+                    out.push_str(&item.display_text());
+                } else if body.starts_with("视频") || body.starts_with("目录") || body.starts_with("文件") || item.kind == ClipKind::Text {
+                    out.push_str(body);
+                } else {
+                    out.push_str(&item.display_text());
+                }
+                if out.is_empty() {
+                    out.push_str("（无内容）");
+                }
+                Some(out)
+            }
+            HoverTarget::Tab(i) => {
+                let g = st.groups.get(i)?;
+                let items = load_items(&st.root, &g.id);
+                let mut out = format!("分组：{}（{} 条）", g.name, items.len());
+                if items.is_empty() {
+                    out.push_str("\n（暂无内容）");
+                } else {
+                    for item in items.iter().take(24) {
+                        let title = if item.pinned && !item.name.trim().is_empty() {
+                            item.name.trim().to_string()
+                        } else {
+                            item.display_text()
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        let title: String = title.chars().take(48).collect();
+                        out.push_str("\n· ");
+                        out.push_str(&title);
+                    }
+                    if items.len() > 24 {
+                        out.push_str("\n…");
+                    }
+                }
+                Some(out)
+            }
+        }
+    }
+
+    /// 悬停目标在面板客户区内的矩形 `(x, y, w, h)`。
+    fn hover_anchor_rect(st: &PanelState, target: HoverTarget) -> (i32, i32, i32, i32) {
+        match target {
+            HoverTarget::Tab(i) => {
+                let tabs = visible_tabs(&st.groups);
+                tabs.get(i)
+                    .map(|&(tx, tw)| (tx, TAB_Y, tw, TAB_H))
+                    .unwrap_or((12, TAB_Y, 80, TAB_H))
+            }
+            HoverTarget::Row(pos) => {
+                let row = pos.saturating_sub(st.scroll);
+                let y = LIST_TOP + row as i32 * ROW_H;
+                (12, y, PANEL_W - 24, ROW_H - ROW_GAP)
+            }
+        }
+    }
+
+    /// 按固定宽度自动换行测量详情浮窗高度（最多 15 行，高度自适应）。
+    fn measure_tip_size(text: &str) -> (i32, i32) {
+        unsafe {
+            let hdc = GetDC(ptr::null_mut());
+            let mut text_h = TIP_LINE_H;
+            if !hdc.is_null() {
+                let face = wide("Microsoft YaHei UI");
+                let font = make_font(-14, 400, &face);
+                let old = SelectObject(hdc, font);
+                let wtext = wide(text);
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: TIP_W - TIP_PAD_X * 2,
+                    bottom: 0,
+                };
+                DrawTextW(
+                    hdc,
+                    wtext.as_ptr(),
+                    -1,
+                    &mut rc,
+                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+                );
+                SelectObject(hdc, old);
+                DeleteObject(font);
+                ReleaseDC(ptr::null_mut(), hdc);
+                if rc.bottom > 0 {
+                    text_h = rc.bottom;
+                }
+            }
+            let lines = ((text_h + TIP_LINE_H - 1) / TIP_LINE_H).clamp(1, TIP_MAX_LINES);
+            (TIP_W, lines * TIP_LINE_H + TIP_PAD_Y * 2)
+        }
+    }
+
+    fn hide_tooltip() {
+        let raw = TIP_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                ShowWindow(raw as HWND, SW_HIDE);
+            }
+        }
+    }
+
+    fn kill_hover_timer(hwnd: HWND) {
+        unsafe {
+            KillTimer(hwnd, TIMER_HOVER);
+        }
+    }
+
+    /// 在悬停条目上方或下方（按到屏幕上下边距离）显示详情浮窗。
+    fn show_tooltip(hwnd: HWND, target: HoverTarget) {
+        let prepared = STATE.with(|c| {
+            let st = c.borrow();
+            let text = tip_content(&st, target)?;
+            let anchor = hover_anchor_rect(&st, target);
+            Some((text, anchor))
+        });
+        let tip_raw = TIP_HWND.load(Ordering::Acquire);
+        let Some((text, (ax, ay, aw, ah))) = prepared else {
+            hide_tooltip();
+            return;
+        };
+        if tip_raw == 0 {
+            return;
+        }
+        let (w, h) = measure_tip_size(&text);
+        let (panel_left, panel_top, panel_right, panel_bottom) = unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rc) == 0 {
+                return;
+            }
+            (rc.left, rc.top, rc.right, rc.bottom)
+        };
+        let anchor_left = panel_left + ax;
+        let anchor_top = panel_top + ay;
+        let anchor_bottom = anchor_top + ah;
+        // 使用条目所在显示器的可用工作区，根据上下剩余空间决定显示在条目上方还是下方。
+        let probe = POINT {
+            x: anchor_left + aw / 2,
+            y: anchor_top + ah / 2,
+        };
+        let monitor = unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST) };
+        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let (work_left, work_top, work_right, work_bottom) =
+            if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
+                (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+            } else {
+                (0, 0, panel_right.max(1920), panel_bottom.max(1080))
+            };
+        let margin = 8;
+        let gap = 6;
+        let space_above = anchor_top - work_top;
+        let space_below = work_bottom - anchor_bottom;
+        let y = if space_below >= h + gap + margin {
+            anchor_bottom + gap
+        } else if space_above >= h + gap + margin {
+            anchor_top - h - gap
+        } else if space_above >= space_below {
+            (anchor_top - h - gap).max(work_top + margin)
+        } else {
+            (anchor_bottom + gap).min(work_bottom - margin - h)
+        };
+        let x = (panel_left + 12).clamp(
+            work_left + margin,
+            (work_right - w - margin).max(work_left + margin),
+        );
+        TIP_DATA.with(|c| {
+            c.borrow_mut().text = text;
+        });
+        unsafe {
+            let tip = tip_raw as HWND;
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, RADIUS * 2, RADIUS * 2);
+            if !rgn.is_null() {
+                SetWindowRgn(tip, rgn, 1);
+            }
+            SetWindowPos(
+                tip,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            InvalidateRect(tip, ptr::null(), 0);
+        }
+    }
+
+    unsafe extern "system" fn tip_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_ERASEBKGND => 1,
+                WM_PAINT => {
+                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let w = rc.right - rc.left;
+                    let h = rc.bottom - rc.top;
+                    fill_round_rect(hdc, 0, 0, w, h, RADIUS, COL_BORDER);
+                    fill_round_rect(
+                        hdc,
+                        1,
+                        1,
+                        w - 2,
+                        h - 2,
+                        (RADIUS - 1).max(1),
+                        COL_PANEL_2,
+                    );
+                    let face = wide("Microsoft YaHei UI");
+                    let font = make_font(-14, 400, &face);
+                    let text = TIP_DATA.with(|c| c.borrow().text.clone());
+                    if !text.is_empty() {
+                        let mut t_rc = RECT {
+                            left: TIP_PAD_X,
+                            top: TIP_PAD_Y,
+                            right: w - TIP_PAD_X,
+                            bottom: h - TIP_PAD_Y,
+                        };
+                        draw_text(
+                            hdc,
+                            &text,
+                            &mut t_rc,
+                            COL_TEXT,
+                            font,
+                            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+                        );
+                    }
+                    DeleteObject(font);
+                    EndPaint(hwnd, &ps);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    fn fill_rect(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        unsafe {
+            let brush = CreateSolidBrush(color);
+            let rc = RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+            FillRect(hdc, &rc, brush);
+            DeleteObject(brush);
+        }
+    }
+
+    /// 圆角填充（默认 8px 圆角，用于面板内部所有元素）。
+    fn fill_round_rect(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: u32,
+    ) {
+        unsafe {
+            let rgn = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, radius * 2, radius * 2);
+            if rgn.is_null() {
+                fill_rect(hdc, x, y, w, h, color);
+                return;
+            }
+            let brush = CreateSolidBrush(color);
+            FillRgn(hdc, rgn, brush);
+            DeleteObject(brush);
+            DeleteObject(rgn);
+        }
+    }
+
+    unsafe fn draw_text(
+        hdc: *mut c_void,
+        text: &str,
+        rc: &mut RECT,
+        color: u32,
+        font: *mut c_void,
+        flags: u32,
+    ) {
+        unsafe {
+            let old = SelectObject(hdc, font);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, color);
+            let w = wide(text);
+            DrawTextW(hdc, w.as_ptr(), -1, rc, flags);
+            SelectObject(hdc, old);
+        }
+    }
+
+    unsafe fn make_font(height: i32, weight: u32, face: &[u16]) -> *mut c_void {
+        unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                face.as_ptr(),
+            )
+        }
+    }
+
+    fn kind_color(kind: ClipKind) -> u32 {
+        match kind {
+            ClipKind::Text => 0x0099_D334,
+            ClipKind::Image => 0x000B_9BF5,
+            ClipKind::Video => 0x00FA_8BA7,
+            ClipKind::Dir => 0x00F8_BD38,
+            ClipKind::File => 0x00B8_A394,
+        }
+    }
+
+    fn menu_height(entries: &[ClipMenuEntry]) -> i32 {
+        MENU_PAD * 2
+            + entries
+                .iter()
+                .map(|e| match e {
+                    ClipMenuEntry::Item { .. } => MENU_ITEM_H,
+                    ClipMenuEntry::Separator => MENU_SEP_H,
+                })
+                .sum::<i32>()
+    }
+
+    /// 自实现菜单项的客户区矩形 `(x, y, w, h)`。
+    fn menu_entry_rect(menu: &ClipContextMenu, ix: usize) -> (i32, i32, i32, i32) {
+        let mut top = menu.y + MENU_PAD;
+        for (i, e) in menu.entries.iter().enumerate() {
+            let h = match e {
+                ClipMenuEntry::Item { .. } => MENU_ITEM_H,
+                ClipMenuEntry::Separator => MENU_SEP_H,
+            };
+            if i == ix {
+                return (menu.x, top, menu.w, h);
+            }
+            top += h;
+        }
+        (menu.x, menu.y, menu.w, 0)
+    }
+
+    fn menu_hit(menu: &ClipContextMenu, mx: i32, my: i32) -> Option<usize> {
+        if mx < menu.x || mx >= menu.x + menu.w || my < menu.y || my >= menu.y + menu.h {
+            return None;
+        }
+        let mut top = menu.y + MENU_PAD;
+        for (i, e) in menu.entries.iter().enumerate() {
+            let h = match e {
+                ClipMenuEntry::Item { .. } => MENU_ITEM_H,
+                ClipMenuEntry::Separator => MENU_SEP_H,
+            };
+            if my >= top && my < top + h {
+                return matches!(e, ClipMenuEntry::Item { .. }).then_some(i);
+            }
+            top += h;
+        }
+        None
+    }
+
+    fn paint_panel(hwnd: HWND) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            fill_rect(hdc, 0, 0, PANEL_W, PANEL_H, COL_BG);
+            let face = wide("Microsoft YaHei UI");
+            let symbol_face = wide("Segoe UI Symbol");
+            let font_item = make_font(-17, 400, &face);
+            let font_small = make_font(-14, 400, &face);
+            let font_tab = make_font(TAB_FONT_H, FW_SEMIBOLD, &face);
+            let font_symbol = make_font(-18, 400, &symbol_face);
+
+            STATE.with(|cell| {
+                let st = cell.borrow();
+                // 分组选项卡
+                let tabs = visible_tabs(&st.groups);
+                for (i, &(tx, tw)) in tabs.iter().enumerate() {
+                    let active = i == st.active;
+                    fill_round_rect(
+                        hdc,
+                        tx,
+                        TAB_Y,
+                        tw,
+                        TAB_H,
+                        RADIUS,
+                        if active { COL_ACCENT_DIM } else { COL_PANEL },
+                    );
+                    if let Some(g) = st.groups.get(i) {
+                        let mut text_rc = RECT {
+                            left: tx + 4,
+                            top: TAB_Y,
+                            right: tx + tw - 4,
+                            bottom: TAB_Y + TAB_H,
+                        };
+                        draw_text(
+                            hdc,
+                            &g.name,
+                            &mut text_rc,
+                            if active { COL_ACCENT } else { COL_MUTED },
+                            font_tab,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                    }
+                }
+                // 设置按钮（分组标签栏最右侧）
+                let set_x = settings_button_x();
+                fill_round_rect(hdc, set_x, TAB_Y, SET_W, TAB_H, RADIUS, COL_PANEL_2);
+                let mut set_rc = RECT {
+                    left: set_x,
+                    top: TAB_Y,
+                    right: set_x + SET_W,
+                    bottom: TAB_Y + TAB_H,
+                };
+                draw_text(
+                    hdc,
+                    "⚙",
+                    &mut set_rc,
+                    COL_MUTED,
+                    font_symbol,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                // 搜索框
+                fill_round_rect(
+                    hdc,
+                    12,
+                    SEARCH_Y,
+                    PANEL_W - 24,
+                    SEARCH_H,
+                    RADIUS,
+                    COL_PANEL_2,
+                );
+                if st.query.is_empty() {
+                    let mut rc = RECT {
+                        left: 24,
+                        top: SEARCH_Y,
+                        right: PANEL_W - 24,
+                        bottom: SEARCH_Y + SEARCH_H,
+                    };
+                    draw_text(
+                        hdc,
+                        "搜索当前分组（输入关键词筛选）",
+                        &mut rc,
+                        COL_MUTED,
+                        font_small,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    let q = format!("{}▏", st.query);
+                    let mut rc = RECT {
+                        left: 24,
+                        top: SEARCH_Y,
+                        right: PANEL_W - 24,
+                        bottom: SEARCH_Y + SEARCH_H,
+                    };
+                    draw_text(
+                        hdc,
+                        &q,
+                        &mut rc,
+                        COL_TEXT,
+                        font_item,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+                // 分隔线
+                fill_rect(hdc, 0, DIVIDER_Y, PANEL_W, 1, COL_BORDER);
+
+                if st.view.is_empty() {
+                    let mut rc = RECT {
+                        left: 22,
+                        top: LIST_TOP + 24,
+                        right: PANEL_W - 22,
+                        bottom: LIST_TOP + 60,
+                    };
+                    draw_text(
+                        hdc,
+                        if st.query.is_empty() {
+                            "当前分组暂无内容，复制文本 / 图片 / 文件 / 文件夹试试吧～"
+                        } else {
+                            "没有找到匹配的内容，换个关键词试试吧～"
+                        },
+                        &mut rc,
+                        COL_MUTED,
+                        font_item,
+                        DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    let in_default = st
+                        .groups
+                        .get(st.active)
+                        .map(|g| g.id == DEFAULT_GROUP_ID)
+                        .unwrap_or(false);
+                    for r in 0..LIST_ROWS {
+                        let vi = st.scroll + r;
+                        if vi >= st.view.len() {
+                            break;
+                        }
+                        let Some(item) = st.items.get(st.view[vi]) else {
+                            continue;
+                        };
+                        let y = LIST_TOP + r as i32 * ROW_H;
+                        let selected = vi == st.selected;
+                        fill_round_rect(
+                            hdc,
+                            12,
+                            y,
+                            PANEL_W - 24,
+                            ROW_H - ROW_GAP,
+                            RADIUS,
+                            if selected { COL_SELECTED } else { COL_ROW },
+                        );
+                        if vi < 9 {
+                            fill_round_rect(
+                                hdc,
+                                20,
+                                y + 4,
+                                16,
+                                14,
+                                RADIUS,
+                                COL_ACCENT_DIM,
+                            );
+                            let mut n_rc = RECT {
+                                left: 20,
+                                top: y + 4,
+                                right: 36,
+                                bottom: y + 18,
+                            };
+                            draw_text(
+                                hdc,
+                                &(vi + 1).to_string(),
+                                &mut n_rc,
+                                COL_ACCENT,
+                                font_small,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                        let chip = if item.pinned {
+                            "短语"
+                        } else {
+                            item.kind.label()
+                        };
+                        let chip_color = if item.pinned {
+                            COL_ACCENT
+                        } else {
+                            kind_color(item.kind)
+                        };
+                        fill_round_rect(hdc, 42, y + 8, 40, 20, RADIUS, COL_CHIP_BG);
+                        let mut c_rc = RECT {
+                            left: 42,
+                            top: y + 8,
+                            right: 82,
+                            bottom: y + 28,
+                        };
+                        draw_text(
+                            hdc,
+                            chip,
+                            &mut c_rc,
+                            chip_color,
+                            font_small,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        // 默认分组显示完整内容（短语带名称）；其他分组仅显示快捷短语名称。
+                        let text = if in_default {
+                            let name = item.name.trim();
+                            if item.pinned && !name.is_empty() {
+                                format!("{name}：{}", item.display_text())
+                            } else {
+                                item.display_text()
+                            }
+                        } else {
+                            item.phrase_title()
+                        };
+                        let mut t_rc = RECT {
+                            left: 90,
+                            top: y,
+                            right: PANEL_W - 28,
+                            bottom: y + ROW_H - ROW_GAP,
+                        };
+                        draw_text(
+                            hdc,
+                            &text,
+                            &mut t_rc,
+                            if selected { COL_TEXT } else { COL_TEXT_DIM },
+                            font_item,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                        );
+                    }
+                    if st.view.len() > LIST_ROWS {
+                        let track_x = PANEL_W - 10;
+                        let track_y = LIST_TOP;
+                        let track_h = LIST_ROWS as i32 * ROW_H - 8;
+                        fill_round_rect(hdc, track_x, track_y, 4, track_h, 2, COL_PANEL_2);
+                        let thumb_h =
+                            (track_h as usize * LIST_ROWS / st.view.len()).max(24) as i32;
+                        let max_scroll = st.view.len() - LIST_ROWS;
+                        let thumb_y = track_y
+                            + (track_h - thumb_h) * st.scroll as i32 / max_scroll.max(1) as i32;
+                        fill_round_rect(hdc, track_x, thumb_y, 4, thumb_h, 2, COL_ACCENT);
+                    }
+                }
+
+                // 底部操作提示 / 操作结果提示（底部空白区域可拖动窗口）
+                let (hint, hint_color) = match &st.notice {
+                    Some(n) => (n.as_str(), COL_ACCENT),
+                    None => (
+                        "↑/↓ 选择 · Enter 确认 · Tab 切换分组 · Ctrl+1-9 快选 · Esc 关闭",
+                        COL_MUTED,
+                    ),
+                };
+                let mut hint_rc = RECT {
+                    left: 16,
+                    top: PANEL_H - 24,
+                    right: PANEL_W - 16,
+                    bottom: PANEL_H - 6,
+                };
+                draw_text(
+                    hdc,
+                    hint,
+                    &mut hint_rc,
+                    hint_color,
+                    font_small,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+
+                // 自实现右键菜单（绘制在最上层，不使用系统弹出菜单）
+                if let Some(menu) = &st.context_menu {
+                    fill_round_rect(
+                        hdc,
+                        menu.x - 1,
+                        menu.y - 1,
+                        menu.w + 2,
+                        menu.h + 2,
+                        RADIUS + 1,
+                        COL_BORDER,
+                    );
+                    fill_round_rect(hdc, menu.x, menu.y, menu.w, menu.h, RADIUS, COL_PANEL_2);
+                    for (ix, entry) in menu.entries.iter().enumerate() {
+                        let (ex, ey, ew, eh) = menu_entry_rect(menu, ix);
+                        match entry {
+                            ClipMenuEntry::Separator => {
+                                let sy = ey + eh / 2;
+                                fill_rect(hdc, ex + 8, sy, ew - 16, 1, COL_BORDER);
+                            }
+                            ClipMenuEntry::Item { label, action } => {
+                                if menu.hover == Some(ix) {
+                                    fill_round_rect(
+                                        hdc,
+                                        ex + 4,
+                                        ey + 2,
+                                        ew - 8,
+                                        eh - 4,
+                                        RADIUS,
+                                        COL_SELECTED,
+                                    );
+                                }
+                                let color = match action {
+                                    ClipMenuAction::Delete => 0x006E_6EEF,
+                                    _ => COL_TEXT_DIM,
+                                };
+                                let mut rc = RECT {
+                                    left: ex + 12,
+                                    top: ey,
+                                    right: ex + ew - 12,
+                                    bottom: ey + eh,
+                                };
+                                draw_text(
+                                    hdc,
+                                    label,
+                                    &mut rc,
+                                    color,
+                                    font_small,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+                                        | DT_END_ELLIPSIS,
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+
+            DeleteObject(font_item);
+            DeleteObject(font_small);
+            DeleteObject(font_tab);
+            DeleteObject(font_symbol);
+            EndPaint(hwnd, &ps);
+        }
+    }
+
+    fn open_clipboard_retry(owner: HWND) -> bool {
+        for _ in 0..12 {
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        false
+    }
+
+    fn is_video_ext(ext: &str) -> bool {
+        matches!(
+            ext,
+            "mp4" | "avi"
+                | "mkv"
+                | "mov"
+                | "wmv"
+                | "webm"
+                | "flv"
+                | "m4v"
+                | "ts"
+                | "3gp"
+                | "mpg"
+                | "mpeg"
+                | "rmvb"
+                | "rm"
+        )
+    }
+
+    fn classify_path(path: &str) -> (ClipKind, String) {
+        let p = Path::new(path);
+        if p.is_dir() {
+            return (ClipKind::Dir, path.to_string());
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if is_video_ext(&ext) {
+            (ClipKind::Video, path.to_string())
+        } else {
+            (ClipKind::File, path.to_string())
+        }
+    }
+
+    fn new_item(kind: ClipKind, text: String, image_path: String) -> ClipItem {
+        ClipItem {
+            id: next_local_id("cap"),
+            kind,
+            text,
+            name: String::new(),
+            image_path,
+            pinned: false,
+            created_at: now_ms(),
+        }
+    }
+
+    fn drag_first_path(hdrop: HDROP) -> Option<String> {
+        unsafe {
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, ptr::null_mut(), 0);
+            if count == 0 {
+                return None;
+            }
+            let len = DragQueryFileW(hdrop, 0, ptr::null_mut(), 0);
+            if len == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32);
+            if got == 0 {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&buf[..got as usize]);
+            if path.trim().is_empty() {
+                None
+            } else {
+                Some(path)
+            }
+        }
+    }
+
+    fn compute_dib_len(dib: &[u8], header_size: usize) -> Option<usize> {
+        if dib.len() < header_size || header_size < 40 {
+            return None;
+        }
+        let width = i32::from_le_bytes(dib[4..8].try_into().ok()?) as i64;
+        let height = i32::from_le_bytes(dib[8..12].try_into().ok()?) as i64;
+        let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?) as usize;
+        let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+        let size_image = u32::from_le_bytes(dib[20..24].try_into().ok()?) as usize;
+        let palette = if bpp <= 8 { (1usize << bpp) * 4 } else { 0 };
+        let image = if compression == 0 || size_image == 0 {
+            let row = (((width.unsigned_abs() as usize) * bpp + 31) / 32) * 4;
+            row.checked_mul(height.unsigned_abs() as usize)?
+        } else {
+            size_image
+        };
+        let total = header_size.checked_add(palette)?.checked_add(image)?;
+        Some(total.min(dib.len()))
+    }
+
+    fn save_dib_item(root: &Path, dib: &[u8]) -> Option<ClipItem> {
+        if dib.len() < 40 {
+            return None;
+        }
+        let header_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+        if header_size < 40 || header_size > dib.len() {
+            return None;
+        }
+        let width = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+        let height = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+        let dib_len = compute_dib_len(dib, header_size)?;
+        if dib_len == 0 {
+            return None;
+        }
+        let name = format!("{}.bmp", next_local_id("img"));
+        let rel = format!("{DEFAULT_GROUP_ID}/images/{name}");
+        let path = root.join(&rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok()?;
+        }
+        let file_len = 14 + dib_len;
+        let mut file = Vec::with_capacity(file_len);
+        file.extend_from_slice(b"BM");
+        file.extend_from_slice(&(file_len as u32).to_le_bytes());
+        file.extend_from_slice(&[0u8; 4]);
+        file.extend_from_slice(&((14 + header_size) as u32).to_le_bytes());
+        file.extend_from_slice(&dib[..dib_len]);
+        std::fs::write(&path, &file).ok()?;
+        let text = if width != 0 || height != 0 {
+            format!("图片 {}×{}", width.abs(), height.abs())
+        } else {
+            "图片".to_string()
+        };
+        Some(new_item(ClipKind::Image, text, rel))
+    }
+
+    /// 读取当前剪贴板内容为一条记录（调用方需已打开剪贴板）。
+    unsafe fn read_clipboard_item(root: &Path) -> Option<ClipItem> {
+        unsafe {
+            // 1. 文件 / 目录列表（资源管理器复制）
+            if IsClipboardFormatAvailable(CF_FMT_HDROP) != 0 {
+                let h = GetClipboardData(CF_FMT_HDROP);
+                if !h.is_null() {
+                    if let Some(path) = drag_first_path(h as HDROP) {
+                        let (kind, text) = classify_path(&path);
+                        return Some(new_item(kind, text, String::new()));
+                    }
+                }
+            }
+            // 2. 位图（截图 / 复制图片）
+            if IsClipboardFormatAvailable(CF_FMT_DIB) != 0 {
+                let h = GetClipboardData(CF_FMT_DIB);
+                if !h.is_null() {
+                    let p = GlobalLock(h);
+                    if !p.is_null() {
+                        let size = GlobalSize(h);
+                        if size > 0 {
+                            let dib = std::slice::from_raw_parts(p as *const u8, size).to_vec();
+                            GlobalUnlock(h);
+                            if let Some(item) = save_dib_item(root, &dib) {
+                                return Some(item);
+                            }
+                        } else {
+                            GlobalUnlock(h);
+                        }
+                    }
+                }
+            }
+            // 3. Unicode 文本
+            if IsClipboardFormatAvailable(CF_FMT_UNICODE) != 0 {
+                let h = GetClipboardData(CF_FMT_UNICODE);
+                if !h.is_null() {
+                    let p = GlobalLock(h);
+                    if !p.is_null() {
+                        let size = GlobalSize(h);
+                        let u16_len = size / 2;
+                        let slice = std::slice::from_raw_parts(p as *const u16, u16_len);
+                        let end = slice.iter().position(|&c| c == 0).unwrap_or(u16_len);
+                        let text = String::from_utf16_lossy(&slice[..end]);
+                        GlobalUnlock(h);
+                        if !text.trim().is_empty() {
+                            let trimmed = text.trim();
+                            if !trimmed.contains(['\n', '\r']) && Path::new(trimmed).exists() {
+                                let (kind, path_text) = classify_path(trimmed);
+                                if kind == ClipKind::Dir || kind == ClipKind::Video {
+                                    return Some(new_item(kind, path_text, String::new()));
+                                }
+                            }
+                            return Some(new_item(ClipKind::Text, text, String::new()));
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    unsafe fn set_unicode_unlocked(text: &str) {
+        unsafe {
+            let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = w.len() * 2;
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if h.is_null() {
+                return;
+            }
+            let p = GlobalLock(h);
+            if p.is_null() {
+                GlobalFree(h);
+                return;
+            }
+            ptr::copy_nonoverlapping(w.as_ptr() as *const u8, p as *mut u8, bytes);
+            GlobalUnlock(h);
+            if SetClipboardData(CF_FMT_UNICODE, h).is_null() {
+                GlobalFree(h);
+            }
+        }
+    }
+
+    unsafe fn set_dib_unlocked(dib: &[u8]) {
+        unsafe {
+            if dib.is_empty() {
+                return;
+            }
+            let h = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+            if h.is_null() {
+                return;
+            }
+            let p = GlobalLock(h);
+            if p.is_null() {
+                GlobalFree(h);
+                return;
+            }
+            ptr::copy_nonoverlapping(dib.as_ptr(), p as *mut u8, dib.len());
+            GlobalUnlock(h);
+            if SetClipboardData(CF_FMT_DIB, h).is_null() {
+                GlobalFree(h);
+            }
+        }
+    }
+
+    /// 以 CF_HDROP 写入单个路径（同时供资源管理器等粘贴文件/目录）。
+    unsafe fn set_hdrop_unlocked(path: &str) {
+        unsafe {
+            let w: Vec<u16> = path.encode_utf16().collect();
+            let header = 20usize;
+            let bytes = header + (w.len() + 2) * 2;
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if h.is_null() {
+                return;
+            }
+            let p = GlobalLock(h);
+            if p.is_null() {
+                GlobalFree(h);
+                return;
+            }
+            let base = p as *mut u8;
+            ptr::write_bytes(base, 0, bytes);
+            // DROPFILES { pFiles: u32, pt: POINT, fNC: i32, fWide: i32 }
+            let mut off = 0usize;
+            ptr::copy_nonoverlapping((header as u32).to_le_bytes().as_ptr(), base, 4);
+            off += 4;
+            // pt.x, pt.y, fNC 保持 0
+            off += 12;
+            ptr::copy_nonoverlapping(1i32.to_le_bytes().as_ptr(), base.add(off), 4);
+            off += 4;
+            ptr::copy_nonoverlapping(w.as_ptr() as *const u8, base.add(off), w.len() * 2);
+            GlobalUnlock(h);
+            if SetClipboardData(CF_FMT_HDROP, h).is_null() {
+                GlobalFree(h);
+            }
+        }
+    }
+
+    fn copy_item_to_clipboard(hwnd: HWND, root: &Path, item: &ClipItem) {
+        unsafe {
+            if !open_clipboard_retry(hwnd) {
+                return;
+            }
+            EmptyClipboard();
+            match item.kind {
+                ClipKind::Text => set_unicode_unlocked(&item.text),
+                ClipKind::Image => {
+                    if let Some(path) = image_full_path(root, item) {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            if bytes.len() > 14 && &bytes[0..2] == b"BM" {
+                                set_dib_unlocked(&bytes[14..]);
+                            }
+                        }
+                    }
+                }
+                ClipKind::Video | ClipKind::Dir | ClipKind::File => {
+                    set_hdrop_unlocked(&item.text);
+                    set_unicode_unlocked(&item.text);
+                }
+            }
+            CloseClipboard();
+            let seq = GetClipboardSequenceNumber();
+            STATE.with(|c| {
+                c.borrow_mut().skip_seq = Some(seq);
+            });
+        }
+    }
+
+    fn hide_panel(hwnd: HWND) {
+        STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            st.visible = false;
+            st.items.clear();
+            st.view.clear();
+            st.query.clear();
+            st.selected = 0;
+            st.scroll = 0;
+            st.drag = None;
+            st.modal_open = false;
+            st.notice = None;
+            st.context_menu = None;
+            st.hover = None;
+            st.tracking_leave = false;
+        });
+        unsafe {
+            KillTimer(hwnd, TIMER_HOVER);
+            hide_tooltip();
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    /// 将输入法组合串 / 候选窗定位到面板顶部搜索框位置，避免候选框出现在屏幕左上角。
+    fn place_ime_window(hwnd: HWND) {
+        // 防止 ImmSetCompositionWindow / ImmSetCandidateWindow 同步回调 WM_IME_* 后递归重入。
+        if IME_PLACING.with(|f| f.get()) {
+            return;
+        }
+        IME_PLACING.with(|f| f.set(true));
+        place_ime_window_inner(hwnd);
+        IME_PLACING.with(|f| f.set(false));
+    }
+
+    fn place_ime_window_inner(hwnd: HWND) {
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if himc.is_null() {
+                return;
+            }
+            let area = RECT {
+                left: 12,
+                top: SEARCH_Y,
+                right: PANEL_W - 12,
+                bottom: SEARCH_Y + SEARCH_H,
+            };
+            let pos = POINT {
+                x: 24,
+                y: SEARCH_Y + 6,
+            };
+            let cf = COMPOSITIONFORM {
+                dwStyle: CFS_RECT,
+                ptCurrentPos: pos,
+                rcArea: area,
+            };
+            ImmSetCompositionWindow(himc, &cf);
+            let cand = CANDIDATEFORM {
+                dwIndex: 0,
+                dwStyle: CFS_EXCLUDE,
+                ptCurrentPos: POINT {
+                    x: 24,
+                    y: SEARCH_Y + SEARCH_H,
+                },
+                rcArea: area,
+            };
+            ImmSetCandidateWindow(himc, &cand);
+            ImmReleaseContext(hwnd, himc);
+        }
+    }
+
+    unsafe fn position_panel(hwnd: HWND, fg: HWND) {
+        unsafe {
+            let mut anchor: POINT = std::mem::zeroed();
+            let mut found = false;
+            // 优先使用目标窗口的插入光标位置（rcCaret 为窗口客户区坐标，需换算到屏幕坐标）。
+            if !fg.is_null() {
+                let tid = GetWindowThreadProcessId(fg, ptr::null_mut());
+                if tid != 0 {
+                    let mut gti: GUITHREADINFO = std::mem::zeroed();
+                    gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                    if GetGUIThreadInfo(tid, &mut gti) != 0 && !gti.hwndCaret.is_null() {
+                        let mut pt = POINT {
+                            x: gti.rcCaret.left,
+                            y: gti.rcCaret.bottom,
+                        };
+                        if ClientToScreen(gti.hwndCaret, &mut pt) != 0 {
+                            anchor = pt;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            if !found && GetCursorPos(&mut anchor) == 0 {
+                anchor.x = 960;
+                anchor.y = 540;
+            }
+            // 以输入位置所在显示器的可用工作区为边界（兼容多显示器与任务栏）。
+            let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let (left, top, right, bottom) = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mi) != 0
+            {
+                (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+            } else {
+                let mut wa: RECT = std::mem::zeroed();
+                let ok = SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    &mut wa as *mut RECT as *mut c_void,
+                    0,
+                );
+                if ok != 0 {
+                    (wa.left, wa.top, wa.right, wa.bottom)
+                } else {
+                    (0, 0, 1920, 1080)
+                }
+            };
+            let margin = 8;
+            let gap = 10;
+            // 从输入位置上方弹出时额外多留一段距离（给输入法候选窗 / 多行输入框留出空间），
+            // 避免面板下沿盖住正在输入的位置。
+            let gap_up = gap + 28;
+            // 根据输入位置到屏幕上下边的距离：下方空间足够则显示在输入位置下方，否则显示在上方。
+            let space_below = bottom - anchor.y;
+            let space_above = anchor.y - top;
+            let needed_below = PANEL_H + gap + margin;
+            let needed_above = PANEL_H + gap_up + margin;
+            let y = if space_below >= needed_below {
+                anchor.y + gap
+            } else if space_above >= needed_above {
+                anchor.y - PANEL_H - gap_up
+            } else if space_below >= space_above {
+                anchor.y + gap
+            } else {
+                anchor.y - PANEL_H - gap_up
+            };
+            let y = y.clamp(top + margin, (bottom - PANEL_H - margin).max(top + margin));
+            // 水平方向按输入位置到左右边的距离选择展开方向，并夹取在工作区内。
+            let dist_right = right - anchor.x;
+            let x = if dist_right >= PANEL_W + margin {
+                anchor.x
+            } else if anchor.x - left >= PANEL_W + margin {
+                anchor.x - PANEL_W
+            } else {
+                (right - PANEL_W - margin).max(left + margin)
+            };
+            let x = x.clamp(left + margin, (right - PANEL_W - margin).max(left + margin));
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                PANEL_W,
+                PANEL_H,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn show_panel(hwnd: HWND) {
+        unsafe {
+            let prev = GetForegroundWindow();
+            STATE.with(|c| {
+                let mut st = c.borrow_mut();
+                if !prev.is_null() && prev != hwnd {
+                    st.prev_fg = prev;
+                }
+                let root = st.root.clone();
+                st.visible = true;
+                st.query.clear();
+                st.selected = 0;
+                st.scroll = 0;
+                st.notice = None;
+                st.drag = None;
+                st.context_menu = None;
+                st.hover = None;
+                st.tracking_leave = false;
+                reload_state(&mut st, &root);
+            });
+            KillTimer(hwnd, TIMER_HOVER);
+            hide_tooltip();
+            position_panel(hwnd, prev);
+            ShowWindow(hwnd, SW_SHOW);
+            let fg = if prev.is_null() { hwnd } else { prev };
+            let fg_tid = if fg.is_null() || fg == hwnd {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, ptr::null_mut())
+            };
+            let cur = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, 1) != 0;
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            if attached {
+                AttachThreadInput(cur, fg_tid, 0);
+            }
+            place_ime_window(hwnd);
+            InvalidateRect(hwnd, ptr::null(), 1);
+        }
+    }
+
+    fn toggle_panel(hwnd: HWND) {
+        let visible = STATE.with(|c| c.borrow().visible);
+        if visible {
+            hide_panel(hwnd);
+        } else {
+            show_panel(hwnd);
+        }
+    }
+
+    fn on_clipboard_update(hwnd: HWND) {
+        let (skip, visible, root) = STATE.with(|c| {
+            let st = c.borrow();
+            (st.skip_seq, st.visible, st.root.clone())
+        });
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if skip == Some(seq) {
+            return;
+        }
+        if !open_clipboard_retry(hwnd) {
+            return;
+        }
+        let item = unsafe { read_clipboard_item(&root) };
+        unsafe {
+            CloseClipboard();
+        }
+        let Some(item) = item else {
+            return;
+        };
+        let max = MAX_ITEMS.load(Ordering::Relaxed);
+        match push_capture(&root, item, max) {
+            Ok(true) => {
+                if visible {
+                    STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        reload_state(&mut st, &root);
+                    });
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(e) => eprintln!("[WanxTools] 保存剪贴板记录失败：{e}"),
+        }
+    }
+
+    unsafe fn send_key(vk: u16, up: bool) {
+        unsafe {
+            let mut input: INPUT = std::mem::zeroed();
+            input.r#type = INPUT_KEYBOARD;
+            input.Anonymous.ki = KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// 恢复前台到弹出面板前的窗口并注入 Ctrl+V，把选中的剪贴板内容回填到原输入位置。
+    unsafe fn restore_and_paste(prev: HWND) {
+        unsafe {
+            if prev.is_null() || IsWindow(prev) == 0 {
+                return;
+            }
+            let cur = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, ptr::null_mut())
+            };
+            let prev_tid = GetWindowThreadProcessId(prev, ptr::null_mut());
+            let a_fg = fg_tid != 0 && fg_tid != cur && AttachThreadInput(cur, fg_tid, 1) != 0;
+            let a_prev = prev_tid != 0
+                && prev_tid != cur
+                && prev_tid != fg_tid
+                && AttachThreadInput(cur, prev_tid, 1) != 0;
+            SetForegroundWindow(prev);
+            SetFocus(prev);
+            if a_prev {
+                AttachThreadInput(cur, prev_tid, 0);
+            }
+            if a_fg {
+                AttachThreadInput(cur, fg_tid, 0);
+            }
+            // 等待目标窗口重新获得焦点后再注入粘贴，避免按键落到错误窗口。
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            send_key(0x11, false); // Ctrl down
+            send_key(VK_V as u16, false);
+            send_key(VK_V as u16, true);
+            send_key(0x11, true); // Ctrl up
+        }
+    }
+
+    fn copy_view_pos_and_hide(hwnd: HWND, pos: usize) {
+        let (item, root, prev) = STATE.with(|c| {
+            let st = c.borrow();
+            (
+                st.view
+                    .get(pos)
+                    .and_then(|&i| st.items.get(i))
+                    .cloned(),
+                st.root.clone(),
+                st.prev_fg,
+            )
+        });
+        if let Some(item) = item {
+            copy_item_to_clipboard(hwnd, &root, &item);
+            hide_panel(hwnd);
+            unsafe {
+                restore_and_paste(prev);
+            }
+        }
+    }
+
+    fn pick_directory(owner: HWND, title: &str) -> Option<String> {
+        unsafe {
+            let hr = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let owned = hr == 0;
+            let t = wide(title);
+            let mut display = vec![0u16; 260];
+            let bi = BROWSEINFOW {
+                hwndOwner: owner,
+                pidlRoot: ptr::null_mut(),
+                pszDisplayName: display.as_mut_ptr(),
+                lpszTitle: t.as_ptr(),
+                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                lpfn: None,
+                lParam: 0,
+                iImage: 0,
+            };
+            let pidl = SHBrowseForFolderW(&bi);
+            let mut out = None;
+            if !pidl.is_null() {
+                let mut path = vec![0u16; 1024];
+                if SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0 {
+                    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+                    let s = String::from_utf16_lossy(&path[..end]);
+                    if !s.is_empty() {
+                        out = Some(s);
+                    }
+                }
+                CoTaskMemFree(pidl as *const c_void);
+            }
+            if owned {
+                CoUninitialize();
+            }
+            out
+        }
+    }
+
+    fn on_key_down(hwnd: HWND, vk: u32) {
+        // 右键菜单打开时优先处理：Esc 关闭，其余按键不触发列表操作。
+        let menu_open = STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            if st.context_menu.is_some() {
+                if vk == VK_ESCAPE {
+                    st.context_menu = None;
+                    true
+                } else {
+                    true
+                }
+            } else {
+                false
+            }
+        });
+        if menu_open {
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+            return;
+        }
+        let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL) } < 0;
+        let shift = unsafe { GetAsyncKeyState(VK_SHIFT) } < 0;
+        match vk {
+            VK_ESCAPE => {
+                hide_panel(hwnd);
+            }
+            VK_TAB => {
+                let root = STATE.with(|c| c.borrow().root.clone());
+                STATE.with(|c| {
+                    let mut st = c.borrow_mut();
+                    if st.groups.is_empty() {
+                        return;
+                    }
+                    let n = st.groups.len();
+                    st.active = if shift {
+                        (st.active + n - 1) % n
+                    } else {
+                        (st.active + 1) % n
+                    };
+                    st.query.clear();
+                    load_active(&mut st, &root);
+                });
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                }
+            }
+            VK_UP => {
+                let changed = STATE.with(|c| {
+                    let mut st = c.borrow_mut();
+                    if st.view.is_empty() {
+                        return false;
+                    }
+                    st.notice = None;
+                    if st.selected > 0 {
+                        st.selected -= 1;
+                    }
+                    ensure_selected_visible(&mut st);
+                    true
+                });
+                if changed {
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                }
+            }
+            VK_DOWN => {
+                let changed = STATE.with(|c| {
+                    let mut st = c.borrow_mut();
+                    if st.view.is_empty() {
+                        return false;
+                    }
+                    st.notice = None;
+                    if st.selected + 1 < st.view.len() {
+                        st.selected += 1;
+                    }
+                    ensure_selected_visible(&mut st);
+                    true
+                });
+                if changed {
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                }
+            }
+            VK_RETURN => {
+                let pos = STATE.with(|c| c.borrow().selected);
+                copy_view_pos_and_hide(hwnd, pos);
+            }
+            VK_BACK => {
+                let changed = STATE.with(|c| {
+                    let mut st = c.borrow_mut();
+                    if st.query.pop().is_some() {
+                        st.selected = 0;
+                        st.scroll = 0;
+                        rebuild_view(&mut st);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                }
+            }
+            0x31..=0x39 if ctrl => {
+                let pos = (vk - 0x31) as usize;
+                let valid = STATE.with(|c| {
+                    let st = c.borrow();
+                    pos < st.view.len()
+                });
+                if valid {
+                    copy_view_pos_and_hide(hwnd, pos);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_char(hwnd: HWND, ch: u32) {
+        if ch < 0x20 || ch == 0x7F {
+            return;
+        }
+        let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL) } < 0;
+        let alt = unsafe { GetAsyncKeyState(VK_MENU) } < 0;
+        if ctrl || alt {
+            return;
+        }
+        let Some(c) = char::from_u32(ch) else {
+            return;
+        };
+        let changed = STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.query.chars().count() >= MAX_QUERY_CHARS {
+                return false;
+            }
+            st.query.push(c);
+            st.selected = 0;
+            st.scroll = 0;
+            st.notice = None;
+            rebuild_view(&mut st);
+            true
+        });
+        if changed {
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+        }
+    }
+
+    fn on_wheel(hwnd: HWND, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let changed = STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.view.len() <= LIST_ROWS {
+                return false;
+            }
+            let max_scroll = (st.view.len() - LIST_ROWS) as i32;
+            let step = if delta > 0 { -1 } else { 1 };
+            let next = (st.scroll as i32 + step).clamp(0, max_scroll) as usize;
+            if next != st.scroll {
+                st.scroll = next;
+                true
+            } else {
+                false
+            }
+        });
+        if changed {
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+        }
+    }
+
+    /// 判断坐标是否命中面板内的交互控件（分组标签栏空白处等非控件区域可拖动窗口）。
+    fn hit_control(x: i32, y: i32) -> bool {
+        if y >= TAB_Y && y <= TAB_Y + TAB_H {
+            let set_x = settings_button_x();
+            if x >= set_x && x <= set_x + SET_W {
+                return true;
+            }
+            return STATE.with(|c| {
+                let st = c.borrow();
+                let tabs = visible_tabs(&st.groups);
+                tabs.iter().any(|&(tx, tw)| x >= tx && x <= tx + tw)
+            });
+        }
+        if y >= SEARCH_Y && y <= SEARCH_Y + SEARCH_H && x >= 12 && x <= PANEL_W - 12 {
+            return true;
+        }
+        if y >= LIST_TOP && y < LIST_TOP + LIST_ROWS as i32 * ROW_H && x >= 12 && x <= PANEL_W - 12
+        {
+            return true;
+        }
+        false
+    }
+
+    fn on_click(hwnd: HWND, x: i32, y: i32) {
+        hide_tooltip();
+        kill_hover_timer(hwnd);
+        STATE.with(|c| {
+            c.borrow_mut().hover = None;
+        });
+        // 顶部选项卡与设置按钮
+        if y >= TAB_Y && y <= TAB_Y + TAB_H {
+            let set_x = settings_button_x();
+            if x >= set_x && x <= set_x + SET_W {
+                hide_panel(hwnd);
+                OPEN_SETTINGS.store(true, Ordering::Release);
+                return;
+            }
+            let tabs = STATE.with(|c| {
+                let st = c.borrow();
+                visible_tabs(&st.groups)
+            });
+            for (i, &(tx, tw)) in tabs.iter().enumerate() {
+                if x < tx || x > tx + tw {
+                    continue;
+                }
+                STATE.with(|c| {
+                    let mut st = c.borrow_mut();
+                    if st.active != i {
+                        let root = st.root.clone();
+                        st.active = i;
+                        st.query.clear();
+                        st.notice = None;
+                        st.context_menu = None;
+                        load_active(&mut st, &root);
+                    }
+                });
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                }
+                return;
+            }
+            return;
+        }
+        // 列表行点击：确认复制并隐藏面板
+        if y >= LIST_TOP && y < LIST_TOP + LIST_ROWS as i32 * ROW_H && x >= 12 && x <= PANEL_W - 12
+        {
+            let row = ((y - LIST_TOP) / ROW_H) as usize;
+            if row < LIST_ROWS {
+                let pos = STATE.with(|c| {
+                    let st = c.borrow();
+                    let pos = st.scroll + row;
+                    if pos < st.view.len() {
+                        Some(pos)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(pos) = pos {
+                    copy_view_pos_and_hide(hwnd, pos);
+                }
+            }
+        }
+    }
+
+    /// 仅默认分组（「剪切板」）的列表项支持右键菜单：删除 / 添加到分组[xxx] / 导出。
+    fn on_right_click(hwnd: HWND, x: i32, y: i32) {
+        hide_tooltip();
+        kill_hover_timer(hwnd);
+        STATE.with(|c| {
+            c.borrow_mut().hover = None;
+        });
+        let info = STATE.with(|c| {
+            let st = c.borrow();
+            let is_default = st
+                .groups
+                .get(st.active)
+                .map(|g| g.id == DEFAULT_GROUP_ID)
+                .unwrap_or(false);
+            if !is_default {
+                return None;
+            }
+            if y < LIST_TOP
+                || y >= LIST_TOP + LIST_ROWS as i32 * ROW_H
+                || x < 12
+                || x > PANEL_W - 12
+            {
+                return None;
+            }
+            let row = ((y - LIST_TOP) / ROW_H) as usize;
+            let pos = st.scroll + row;
+            if pos >= st.view.len() {
+                return None;
+            }
+            let item = st.items.get(st.view[pos])?.clone();
+            let others: Vec<ClipGroup> = st
+                .groups
+                .iter()
+                .filter(|g| g.id != DEFAULT_GROUP_ID)
+                .cloned()
+                .collect();
+            Some((pos, item, others))
+        });
+        let Some((pos, item, others)) = info else {
+            STATE.with(|c| c.borrow_mut().context_menu = None);
+            unsafe {
+                InvalidateRect(hwnd, ptr::null(), 1);
+            }
+            return;
+        };
+        let mut entries = vec![ClipMenuEntry::Item {
+            label: "删除".into(),
+            action: ClipMenuAction::Delete,
+        }];
+        if !others.is_empty() {
+            entries.push(ClipMenuEntry::Separator);
+            for g in &others {
+                entries.push(ClipMenuEntry::Item {
+                    label: format!("添加到分组[{}]", g.name),
+                    action: ClipMenuAction::AddTo {
+                        group_id: g.id.clone(),
+                        name: g.name.clone(),
+                    },
+                });
+            }
+        }
+        entries.push(ClipMenuEntry::Separator);
+        entries.push(ClipMenuEntry::Item {
+            label: "导出".into(),
+            action: ClipMenuAction::Export,
+        });
+        let w = MENU_W;
+        let h = menu_height(&entries);
+        let mx = x.clamp(6, (PANEL_W - w - 6).max(6));
+        let my = y.clamp(6, (PANEL_H - h - 6).max(6));
+        STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            st.selected = pos;
+            st.notice = None;
+            st.context_menu = Some(ClipContextMenu {
+                x: mx,
+                y: my,
+                w,
+                h,
+                item_id: item.id.clone(),
+                entries,
+                hover: None,
+            });
+        });
+        unsafe {
+            InvalidateRect(hwnd, ptr::null(), 1);
+        }
+    }
+
+    /// 执行自实现右键菜单选中的动作。
+    fn run_menu_action(hwnd: HWND, action: ClipMenuAction, item_id: &str) {
+        let root = STATE.with(|c| c.borrow().root.clone());
+        let mut notice: Option<String> = None;
+        match action {
+            ClipMenuAction::Delete => {
+                match store::remove_item(&root, DEFAULT_GROUP_ID, item_id) {
+                    Ok(()) => notice = Some("已删除该条记录".into()),
+                    Err(e) => notice = Some(format!("删除失败：{e}")),
+                }
+            }
+            ClipMenuAction::AddTo {
+                group_id,
+                name,
+            } => match store::add_item_copy(&root, DEFAULT_GROUP_ID, item_id, &group_id) {
+                Ok(_) => notice = Some(format!("已添加到分组「{name}」")),
+                Err(e) => notice = Some(format!("添加失败：{e}")),
+            },
+            ClipMenuAction::Export => {
+                STATE.with(|c| c.borrow_mut().modal_open = true);
+                let dir = pick_directory(hwnd, "选择导出目录");
+                STATE.with(|c| c.borrow_mut().modal_open = false);
+                if let Some(dir) = dir {
+                    match store::export_item_txt(
+                        &root,
+                        DEFAULT_GROUP_ID,
+                        item_id,
+                        Path::new(&dir),
+                    ) {
+                        Ok(p) => notice = Some(format!("已导出：{}", p.display())),
+                        Err(e) => notice = Some(format!("导出失败：{e}")),
+                    }
+                }
+            }
+        }
+        STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            st.notice = notice;
+            st.context_menu = None;
+            reload_state(&mut st, &root);
+        });
+        unsafe {
+            InvalidateRect(hwnd, ptr::null(), 1);
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_ERASEBKGND => 1,
+                WM_PAINT => {
+                    paint_panel(hwnd);
+                    0
+                }
+                WM_ACTIVATE => {
+                    let inactive = (wparam & 0xFFFF) as u32 == 0;
+                    if inactive {
+                        let should_hide = STATE.with(|c| {
+                            let st = c.borrow();
+                            st.visible && !st.modal_open && st.drag.is_none()
+                        });
+                        if should_hide {
+                            hide_panel(hwnd);
+                        }
+                    }
+                    0
+                }
+                WM_APP_TOGGLE => {
+                    toggle_panel(hwnd);
+                    0
+                }
+                WM_APP_HIDE => {
+                    hide_panel(hwnd);
+                    0
+                }
+                WM_APP_RELOAD => {
+                    hide_tooltip();
+                    let visible = STATE.with(|c| c.borrow().visible);
+                    if visible {
+                        let root = STATE.with(|c| c.borrow().root.clone());
+                        STATE.with(|c| {
+                            let mut st = c.borrow_mut();
+                            reload_state(&mut st, &root);
+                        });
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                    0
+                }
+                WM_APP_QUIT => {
+                    PostQuitMessage(0);
+                    0
+                }
+                WM_CLIPBOARDUPDATE => {
+                    on_clipboard_update(hwnd);
+                    0
+                }
+                WM_KEYDOWN => {
+                    on_key_down(hwnd, wparam as u32);
+                    0
+                }
+                WM_CHAR => {
+                    on_char(hwnd, wparam as u32);
+                    0
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) as u16 as i16) as i32;
+                    on_wheel(hwnd, delta);
+                    0
+                }
+                WM_LBUTTONDOWN => {
+                    let x = (lparam & 0xFFFF) as i16 as i32;
+                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    hide_tooltip();
+                    KillTimer(hwnd, TIMER_HOVER);
+                    STATE.with(|c| {
+                        c.borrow_mut().hover = None;
+                    });
+                    // 右键菜单打开时先处理菜单点击 / 点击外部关闭。
+                    let menu_click = STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        if let Some(menu) = st.context_menu.clone() {
+                            let action = menu_hit(&menu, x, y).and_then(|ix| match &menu.entries[ix] {
+                                ClipMenuEntry::Item { action, .. } => Some(action.clone()),
+                                ClipMenuEntry::Separator => None,
+                            });
+                            st.context_menu = None;
+                            Some((action, menu.item_id.clone()))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((action, item_id)) = menu_click {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                        if let Some(action) = action {
+                            run_menu_action(hwnd, action, &item_id);
+                        }
+                        return 0;
+                    }
+                    if hit_control(x, y) {
+                        on_click(hwnd, x, y);
+                    } else {
+                        // 非控件区域（分组标签空白处、底部空白等）按下：开始拖动窗口（不记录位置）。
+                        let mut pt: POINT = std::mem::zeroed();
+                        GetCursorPos(&mut pt);
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetWindowRect(hwnd, &mut rc);
+                        STATE.with(|c| {
+                            c.borrow_mut().drag = Some((pt, rc.left, rc.top));
+                        });
+                        SetCapture(hwnd);
+                    }
+                    0
+                }
+                WM_MOUSEMOVE => {
+                    let x = (lparam & 0xFFFF) as i16 as i32;
+                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    // 右键菜单打开时只重绘鼠标离开 / 进入的菜单项区域，避免整窗重绘造成闪烁。
+                    let menu_invalid = STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        let menu = st.context_menu.as_mut()?;
+                        let hover = menu_hit(menu, x, y);
+                        if menu.hover == hover {
+                            return Some(Vec::new());
+                        }
+                        let mut rects = Vec::new();
+                        for ix in [menu.hover, hover].into_iter().flatten() {
+                            let (ex, ey, ew, eh) = menu_entry_rect(menu, ix);
+                            rects.push(RECT {
+                                left: ex,
+                                top: ey - 2,
+                                right: ex + ew,
+                                bottom: ey + eh + 2,
+                            });
+                        }
+                        menu.hover = hover;
+                        Some(rects)
+                    });
+                    if let Some(rects) = menu_invalid {
+                        for r in rects {
+                            InvalidateRect(hwnd, &r, 0);
+                        }
+                        return 0;
+                    }
+                    let drag = STATE.with(|c| c.borrow().drag);
+                    if let Some((origin, wx, wy)) = drag {
+                        let mut pt: POINT = std::mem::zeroed();
+                        GetCursorPos(&mut pt);
+                        let dx = pt.x - origin.x;
+                        let dy = pt.y - origin.y;
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            wx + dx,
+                            wy + dy,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                        hide_tooltip();
+                        return 0;
+                    }
+                    // 悬停跟踪：停留 500ms 后在条目上 / 下方显示详情浮窗。
+                    let tracking = STATE.with(|c| c.borrow().tracking_leave);
+                    if !tracking {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut tme);
+                        STATE.with(|c| {
+                            c.borrow_mut().tracking_leave = true;
+                        });
+                    }
+                    let hover_changed = STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        if !st.visible {
+                            return false;
+                        }
+                        let next = hover_at(&st, x, y);
+                        if st.hover != next {
+                            st.hover = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if hover_changed {
+                        hide_tooltip();
+                        let has_hover = STATE.with(|c| c.borrow().hover.is_some());
+                        if has_hover {
+                            SetTimer(hwnd, TIMER_HOVER, HOVER_DELAY_MS, None);
+                        } else {
+                            KillTimer(hwnd, TIMER_HOVER);
+                        }
+                    }
+                    0
+                }
+                WM_MOUSELEAVE => {
+                    STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        st.tracking_leave = false;
+                        st.hover = None;
+                    });
+                    KillTimer(hwnd, TIMER_HOVER);
+                    hide_tooltip();
+                    0
+                }
+                WM_TIMER => {
+                    if wparam == TIMER_HOVER {
+                        KillTimer(hwnd, TIMER_HOVER);
+                        let mut pt: POINT = std::mem::zeroed();
+                        GetCursorPos(&mut pt);
+                        ScreenToClient(hwnd, &mut pt);
+                        let target = STATE.with(|c| {
+                            let mut st = c.borrow_mut();
+                            if !st.visible || st.context_menu.is_some() || st.drag.is_some() {
+                                st.hover = None;
+                                return None;
+                            }
+                            let current = hover_at(&st, pt.x, pt.y);
+                            st.hover = current;
+                            current
+                        });
+                        match target {
+                            Some(t) => show_tooltip(hwnd, t),
+                            None => hide_tooltip(),
+                        }
+                    }
+                    0
+                }
+                WM_LBUTTONUP => {
+                    let dragging = STATE.with(|c| c.borrow_mut().drag.take().is_some());
+                    if dragging {
+                        ReleaseCapture();
+                    }
+                    0
+                }
+                WM_RBUTTONUP => {
+                    let x = (lparam & 0xFFFF) as i16 as i32;
+                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    on_right_click(hwnd, x, y);
+                    0
+                }
+                WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_NOTIFY => {
+                    place_ime_window(hwnd);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    unsafe extern "system" fn low_level_keyboard(
+        n_code: i32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if n_code >= HC_ACTION as i32 && REPLACE_WIN_V.load(Ordering::Relaxed) {
+                let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
+                if kb.flags & LLKHF_INJECTED == 0 {
+                    let wp = w_param as u32;
+                    let is_down = wp == WM_KEYDOWN as u32 || wp == WM_SYSKEYDOWN as u32;
+                    let is_up = wp == WM_KEYUP as u32 || wp == WM_SYSKEYUP as u32;
+                    // 吞掉触发 Win+V 后的 Win 键抬起，防止开始菜单弹出。
+                    // 同时向系统补发一次「按住 Ctrl 的 Win 抬起」：既清除系统认为 Win 仍按下的
+                    // 残留状态（否则第二次 Win+V 会失效），也避免开始菜单被唤起。
+                    if (kb.vkCode == VK_LWIN as u32 || kb.vkCode == VK_RWIN as u32)
+                        && WIN_V_SWALLOW.load(Ordering::Relaxed)
+                    {
+                        if is_up {
+                            WIN_V_SWALLOW.store(false, Ordering::Relaxed);
+                            WIN_V_DOWN.store(false, Ordering::Relaxed);
+                            send_key(0x11, false); // Ctrl down
+                            send_key(kb.vkCode as u16, true); // 合成 Win up 清除系统状态
+                            send_key(0x11, true); // Ctrl up
+                            return 1;
+                        }
+                        if is_down {
+                            // 在 Win 仍被按住期间再次按键，继续保持吞掉状态。
+                            return 1;
+                        }
+                    }
+                    if kb.vkCode == VK_V {
+                        if is_down {
+                            let win = GetAsyncKeyState(VK_LWIN) < 0
+                                || GetAsyncKeyState(VK_RWIN) < 0;
+                            let ctrl = GetAsyncKeyState(VK_CONTROL) < 0;
+                            let alt = GetAsyncKeyState(VK_MENU) < 0;
+                            if win && !ctrl && !alt {
+                                WIN_V_SWALLOW.store(true, Ordering::Relaxed);
+                                if !WIN_V_DOWN.swap(true, Ordering::Relaxed) {
+                                    let raw = PANEL_HWND.load(Ordering::Acquire);
+                                    if raw != 0 {
+                                        PostMessageW(raw as HWND, WM_APP_TOGGLE, 0, 0);
+                                    }
+                                }
+                                return 1;
+                            }
+                        } else if is_up {
+                            if WIN_V_DOWN.swap(false, Ordering::Relaxed) {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            CallNextHookEx(ptr::null_mut(), n_code, w_param, l_param)
+        }
+    }
+
+    fn service_loop(ready: mpsc::SyncSender<Result<(), String>>) {
+        unsafe {
+            let hmod = GetModuleHandleW(ptr::null());
+            let class_name = wide("WanxClipboardPanelWindow");
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hmod,
+                hIcon: ptr::null_mut(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            let _ = RegisterClassW(&wc);
+            let title = wide("WanxClipboardPanel");
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                PANEL_W,
+                PANEL_H,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hmod,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                let _ = ready.send(Err("无法创建剪贴板面板窗口".into()));
+                UnregisterClassW(class_name.as_ptr(), hmod);
+                return;
+            }
+            // 窗口本身 8px 圆角（CreateRoundRectRgn 的椭圆宽高为圆角直径 2×8=16）。
+            let rgn = CreateRoundRectRgn(0, 0, PANEL_W + 1, PANEL_H + 1, 16, 16);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            // 创建悬停详情浮窗（置顶、不抢焦点、初始隐藏）。
+            let tip_class = wide("WanxClipboardTipWindow");
+            let tip_wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(tip_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hmod,
+                hIcon: ptr::null_mut(),
+                hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: tip_class.as_ptr(),
+            };
+            let _ = RegisterClassW(&tip_wc);
+            let tip_title = wide("WanxClipboardTip");
+            let tip_hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                tip_class.as_ptr(),
+                tip_title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                TIP_W,
+                80,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                hmod,
+                ptr::null(),
+            );
+            TIP_HWND.store(tip_hwnd as isize, Ordering::Release);
+            AddClipboardFormatListener(hwnd);
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), hmod, 0);
+            if hook.is_null() {
+                eprintln!("[WanxTools] 剪贴板工具：Win+V 键盘钩子安装失败，替换 Win+V 功能不可用");
+            }
+            PANEL_HWND.store(hwnd as isize, Ordering::Release);
+            let _ = ready.send(Ok(()));
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if !hook.is_null() {
+                UnhookWindowsHookEx(hook);
+            }
+            RemoveClipboardFormatListener(hwnd);
+            if !tip_hwnd.is_null() {
+                DestroyWindow(tip_hwnd);
+            }
+            TIP_HWND.store(0, Ordering::Release);
+            UnregisterClassW(tip_class.as_ptr(), hmod);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), hmod);
+            PANEL_HWND.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn take_open_settings_request() -> bool {
+        OPEN_SETTINGS.swap(false, Ordering::AcqRel)
+    }
+
+    fn post_panel(msg: u32) {
+        let raw = PANEL_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, msg, 0, 0);
+            }
+        }
+    }
+
+    pub struct ClipboardService {
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl ClipboardService {
+        pub fn start(settings: ClipboardSettings) -> Result<Self, String> {
+            MAX_ITEMS.store(settings.max_items, Ordering::Relaxed);
+            REPLACE_WIN_V.store(settings.replace_win_v, Ordering::Relaxed);
+            WIN_V_DOWN.store(false, Ordering::Relaxed);
+            WIN_V_SWALLOW.store(false, Ordering::Relaxed);
+            OPEN_SETTINGS.store(false, Ordering::Relaxed);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let thread = std::thread::Builder::new()
+                .name("wanx-clipboard-panel".into())
+                .spawn(move || service_loop(ready_tx))
+                .map_err(|e| format!("无法启动剪贴板面板线程：{e}"))?;
+            match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+                Ok(Ok(())) => Ok(Self {
+                    thread: Some(thread),
+                }),
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    Err(e)
+                }
+                Err(_) => {
+                    post_panel(WM_APP_QUIT);
+                    let _ = thread.join();
+                    Err("剪贴板面板线程启动超时".into())
+                }
+            }
+        }
+
+        pub fn toggle(&self) {
+            post_panel(WM_APP_TOGGLE);
+        }
+
+        pub fn hide(&self) {
+            post_panel(WM_APP_HIDE);
+        }
+
+        pub fn update(&self, settings: ClipboardSettings) {
+            MAX_ITEMS.store(settings.max_items, Ordering::Relaxed);
+            let replace = settings.replace_win_v;
+            REPLACE_WIN_V.store(replace, Ordering::Relaxed);
+            if !replace {
+                WIN_V_DOWN.store(false, Ordering::Relaxed);
+                WIN_V_SWALLOW.store(false, Ordering::Relaxed);
+            }
+            post_panel(WM_APP_RELOAD);
+        }
+    }
+
+    impl Drop for ClipboardService {
+        fn drop(&mut self) {
+            post_panel(WM_APP_QUIT);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod platform {
+    use super::*;
+
+    pub struct ClipboardService;
+
+    impl ClipboardService {
+        pub fn start(_settings: ClipboardSettings) -> Result<Self, String> {
+            Err("剪贴板工具仅支持 Windows".into())
+        }
+        pub fn toggle(&self) {}
+        pub fn hide(&self) {}
+        pub fn update(&self, _settings: ClipboardSettings) {}
+    }
+
+    pub fn take_open_settings_request() -> bool {
+        false
+    }
+}
+
+pub use platform::{ClipboardService, take_open_settings_request};
