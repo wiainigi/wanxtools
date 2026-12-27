@@ -676,6 +676,34 @@ pub fn remove_item(root: &Path, group_id: &str, item_id: &str) -> Result<(), Str
     write_items_unlocked(root, group_id, &items)
 }
 
+/// 批量删除指定分组中的若干条目（同时删除对应图片文件），返回实际删除数量。
+pub fn remove_items(root: &Path, group_id: &str, item_ids: &[String]) -> Result<usize, String> {
+    if item_ids.is_empty() {
+        return Ok(0);
+    }
+    let _guard = lock();
+    let mut items = read_items_unlocked(root, group_id);
+    let before = items.len();
+    let mut removed = Vec::new();
+    items.retain(|item| {
+        if item_ids.iter().any(|id| id == &item.id) {
+            removed.push(item.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let count = before - items.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    for item in &removed {
+        remove_image_unlocked(root, item);
+    }
+    write_items_unlocked(root, group_id, &items)?;
+    Ok(count)
+}
+
 /// 把条目复制到另一个分组（值复制而非引用：图片文件独立复制，删除互不影响）。
 pub fn add_item_copy(
     root: &Path,
@@ -697,6 +725,14 @@ pub fn add_item_copy(
     let mut copied = src.clone();
     copied.id = new_id.clone();
     copied.created_at = now_ms();
+    // 添加到分组后作为快捷短语展示：名称固定取内容前 10 个字符。
+    copied.name = src
+        .display_text()
+        .chars()
+        .take(10)
+        .collect::<String>()
+        .trim()
+        .to_string();
     if !src.image_path.trim().is_empty() {
         let Some(src_path) = image_full_path(root, &src) else {
             return Err("源图片路径无效".into());
@@ -941,6 +977,40 @@ mod tests {
         remove_item(&root, DEFAULT_GROUP_ID, "cap_img").unwrap();
         assert!(!src_img.exists());
         assert!(copied_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copied_item_name_takes_first_ten_chars_and_batch_remove_works() {
+        let root = temp_root("copy-name");
+        ensure_layout(&root).unwrap();
+        let g = add_group(&root, "收藏").unwrap();
+        let long_text = "一二三四五六七八九十十一";
+        push_capture(
+            &root,
+            ClipItem {
+                id: "cap_long".into(),
+                kind: ClipKind::Text,
+                text: long_text.into(),
+                name: String::new(),
+                image_path: String::new(),
+                pinned: false,
+                created_at: 1,
+            },
+            100,
+        )
+        .unwrap();
+        let copied = add_item_copy(&root, DEFAULT_GROUP_ID, "cap_long", &g.id).unwrap();
+        assert_eq!(copied.name, "一二三四五六七八九十");
+
+        // 批量删除：只删除指定条目，其余保留。
+        let moved = add_item_copy(&root, DEFAULT_GROUP_ID, "cap_long", &g.id).unwrap();
+        let removed =
+            remove_items(&root, &g.id, &[copied.id.clone(), "not-exist".to_string()]).unwrap();
+        assert_eq!(removed, 1);
+        let left = load_items(&root, &g.id);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, moved.id);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

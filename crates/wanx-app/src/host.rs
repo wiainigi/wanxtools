@@ -619,6 +619,33 @@ pub fn trigger_shot_translate(windows: &HostWindows) {
     }
 }
 
+/// 全局快捷键触发快速贴图；未挂载时忽略。
+pub fn trigger_shot_quick_pin(windows: &HostWindows) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.trigger_quick_pin();
+        }
+    }
+}
+
+/// 全局快捷键触发文件贴图；未挂载时忽略。
+pub fn trigger_shot_file_pin(windows: &HostWindows) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.trigger_file_pin();
+        }
+    }
+}
+
+/// 全局快捷键触发上一个贴图；未挂载时忽略。
+pub fn trigger_shot_last_pin(windows: &HostWindows) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.trigger_last_pin();
+        }
+    }
+}
+
 /// 剪贴板面板点击设置按钮后打开设置页的剪贴板设置弹窗。
 pub fn open_clipboard_settings(windows: &HostWindows, cx: &mut App) {
     if let Ok(guard) = windows.settings_view.lock() {

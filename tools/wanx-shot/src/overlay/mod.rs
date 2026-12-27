@@ -13,8 +13,8 @@ use crate::picker;
 use crate::record::{GifRecorder, VideoRecorder};
 use crate::settings::{ColorMode, DrawStyle, LineStyle, Quality, SaveFormat, ShotSettings};
 use crate::{
-    Shared, WM_APP_FOLDER_DONE, WM_APP_PIN_FOLDER_DONE, WM_APP_SETTINGS, WM_APP_SHUTDOWN,
-    WM_APP_STOP_REC, WM_APP_TRIGGER,
+    Shared, WM_APP_FOLDER_DONE, WM_APP_PIN_FILE, WM_APP_PIN_FOLDER_DONE, WM_APP_PIN_LAST,
+    WM_APP_SETTINGS, WM_APP_SHUTDOWN, WM_APP_STOP_REC, WM_APP_TRIGGER,
 };
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -29,7 +29,8 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
-    InvalidateRect, MapWindowPoints, PAINTSTRUCT, RGN_DIFF, RGN_OR, ScreenToClient, SetWindowRgn,
+    GetMonitorInfoW, InvalidateRect, MapWindowPoints, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, PAINTSTRUCT, RGN_DIFF, RGN_OR, ScreenToClient, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -82,6 +83,10 @@ const BACKUP_FEATURE_DIR: &str = "screenshot";
 const BACKUP_CAPTURE_DIR: &str = "capture";
 /// 备份分类（英文名）：钉图（贴图）图片。
 const BACKUP_PIN_DIR: &str = "pin";
+/// 贴图历史目录（用于「上一个贴图」快捷键）：记录每次贴图的图片，保留最近若干张。
+const PIN_HISTORY_DIR: &str = "pin-history";
+/// 贴图历史最多保留的文件数。
+const PIN_HISTORY_MAX: usize = 50;
 /// 备份分类（英文名）：GIF 录制。
 const BACKUP_GIF_DIR: &str = "gif";
 /// 备份分类（英文名）：视频录制。
@@ -101,6 +106,9 @@ const WM_APP_OCR_DONE: u32 = WM_APP + 0x322;
 const WM_APP_PIN_TRANSLATE_DONE: u32 = WM_APP + 0x323;
 /// 截图工具栏 OCR 完成：`lparam` = `Box<Result<OcrDoc, String>>`。
 const WM_APP_SHOT_OCR_DONE: u32 = WM_APP + 0x324;
+/// 后台读取文件贴图 / 上一个贴图图片完成：`wparam` 0=文件贴图 1=上一个贴图，
+/// `lparam` = `Box<Option<ImageBuf>>`。
+const WM_APP_PIN_IMAGE_DONE: u32 = WM_APP + 0x325;
 
 const T_LONG_POLL: usize = 1;
 /// 长截图滚动检测间隔（毫秒）：约 100Hz，配合低层滚轮钩子逐格转发，避免漏帧。
@@ -510,6 +518,8 @@ pub(crate) struct Session {
     pub surrogate: Option<u16>,
     /// 截图翻译模式：工具栏仅显示 保存 / 取消 / 确定，确定后贴图并原位显示译文。
     pub translate: bool,
+    /// 快速贴图模式：框选 / 单击窗口完成后直接贴图，跳过工具栏标注步骤。
+    pub quick_pin: bool,
     /// 长截图按钮下拉菜单是否展开（竖向 / 横向长截图）。
     pub long_menu: bool,
     /// 工具栏末尾「更多」二级扩展菜单（OCR / 翻译）是否展开。
@@ -1263,8 +1273,8 @@ impl Session {
                         unsafe {
                             ReleaseCapture();
                         }
-                        // 截图翻译：框选 / 单击窗口完成即刻转为贴图并开始原位翻译，无需任何确认
-                        if self.translate {
+                        // 截图翻译 / 快速贴图：框选或单击窗口完成即刻转为贴图（翻译会继续原位翻译）
+                        if self.translate || self.quick_pin {
                             return Some(Action::Pin);
                         }
                         return None;
@@ -4070,7 +4080,7 @@ impl Engine {
 
     // ── 抓取生命周期 ──
 
-    fn start_capture(&mut self, translate: bool) {
+    fn start_capture(&mut self, translate: bool, quick_pin: bool) {
         if self.shutting_down
             || self.session.is_some()
             || self.rec.is_some()
@@ -4079,7 +4089,7 @@ impl Engine {
             return;
         }
         let settings = self.shared.settings();
-        if !settings.capture_enabled {
+        if !translate && !quick_pin && !settings.capture_enabled {
             return;
         }
         self.accent = self.shared.accent();
@@ -4133,6 +4143,7 @@ impl Engine {
             picking: false,
             surrogate: None,
             translate,
+            quick_pin,
             long_menu: false,
             more_menu: false,
         };
@@ -4280,7 +4291,30 @@ impl Engine {
     fn on_ctrl_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_APP_TRIGGER => {
-                self.start_capture(wp != 0);
+                match wp {
+                    1 => self.start_capture(true, false),
+                    2 => self.start_capture(false, true),
+                    _ => self.start_capture(false, false),
+                }
+                0
+            }
+            WM_APP_PIN_FILE => {
+                self.start_pin_image_job(false);
+                0
+            }
+            WM_APP_PIN_LAST => {
+                self.start_pin_image_job(true);
+                0
+            }
+            WM_APP_PIN_IMAGE_DONE => {
+                let kind = wp;
+                let boxed = lp as *mut Option<ImageBuf>;
+                if !boxed.is_null() {
+                    let res = unsafe { *Box::from_raw(boxed) };
+                    if let Some(img) = res {
+                        self.pin_image_at_cursor(img, kind == 0);
+                    }
+                }
                 0
             }
             WM_APP_STOP_REC => {
@@ -4949,9 +4983,61 @@ impl Engine {
             backup_stem,
             objects,
             next_number,
+            true,
             history,
         );
         self.close_overlay();
+    }
+
+    /// 后台读取文件贴图（资源管理器选中图片）或上一个贴图（贴图历史最新图片）。
+    fn start_pin_image_job(&mut self, last: bool) {
+        if self.shutting_down {
+            return;
+        }
+        let ctrl = self.ctrl as isize;
+        let spawned = std::thread::Builder::new()
+            .name("wanx-shot-pin-image".into())
+            .spawn(move || {
+                let img = if last {
+                    load_latest_pin_history()
+                } else {
+                    crate::explorer::selected_image_file()
+                        .and_then(|p| ImageBuf::from_file(&p).ok())
+                };
+                let boxed = Box::into_raw(Box::new(img));
+                unsafe {
+                    PostMessageW(
+                        ctrl as HWND,
+                        WM_APP_PIN_IMAGE_DONE,
+                        last as usize,
+                        boxed as isize,
+                    );
+                }
+            });
+        if let Err(e) = spawned {
+            crate::engine_log(format!("pin image job spawn failed: {e}"));
+        }
+    }
+
+    /// 在光标所在位置贴出图片（居中于光标并限制在当前显示器工作区内）。
+    fn pin_image_at_cursor(&mut self, image: ImageBuf, record_history: bool) {
+        if image.w <= 0 || image.h <= 0 {
+            return;
+        }
+        let (x, y) = cursor_pin_origin(image.w, image.h);
+        let ok = self.create_pin(
+            image,
+            None,
+            x,
+            y,
+            false,
+            None,
+            Vec::new(),
+            1,
+            record_history,
+            EditHistory::default(),
+        );
+        crate::engine_log(format!("pin image at ({x},{y}) ok={ok}"));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4965,10 +5051,18 @@ impl Engine {
         backup_stem: Option<String>,
         objects: Vec<Anno>,
         next_number: u32,
+        record_history: bool,
         history: EditHistory,
     ) -> bool {
         if image.w <= 0 || image.h <= 0 || image.w > 12000 || image.h > 12000 {
             return false;
+        }
+        if record_history {
+            // 记录贴图历史：有标注合成图时保存合成结果，否则直接保存底图。
+            match &composed {
+                Some(c) => record_pin_history(&c.to_image()),
+                None => record_pin_history(&image),
+            }
         }
         let settings = self.shared.settings();
         let border_w = settings.border_width.clamp(1, 8) as i32;
@@ -7479,6 +7573,112 @@ fn backup_image_named(
         Ok(()) => crate::engine_log(format!("backup image saved {}", path.display())),
         Err(e) => crate::engine_log(format!("backup image failed: {e}")),
     }
+}
+
+fn pin_history_dir() -> PathBuf {
+    backup_dir(PIN_HISTORY_DIR)
+}
+
+fn pin_history_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files
+}
+
+/// 记录一次贴图历史（文件名按毫秒时间戳排序，保留最近 [`PIN_HISTORY_MAX`] 张）。
+fn record_pin_history(img: &ImageBuf) {
+    let dir = pin_history_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        crate::engine_log(format!("pin history dir failed {}: {e}", dir.display()));
+        return;
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let base = format!("{ms:013}");
+    let mut path = dir.join(format!("{base}.png"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{base}_{n:03}.png"));
+        n += 1;
+    }
+    if let Err(e) = img.save_png_fast(&path) {
+        crate::engine_log(format!("pin history save failed: {e}"));
+        return;
+    }
+    let files = pin_history_files(&dir);
+    if files.len() > PIN_HISTORY_MAX {
+        for p in &files[..files.len() - PIN_HISTORY_MAX] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// 读取贴图历史中最后一张图片。
+fn load_latest_pin_history() -> Option<ImageBuf> {
+    let dir = pin_history_dir();
+    for path in pin_history_files(&dir).into_iter().rev() {
+        match ImageBuf::from_file(&path) {
+            Ok(img) => return Some(img),
+            Err(e) => crate::engine_log(format!(
+                "pin history load failed {}: {e}",
+                path.display()
+            )),
+        }
+    }
+    None
+}
+
+/// 贴图默认位置：居中于当前光标，并限制在光标所在显示器的工作区内。
+fn cursor_pin_origin(w: i32, h: i32) -> (i32, i32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    let cursor = if unsafe { GetCursorPos(&mut pt) } != 0 {
+        pt
+    } else {
+        let screen = virtual_screen();
+        POINT {
+            x: screen.x + screen.w / 2,
+            y: screen.y + screen.h / 2,
+        }
+    };
+    let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let (left, top, right, bottom) =
+        if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
+            (
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            )
+        } else {
+            let screen = virtual_screen();
+            (screen.x, screen.y, screen.x + screen.w, screen.y + screen.h)
+        };
+    let x = if w >= right - left {
+        left
+    } else {
+        (cursor.x - w / 2).clamp(left, right - w)
+    };
+    let y = if h >= bottom - top {
+        top
+    } else {
+        (cursor.y - h / 2).clamp(top, bottom - h)
+    };
+    (x, y)
 }
 
 fn backup_gif(bytes: &[u8]) {

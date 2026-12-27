@@ -10,7 +10,7 @@ pub use settings::{ClipboardSettings, MAX_ITEMS_DEFAULT, MAX_ITEMS_MAX, MAX_ITEM
 pub use store::{
     ClipGroup, ClipItem, ClipKind, add_group, add_item_copy, add_named_phrase, add_phrase,
     clear_history, data_root, delete_group, ensure_layout, export_group_txt, export_item_txt,
-    history_count, load_groups, load_items, push_capture, remove_item, rename_group,
+    history_count, load_groups, load_items, push_capture, remove_item, remove_items, rename_group,
     timestamp_now, update_phrase,
 };
 

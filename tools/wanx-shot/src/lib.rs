@@ -18,6 +18,8 @@ mod audio;
 #[cfg(target_os = "windows")]
 mod overlay;
 #[cfg(target_os = "windows")]
+mod explorer;
+#[cfg(target_os = "windows")]
 mod picker;
 #[cfg(target_os = "windows")]
 mod qr;
@@ -32,6 +34,12 @@ pub use settings::{
 pub const TOOL_ID: &str = "screenshot_tool";
 /// 截图翻译快捷键路由项（隐藏的独立快捷键配置，设置页在截图工具内展示）。
 pub const TRANSLATE_TOOL_ID: &str = "screenshot_translate";
+/// 快速贴图快捷键路由项：框选后直接贴图，跳过工具栏编辑。
+pub const QUICK_PIN_TOOL_ID: &str = "screenshot_quick_pin";
+/// 文件贴图快捷键路由项：把资源管理器中选中的图片文件直接贴到屏幕上。
+pub const FILE_PIN_TOOL_ID: &str = "screenshot_file_pin";
+/// 上一个贴图快捷键路由项：再次贴出贴图历史中的最后一张图片。
+pub const LAST_PIN_TOOL_ID: &str = "screenshot_last_pin";
 
 /// 主进程 → 截图线程消息。
 pub(crate) const WM_APP_TRIGGER: u32 = 0x8000 + 0x310;
@@ -40,6 +48,10 @@ pub(crate) const WM_APP_SHUTDOWN: u32 = 0x8000 + 0x312;
 pub(crate) const WM_APP_SETTINGS: u32 = 0x8000 + 0x313;
 pub(crate) const WM_APP_FOLDER_DONE: u32 = 0x8000 + 0x314;
 pub(crate) const WM_APP_PIN_FOLDER_DONE: u32 = 0x8000 + 0x315;
+/// 文件贴图触发：从资源管理器当前选中项中查找图片文件并贴图。
+pub(crate) const WM_APP_PIN_FILE: u32 = 0x8000 + 0x316;
+/// 上一个贴图触发：贴出贴图历史中的最后一张图片。
+pub(crate) const WM_APP_PIN_LAST: u32 = 0x8000 + 0x317;
 
 /// 截图引擎控制器窗口句柄（供全局快捷键钩子线程低延迟直接投递触发消息）。
 static FAST_CTRL: AtomicIsize = AtomicIsize::new(0);
@@ -50,15 +62,30 @@ pub(crate) fn set_fast_ctrl(hwnd: isize) {
 
 /// 供全局键盘钩子回调直接调用：绕过主循环轮询，立即通知截图线程开始截图。
 pub fn trigger_fast() {
-    trigger_fast_mode(false);
+    post_ctrl(WM_APP_TRIGGER, 0);
 }
 
 /// 供全局键盘钩子回调直接调用：进入截图翻译模式。
 pub fn trigger_fast_translate() {
-    trigger_fast_mode(true);
+    post_ctrl(WM_APP_TRIGGER, 1);
 }
 
-fn trigger_fast_mode(translate: bool) {
+/// 供全局键盘钩子回调直接调用：进入快速贴图模式（框选后直接贴图，跳过工具栏）。
+pub fn trigger_fast_quick_pin() {
+    post_ctrl(WM_APP_TRIGGER, 2);
+}
+
+/// 供全局键盘钩子回调直接调用：把资源管理器中选中的图片文件直接贴图。
+pub fn trigger_fast_file_pin() {
+    post_ctrl(WM_APP_PIN_FILE, 0);
+}
+
+/// 供全局键盘钩子回调直接调用：贴出贴图历史中的最后一张图片。
+pub fn trigger_fast_last_pin() {
+    post_ctrl(WM_APP_PIN_LAST, 0);
+}
+
+fn post_ctrl(msg: u32, wp: usize) {
     #[cfg(target_os = "windows")]
     {
         let hwnd = FAST_CTRL.load(Ordering::Acquire);
@@ -66,15 +93,15 @@ fn trigger_fast_mode(translate: bool) {
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     hwnd as *mut core::ffi::c_void,
-                    WM_APP_TRIGGER,
-                    translate as usize,
+                    msg,
+                    wp,
                     0,
                 );
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = translate;
+    let _ = (msg, wp);
 }
 
 /// 诊断日志：debug 构建输出到 stderr；若设置环境变量 `WANX_SHOT_LOG=<文件路径>` 则同时追加到文件（各构建通用）。
@@ -196,24 +223,42 @@ impl ShotService {
     /// 触发一次截图（全局快捷键命中时调用；正在截图或录制时忽略）。
     #[cfg(target_os = "windows")]
     pub fn trigger(&self) {
-        self.trigger_mode(false);
+        self.trigger_mode(0, WM_APP_TRIGGER);
     }
 
     /// 触发一次截图翻译（进入截图界面，工具栏仅保留 保存 / 取消 / 确定）。
     #[cfg(target_os = "windows")]
     pub fn trigger_translate(&self) {
-        self.trigger_mode(true);
+        self.trigger_mode(1, WM_APP_TRIGGER);
+    }
+
+    /// 触发快速贴图：框选后直接贴图，跳过工具栏标注步骤。
+    #[cfg(target_os = "windows")]
+    pub fn trigger_quick_pin(&self) {
+        self.trigger_mode(2, WM_APP_TRIGGER);
+    }
+
+    /// 触发文件贴图：把资源管理器中选中的图片文件直接贴到屏幕上。
+    #[cfg(target_os = "windows")]
+    pub fn trigger_file_pin(&self) {
+        self.trigger_mode(0, WM_APP_PIN_FILE);
+    }
+
+    /// 触发上一个贴图：把贴图历史中的最后一张图片再次贴到屏幕上。
+    #[cfg(target_os = "windows")]
+    pub fn trigger_last_pin(&self) {
+        self.trigger_mode(0, WM_APP_PIN_LAST);
     }
 
     #[cfg(target_os = "windows")]
-    fn trigger_mode(&self, translate: bool) {
+    fn trigger_mode(&self, wp: usize, msg: u32) {
         let hwnd = self.shared.ctrl_hwnd.load(Ordering::Acquire);
         if hwnd != 0 {
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     hwnd as *mut core::ffi::c_void,
-                    WM_APP_TRIGGER,
-                    translate as usize,
+                    msg,
+                    wp,
                     0,
                 );
             }
@@ -222,6 +267,15 @@ impl ShotService {
 
     #[cfg(not(target_os = "windows"))]
     pub fn trigger_translate(&self) {}
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn trigger_quick_pin(&self) {}
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn trigger_file_pin(&self) {}
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn trigger_last_pin(&self) {}
 
     /// 托盘单击：若正在录制（且工具栏隐藏时）则停止录制，返回是否已处理。
     #[cfg(target_os = "windows")]

@@ -7,14 +7,15 @@ use crate::host::{
     unmount_keymap, unmount_launcher, unmount_mouse, unmount_shot, unmount_stats,
 };
 use gpui::{
-    Animation, AnimationExt, AppContext, Bounds, ClickEvent, Context, Corners, DispatchPhase, Div,
+    Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners,
+    DispatchPhase, Div,
     DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Subscription, Window,
     WindowControlArea, actions, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba,
     size,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, mpsc};
@@ -49,6 +50,140 @@ const QUICK_TILE_H: f32 = 104.0;
 const QUICK_GAP: f32 = 10.0;
 /// 补位动画时长（毫秒）。
 const QUICK_SLIDE_MS: u64 = 170;
+/// 工具箱卡片补位动画时长（毫秒）。
+const TOOL_SLIDE_MS: u64 = 170;
+/// 工具箱瀑布流参数：固定 4 列、卡片间距、分组标题行与分组间距。
+const TOOL_CARD_GAP: f32 = 10.0;
+const TOOL_COLS: usize = 4;
+const TOOL_GROUP_HEADER_H: f32 = 18.0;
+const TOOL_GROUP_HEADER_GAP: f32 = 8.0;
+const TOOL_GROUP_GAP: f32 = 12.0;
+/// 空分组占位高度。
+const TOOL_EMPTY_H: f32 = 64.0;
+/// 卡片基础高度（边框 + 内边距 + 标题 + 说明 + 快捷键 + 快捷开关标题，不含开关列表）。
+const TOOL_CARD_BASE_H: f32 = 123.0;
+/// 快捷开关单行高度与行间距。
+const TOOL_QUICK_ROW_H: f32 = 19.0;
+const TOOL_QUICK_ROW_GAP: f32 = 3.0;
+/// 键盘工具卡片上的「按键回显」快捷开关字段名。
+const KEYMAP_ECHO_FIELD: &str = "key_echo_enabled";
+
+/// 工具卡片上的快捷内部功能开关（字段名 + 与设置内页一致的显示标签）。
+struct QuickToggle {
+    field: &'static str,
+    label: &'static str,
+}
+
+/// 返回某工具在卡片上展示的快捷内部功能开关；未开启的工具不展示。
+fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
+    match id {
+        wanx_launcher::TOOL_ID => &[
+            QuickToggle { field: "scan", label: "扫描开始菜单应用" },
+            QuickToggle { field: "hint", label: "显示底部操作提示" },
+            QuickToggle { field: "search_apps", label: "应用程序" },
+            QuickToggle { field: "search_filenames", label: "文件名" },
+            QuickToggle { field: "search_contents", label: "文件内容" },
+        ],
+        wanx_mouse::TOOL_ID => &[
+            QuickToggle { field: "brightness_at_top", label: "顶部滚轮调节亮度" },
+            QuickToggle { field: "volume_at_bottom", label: "底部滚轮调节音量" },
+            QuickToggle { field: "show_osd", label: "调节时显示 HUD 提示" },
+            QuickToggle { field: "click_effect_enabled", label: "启用点击特效" },
+            QuickToggle { field: "trail_enabled", label: "启用鼠标轨迹" },
+            QuickToggle { field: "highlighter_enabled", label: "启用荧光笔" },
+        ],
+        wanx_stats::TOOL_ID => &[
+            QuickToggle { field: "mouse", label: "统计鼠标" },
+            QuickToggle { field: "keyboard", label: "统计键盘" },
+            QuickToggle { field: "app_stats", label: "统计前台应用" },
+        ],
+        wanx_health::TOOL_ID => &[
+            QuickToggle { field: "sedentary", label: "启用久坐提醒" },
+            QuickToggle { field: "continuous", label: "启用连续使用提醒" },
+            QuickToggle { field: "eye", label: "启用护眼提醒" },
+            QuickToggle { field: "suppress_fullscreen", label: "全屏程序运行时暂停提醒" },
+        ],
+        wanx_keymap::TOOL_ID => &[QuickToggle {
+            field: KEYMAP_ECHO_FIELD,
+            label: "按键回显",
+        }],
+        wanx_clipboard::TOOL_ID => &[QuickToggle {
+            field: "replace_win_v",
+            label: "替换 Win+V 热键",
+        }],
+        wanx_shot::TOOL_ID => &[
+            QuickToggle { field: "capture_enabled", label: "屏幕截图" },
+            QuickToggle { field: "backup_shot", label: "备份截图" },
+            QuickToggle { field: "backup_gif", label: "备份GIF录制" },
+            QuickToggle { field: "backup_video", label: "备份视频录制" },
+            QuickToggle { field: "record_system_audio", label: "录制电脑音频" },
+            QuickToggle { field: "record_mic", label: "录制麦克风" },
+        ],
+        _ => &[],
+    }
+}
+
+/// 计算工具卡片高度：卡片随快捷开关数量自适应（无固定空白区域）。
+fn tool_card_height(id: &str, enabled: bool) -> f32 {
+    let list_h = if enabled {
+        let n = tool_quick_toggles(id).len() as f32;
+        if n > 0.0 {
+            n * TOOL_QUICK_ROW_H + (n - 1.0) * TOOL_QUICK_ROW_GAP
+        } else {
+            0.0
+        }
+    } else {
+        // 未启用卡片用一个单行提示占位
+        TOOL_QUICK_ROW_H
+    };
+    TOOL_CARD_BASE_H + list_h
+}
+
+/// 将工具按顺序放入当前最矮的列（瀑布流），返回每列中的工具下标。
+fn tool_masonry_columns(
+    tools: &[&'static wanx_core::ToolMeta],
+    enabled: bool,
+) -> [Vec<usize>; TOOL_COLS] {
+    let mut cols: [Vec<usize>; TOOL_COLS] = std::array::from_fn(|_| Vec::new());
+    let mut heights = [0.0f32; TOOL_COLS];
+    for (ix, meta) in tools.iter().enumerate() {
+        let h = tool_card_height(meta.id, enabled);
+        let mut best = 0;
+        for c in 1..TOOL_COLS {
+            if heights[c] < heights[best] {
+                best = c;
+            }
+        }
+        cols[best].push(ix);
+        heights[best] += h + TOOL_CARD_GAP;
+    }
+    cols
+}
+
+/// 瀑布流网格总高度：各列高度（卡片高度 + 间距）的最大值；空分组取占位高度。
+fn tool_masonry_height(tools: &[&'static wanx_core::ToolMeta], enabled: bool) -> f32 {
+    if tools.is_empty() {
+        return TOOL_EMPTY_H;
+    }
+    let cols = tool_masonry_columns(tools, enabled);
+    let mut max_h = 0.0f32;
+    for col in cols.iter() {
+        if col.is_empty() {
+            continue;
+        }
+        let mut h = 0.0f32;
+        for (i, &ix) in col.iter().enumerate() {
+            if i > 0 {
+                h += TOOL_CARD_GAP;
+            }
+            h += tool_card_height(tools[ix].id, enabled);
+        }
+        if h > max_h {
+            max_h = h;
+        }
+    }
+    max_h
+}
 
 /// 右面板滚动条几何参数。
 const SCROLLBAR_PAD: f32 = 6.0;
@@ -179,12 +314,6 @@ struct QuickDrag {
     from: usize,
 }
 
-/// 工具箱卡片拖拽排序载荷。
-#[derive(Clone)]
-struct ToolDrag {
-    id: String,
-}
-
 /// 鼠标工具设置页的颜色项标识。
 #[derive(Clone, Copy)]
 enum MouseColorField {
@@ -216,6 +345,14 @@ impl QuickSlide {
         let remain = (1.0 - t).powi(5);
         (self.dx * remain, self.dy * remain)
     }
+}
+
+/// 工具箱卡片分组迁移/补位动画：从 (dx, dy) 的偏移量回到 0（ease-out quint）。
+#[derive(Clone, Copy)]
+struct ToolSlide {
+    ticket: u64,
+    dx: f32,
+    dy: f32,
 }
 
 /// 设置页快速启动宫格拖动中的排序预览状态。
@@ -278,6 +415,29 @@ impl Render for DragGhost {
             .text_size(px(11.))
             .text_color(rgb(self.palette.text))
             .child(self.label.clone())
+    }
+}
+
+/// 工具箱卡片说明浮窗：鼠标悬停 500ms 后显示被截断的完整功能说明。
+struct DescTooltip {
+    text: String,
+    palette: Palette,
+}
+
+impl Render for DescTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .w(px(260.))
+            .rounded(px(RADIUS))
+            .bg(rgb(p.panel_3))
+            .border_1()
+            .border_color(rgb(p.border_hi))
+            .px(px(10.))
+            .py(px(8.))
+            .text_size(px(11.))
+            .text_color(rgb(p.text))
+            .child(self.text.clone())
     }
 }
 
@@ -361,6 +521,11 @@ pub struct SettingsView {
     /// 每个快速启动项（按 target）的补位动画。
     quick_slide_anims: HashMap<String, QuickSlide>,
     quick_anim_seq: u64,
+    /// 工具箱卡片分组切换动画、卡片边界（按工具 id）与两个分组网格边界（已开启 / 未开启）。
+    tool_slide_anims: HashMap<String, ToolSlide>,
+    tool_anim_seq: u64,
+    tool_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    tool_grid_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
     /// 右面板滚动视图句柄与自绘滚动条状态。
     scroll: ScrollHandle,
     scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -491,6 +656,10 @@ impl SettingsView {
                 quick_drag_state: None,
                 quick_slide_anims: HashMap::new(),
                 quick_anim_seq: 0,
+                tool_slide_anims: HashMap::new(),
+                tool_anim_seq: 0,
+                tool_bounds: Rc::new(RefCell::new(HashMap::new())),
+                tool_grid_bounds: Rc::new(RefCell::new([Bounds::default(), Bounds::default()])),
                 scroll: ScrollHandle::new(),
                 scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
                 scrollbar_hover: false,
@@ -1371,40 +1540,191 @@ impl SettingsView {
             }
         }
         self.persist(cx);
+        // 卡片在「已开启 / 未开启」分组间迁移，登记位移补位动画。
+        self.schedule_tool_group_move(cx);
     }
 
-    /// 工具箱卡片点击：切换启用状态，仅用颜色标记，不弹出提示消息。
+    /// 工具箱卡片点击：切换启用状态，卡片将在「已开启 / 未开启」分组间动画迁移。
     fn on_toolbox_click(&mut self, id: &str, cx: &mut Context<Self>) {
         self.error = None;
         self.toggle_tool_enabled(id, cx);
     }
 
-    /// 工具箱拖动排序：把 `from` 工具移动到 `to` 工具的位置，并同步到侧边栏。
-    fn reorder_tools(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        if from == to {
+    /// 根据启用状态变化，为所有工具箱卡片登记从旧位置到新分组的位移补位动画。
+    /// 布局规则与 `render_toolbox` 保持一致：卡片固定高度、每行 4 个、换行后继续排布。
+    fn schedule_tool_group_move(&mut self, cx: &mut Context<Self>) {
+        let grids = *self.tool_grid_bounds.borrow();
+        if grids[0].size.width <= px(0.) {
             return;
         }
-        let mut ids: Vec<String> = self
-            .config
-            .ordered_tools()
+        let old_bounds: Vec<(String, Bounds<Pixels>)> = self
+            .tool_bounds
+            .borrow()
             .iter()
-            .map(|meta| meta.id.to_string())
+            .map(|(k, v)| (k.clone(), *v))
             .collect();
-        let Some(fi) = ids.iter().position(|id| id == from) else {
-            return;
-        };
-        let Some(ti) = ids.iter().position(|id| id == to) else {
-            return;
-        };
-        if fi == ti {
+        if old_bounds.is_empty() {
             return;
         }
-        let moved = ids.remove(fi);
-        // 向后拖动时目标项在移除后前移一位，直接按原目标索引插入即落在目标之后；
-        // 向前拖动则落在目标之前。
-        ids.insert(ti.min(ids.len()), moved);
-        self.config.ui.tool_order = ids;
-        self.persist(cx);
+        // 按与 render_toolbox 相同的瀑布流算法预测每张卡片在新布局中的落点。
+        let all = self.config.ordered_tools();
+        let mut enabled_tools: Vec<&'static wanx_core::ToolMeta> = Vec::new();
+        let mut disabled_tools: Vec<&'static wanx_core::ToolMeta> = Vec::new();
+        for meta in all {
+            if self.config.tool(meta.id).enabled {
+                enabled_tools.push(meta);
+            } else {
+                disabled_tools.push(meta);
+            }
+        }
+        let gap = TOOL_CARD_GAP;
+        let grid_w = f32::from(grids[0].size.width);
+        let col_w = ((grid_w - gap * (TOOL_COLS as f32 - 1.0)) / TOOL_COLS as f32).max(0.0);
+        let base_x = f32::from(grids[0].origin.x);
+        let base_y = f32::from(grids[0].origin.y);
+        let enabled_h = tool_masonry_height(&enabled_tools, true);
+        // 未开启分组的网格起点 = 已开启网格起点 + 已开启网格高度 + 分组标题与分组间距。
+        let group_origin = [
+            (base_x, base_y),
+            (
+                base_x,
+                base_y
+                    + enabled_h
+                    + TOOL_GROUP_HEADER_H
+                    + TOOL_GROUP_HEADER_GAP
+                    + TOOL_GROUP_GAP,
+            ),
+        ];
+        let groups = [(&enabled_tools, true), (&disabled_tools, false)];
+        let mut updates: Vec<(String, Option<ToolSlide>)> = Vec::new();
+        for (g, (tools, enabled)) in groups.iter().enumerate() {
+            let cols = tool_masonry_columns(tools, *enabled);
+            for (col_ix, col) in cols.iter().enumerate() {
+                let mut y = group_origin[g].1;
+                for &ix in col {
+                    let meta = tools[ix];
+                    let h = tool_card_height(meta.id, *enabled);
+                    let new_x = group_origin[g].0 + col_ix as f32 * (col_w + gap);
+                    let new_y = y;
+                    y += h + gap;
+                    let Some((_, old)) = old_bounds.iter().find(|(id, _)| id == meta.id) else {
+                        updates.push((meta.id.to_string(), None));
+                        continue;
+                    };
+                    let dx = f32::from(old.origin.x) - new_x;
+                    let dy = f32::from(old.origin.y) - new_y;
+                    if dx.abs() < 0.5 && dy.abs() < 0.5 {
+                        updates.push((meta.id.to_string(), None));
+                        continue;
+                    }
+                    self.tool_anim_seq = self.tool_anim_seq.wrapping_add(1);
+                    updates.push((
+                        meta.id.to_string(),
+                        Some(ToolSlide {
+                            ticket: self.tool_anim_seq,
+                            dx,
+                            dy,
+                        }),
+                    ));
+                }
+            }
+        }
+        for (id, slide) in updates {
+            match slide {
+                Some(s) => {
+                    self.tool_slide_anims.insert(id, s);
+                }
+                None => {
+                    self.tool_slide_anims.remove(&id);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 工具卡片上的快捷内部功能开关：按工具分发到对应的布尔配置切换。
+    fn toggle_tool_quick(&mut self, id: &str, field: &'static str, cx: &mut Context<Self>) {
+        match id {
+            wanx_launcher::TOOL_ID => self.toggle_launcher_bool(field, cx),
+            wanx_mouse::TOOL_ID => self.toggle_mouse_bool(field, cx),
+            wanx_stats::TOOL_ID => self.toggle_stats_bool(field, cx),
+            wanx_health::TOOL_ID => self.toggle_health_bool(field, cx),
+            wanx_keymap::TOOL_ID => {
+                if field == KEYMAP_ECHO_FIELD {
+                    self.toggle_keymap_echo(cx);
+                }
+            }
+            wanx_clipboard::TOOL_ID => self.toggle_clipboard_bool(field, cx),
+            wanx_shot::TOOL_ID => self.toggle_shot_bool(field, cx),
+            _ => {}
+        }
+    }
+
+    /// 读取工具快捷内部开关的当前值，供卡片上的药丸开关显示状态。
+    fn tool_quick_value(&self, id: &str, field: &str) -> bool {
+        match id {
+            wanx_launcher::TOOL_ID => {
+                let ls = &self.ls;
+                match field {
+                    "scan" => ls.scan_start_menu,
+                    "hint" => ls.show_hint,
+                    "search_apps" => ls.search_apps,
+                    "search_filenames" => ls.search_filenames,
+                    "search_contents" => ls.search_contents,
+                    _ => false,
+                }
+            }
+            wanx_mouse::TOOL_ID => {
+                let ms = mouse_settings(&self.config);
+                match field {
+                    "brightness_at_top" => ms.brightness_at_top,
+                    "volume_at_bottom" => ms.volume_at_bottom,
+                    "show_osd" => ms.show_osd,
+                    "click_effect_enabled" => ms.click_effect_enabled,
+                    "trail_enabled" => ms.trail_enabled,
+                    "highlighter_enabled" => ms.highlighter_enabled,
+                    "find_cursor_enabled" => ms.find_cursor_enabled,
+                    "find_hotkey_enabled" => ms.find_hotkey_enabled,
+                    "pause_on_fullscreen" => ms.pause_on_fullscreen,
+                    _ => false,
+                }
+            }
+            wanx_stats::TOOL_ID => {
+                let ss = stats_settings(&self.config);
+                match field {
+                    "mouse" => ss.mouse_enabled,
+                    "keyboard" => ss.keyboard_enabled,
+                    "app_stats" => ss.app_stats_enabled,
+                    _ => false,
+                }
+            }
+            wanx_health::TOOL_ID => {
+                let hs = health_settings(&self.config);
+                match field {
+                    "sedentary" => hs.sedentary_enabled,
+                    "continuous" => hs.continuous_enabled,
+                    "eye" => hs.eye_enabled,
+                    "suppress_fullscreen" => hs.suppress_in_fullscreen,
+                    _ => false,
+                }
+            }
+            wanx_keymap::TOOL_ID => keymap_settings(&self.config).key_echo_enabled,
+            wanx_clipboard::TOOL_ID => clipboard_settings(&self.config).replace_win_v,
+            wanx_shot::TOOL_ID => {
+                let ss = shot_settings(&self.config);
+                match field {
+                    "capture_enabled" => ss.capture_enabled,
+                    "record_system_audio" => ss.record_system_audio,
+                    "record_mic" => ss.record_mic,
+                    "show_video_toolbar" => ss.show_video_toolbar,
+                    "backup_shot" => ss.backup_shot,
+                    "backup_gif" => ss.backup_gif,
+                    "backup_video" => ss.backup_video,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// 工具箱卡片右上角设置按钮：进入对应工具的设置页。
@@ -3748,112 +4068,15 @@ impl SettingsView {
 
     fn render_toolbox(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        // 每行 4 个工具，宽度不足时自动换行。
-        let mut grid = div().flex().flex_wrap().gap(px(10.));
-
+        let mut enabled_tools: Vec<&'static wanx_core::ToolMeta> = Vec::new();
+        let mut disabled_tools: Vec<&'static wanx_core::ToolMeta> = Vec::new();
         for meta in self.config.ordered_tools() {
-            let tool = self.config.tool(meta.id);
-            let enabled = tool.enabled;
-            let id = meta.id;
-            let tile_bg = if enabled { p.accent_dim } else { p.panel_2 };
-            let tile_border = if enabled { p.accent } else { p.border };
-            let title_color = if enabled { p.accent } else { p.text };
-            let shortcut_parts = match tool
-                .shortcut
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(s) => render_keycaps(&p, Some(s)),
-                None => div()
-                    .text_size(px(10.))
-                    .text_color(rgb(p.faint))
-                    .child("此工具无快捷键"),
-            };
-
-            // 第一行：名称，右侧设置图标按钮仅在启用时显示。
-            let mut header = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(title_color))
-                        .child(meta.name.to_string()),
-                );
-            if enabled {
-                header = header.child(
-                    div()
-                        .id(SharedString::from(format!("toolbox-settings-{id}")))
-                        .w(px(22.))
-                        .h(px(22.))
-                        .rounded(px(RADIUS))
-                        .bg(rgb(p.panel_3))
-                        .border_1()
-                        .border_color(rgb(p.border_hi))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(rgb(p.accent))
-                        .cursor_pointer()
-                        .occlude()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                            cx.stop_propagation();
-                            this.open_tool_settings(id, cx);
-                        }))
-                        .child("⚙"),
-                );
+            if self.config.tool(meta.id).enabled {
+                enabled_tools.push(meta);
+            } else {
+                disabled_tools.push(meta);
             }
-
-            grid = grid.child(
-                div()
-                    .id(SharedString::from(format!("toolbox-tile-{id}")))
-                    .w(relative(0.24))
-                    .min_w(px(160.))
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(rgb(tile_border))
-                    .bg(rgb(tile_bg))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.on_toolbox_click(id, cx);
-                    }))
-                    .on_drag(
-                        ToolDrag { id: id.to_string() },
-                        move |_drag, _offset, _window, cx| {
-                            let label = meta.name.to_string();
-                            cx.new(move |_| DragGhost { label, palette: p })
-                        },
-                    )
-                    .on_drop::<ToolDrag>(cx.listener(move |this, drag: &ToolDrag, _w, cx| {
-                        this.reorder_tools(&drag.id, id, cx);
-                    }))
-                    .child(header)
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(if enabled { p.text_dim } else { p.muted }))
-                            .child(meta.description.to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .min_h(px(22.))
-                            .child(shortcut_parts),
-                    ),
-            );
         }
-
         div()
             .flex()
             .flex_col()
@@ -3868,9 +4091,380 @@ impl SettingsView {
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(p.muted))
-                    .child("按住工具卡片拖动可调整顺序，左侧「工具设置」列表同步变化；点击卡片可启用或停用工具。"),
+                    .child("点击卡片启用或停用工具；已开启的工具可在卡片上直接切换常用内部开关。"),
+            )
+            .child(self.render_tool_group(0, "已开启", enabled_tools, cx))
+            .child(self.render_tool_group(1, "未开启", disabled_tools, cx))
+    }
+
+    /// 工具箱单个分组（已开启 / 未开启）：分组标题 + 自动换行的卡片网格。
+    fn render_tool_group(
+        &self,
+        group_ix: usize,
+        title: &'static str,
+        tools: Vec<&'static wanx_core::ToolMeta>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.palette;
+        let count = tools.len();
+        let grid_bounds = self.tool_grid_bounds.clone();
+        let mut grid = div().relative().w_full();
+        if tools.is_empty() {
+            let hint = if group_ix == 0 {
+                "暂无已开启的工具，点击下方卡片开启"
+            } else {
+                "全部工具均已开启"
+            };
+            grid = grid.child(
+                div()
+                    .w_full()
+                    .h(px(TOOL_EMPTY_H))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .bg(rgb(p.panel))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.faint))
+                    .child(hint),
+            );
+        } else {
+            // 瀑布流：4 列等高宽，各列内卡片按自然高度纵向堆叠，换行不产生统一行高空白。
+            let cols = tool_masonry_columns(&tools, group_ix == 0);
+            let mut row = div()
+                .flex()
+                .items_start()
+                .gap(px(TOOL_CARD_GAP))
+                .w_full();
+            for col in cols {
+                let mut column = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(TOOL_CARD_GAP))
+                    .flex_1()
+                    .min_w(px(0.));
+                for ix in col {
+                    column = column.child(self.render_tool_card(tools[ix], cx));
+                }
+                row = row.child(column);
+            }
+            grid = grid.child(row);
+        }
+        // 记录分组网格在窗口中的边界，供切换分组时的位移动画预测目标落点。
+        let grid = grid.child(
+            canvas(
+                move |b, _w, _cx| {
+                    grid_bounds.borrow_mut()[group_ix] = b;
+                },
+                |_b, _state: (), _w, _cx| {},
+            )
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full(),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(TOOL_GROUP_HEADER_GAP))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(TOOL_GROUP_HEADER_H))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(if group_ix == 0 { p.accent } else { p.text }))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.faint))
+                            .child(count.to_string()),
+                    ),
             )
             .child(grid)
+    }
+
+    /// 单个工具卡片：名称、设置入口、说明、快捷键，以及启用时的快捷内部功能开关。
+    fn render_tool_card(
+        &self,
+        meta: &'static wanx_core::ToolMeta,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let tool = self.config.tool(meta.id);
+        let enabled = tool.enabled;
+        let id = meta.id;
+
+        // 卡片底色保持中性，仅用描边、状态圆点与文字明度表达启用状态，避免多种强调色混在一起。
+        let tile_border = if enabled { p.accent_border } else { p.border };
+        let hover_border = if enabled { p.accent } else { p.border_hi };
+        let status_dot = if enabled { p.accent } else { p.faint };
+        let title_color = if enabled { p.text } else { p.muted };
+        let desc_color = if enabled { p.muted } else { p.faint };
+
+        let shortcut_parts = match tool
+            .shortcut
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => render_keycaps_compact(&p, Some(s)),
+            None => div()
+                .text_size(px(10.))
+                .text_color(rgb(p.faint))
+                .child("此工具无快捷键"),
+        };
+
+        // 标题行：状态圆点 + 名称，右侧齿轮按钮仅启用时显示。
+        let mut header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .h(px(22.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .bg(rgb(status_dot)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(title_color))
+                            .text_ellipsis()
+                            .child(meta.name.to_string()),
+                    ),
+            );
+        if enabled {
+            header = header.child(
+                div()
+                    .id(SharedString::from(format!("toolbox-settings-{id}")))
+                    .flex_none()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(RADIUS))
+                    .bg(rgb(p.panel_2))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.text_dim))
+                    .cursor_pointer()
+                    .occlude()
+                    .hover(move |s| s.border_color(rgb(p.accent)).text_color(rgb(p.accent)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.open_tool_settings(id, cx);
+                    }))
+                    .child("⚙"),
+            );
+        }
+
+        // 说明文字：单行省略，悬停 500ms 显示完整功能说明浮窗。
+        let tip_text = meta.description.to_string();
+        let desc = div()
+            .id(SharedString::from(format!("toolbox-desc-{id}")))
+            .mt(px(4.))
+            .h(px(15.))
+            .w_full()
+            .text_size(px(11.))
+            .text_color(rgb(desc_color))
+            .text_ellipsis()
+            .tooltip(move |_window, cx| {
+                cx.new(|_| DescTooltip {
+                    text: tip_text.clone(),
+                    palette: p,
+                })
+                .into()
+            })
+            .tooltip_show_delay(Duration::from_millis(500))
+            .child(meta.description.to_string());
+
+        // 快捷键行：未启用时整体降低对比度；上下通过外边距与相邻内容拉开间距。
+        let mut shortcut_row = div()
+            .flex()
+            .items_center()
+            .mt(px(8.))
+            .h(px(22.))
+            .w_full()
+            .child(shortcut_parts);
+        if !enabled {
+            shortcut_row = shortcut_row.opacity(0.55);
+        }
+
+        // 分隔线 + 区域标题：把「基本信息」与「快捷开关」两块内容分开。
+        let section_title = |label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(12.))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(p.faint))
+                        .child(label),
+                )
+                .child(div().flex_1().h(px(1.)).bg(rgb(p.border)))
+        };
+
+        // 快捷内部功能开关：单列「名称 + 小开关」行，仅按开关数量占用高度。
+        let list = if enabled {
+            let mut list = div()
+                .mt(px(5.))
+                .flex()
+                .flex_col()
+                .gap(px(TOOL_QUICK_ROW_GAP))
+                .w_full();
+            for qt in tool_quick_toggles(id) {
+                let field = qt.field;
+                let on = self.tool_quick_value(id, field);
+                let label_color = if on { p.text } else { p.muted };
+                let track_bg = if on { p.accent } else { p.border_hi };
+                let knob_bg = if on { p.panel } else { p.muted };
+                let knob_ml = if on { px(12.) } else { px(0.) };
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("tool-quick-{id}-{field}")))
+                        .w_full()
+                        .h(px(TOOL_QUICK_ROW_H))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .occlude()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            cx.stop_propagation();
+                            this.toggle_tool_quick(id, field, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(10.))
+                                .text_color(rgb(label_color))
+                                .text_ellipsis()
+                                .child(qt.label),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(26.))
+                                .h(px(14.))
+                                .rounded(px(7.))
+                                .bg(rgb(track_bg))
+                                .flex()
+                                .items_center()
+                                .px(px(2.))
+                                .child(
+                                    div()
+                                        .w(px(10.))
+                                        .h(px(10.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(knob_bg))
+                                        .ml(knob_ml),
+                                ),
+                        ),
+                );
+            }
+            list
+        } else {
+            div()
+                .mt(px(5.))
+                .flex()
+                .items_center()
+                .h(px(TOOL_QUICK_ROW_H))
+                .w_full()
+                .text_size(px(10.))
+                .text_color(rgb(p.faint))
+                .child("启用后可在此快捷开关")
+        };
+        let quick_area = div()
+            .flex()
+            .flex_col()
+            .mt(px(9.))
+            .w_full()
+            .child(section_title("快捷开关"))
+            .child(list);
+
+        let bounds_map = self.tool_bounds.clone();
+        let bounds_id = id.to_string();
+        let card_h = tool_card_height(id, enabled);
+        let tile = div()
+            .id(SharedString::from(format!("toolbox-tile-{id}")))
+            .relative()
+            .w_full()
+            .h(px(card_h))
+            .overflow_hidden()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(rgb(tile_border))
+            .bg(rgb(p.panel))
+            .px(px(12.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(hover_border)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                this.on_toolbox_click(id, cx);
+            }))
+            .child(
+                // 记录卡片在窗口中的边界，供分组切换时计算位移动画。
+                canvas(
+                    move |b, _w, _cx| {
+                        bounds_map.borrow_mut().insert(bounds_id.clone(), b);
+                    },
+                    |_b, _state: (), _w, _cx| {},
+                )
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full(),
+            )
+            .child(header)
+            .child(desc)
+            .child(shortcut_row)
+            .child(quick_area);
+
+        let wrapper = div().relative().w_full().child(tile);
+        if let Some(&slide) = self.tool_slide_anims.get(id) {
+            let k = slide;
+            wrapper
+                .with_animation(
+                    ElementId::from(("tool-slide", k.ticket)),
+                    Animation::new(Duration::from_millis(TOOL_SLIDE_MS))
+                        .with_easing(|t| 1.0 - (1.0 - t).powi(5)),
+                    move |el, delta| {
+                        let remain = 1.0 - delta;
+                        el.left(px(k.dx * remain)).top(px(k.dy * remain))
+                    },
+                )
+                .into_any_element()
+        } else {
+            wrapper.into_any_element()
+        }
     }
 
     /// 剪贴板设置弹窗：左侧分组（重命名 / 删除二次确认 / 导出 txt），右侧分组下快捷短语
@@ -6364,6 +6958,67 @@ impl SettingsView {
         body
     }
 
+    /// 截图页隐藏快捷键项（截图翻译 / 快速贴图 / 文件贴图 / 上一个贴图）的快捷键操作条。
+    fn shot_shortcut_bar(
+        &self,
+        tool_id: &'static str,
+        prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = self.palette;
+        let shortcut = self.config.tool(tool_id).shortcut.clone();
+        let default_id = SharedString::from(format!("{prefix}-default"));
+        let set_id = SharedString::from(format!("{prefix}-set"));
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(render_keycaps(&p, shortcut.as_deref()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(default_id)
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border_hi))
+                            .text_size(px(11.))
+                            .text_color(rgb(p.text_dim))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(rgb(p.accent)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.reset_default_shortcut(tool_id, cx);
+                            }))
+                            .child("默认快捷键"),
+                    )
+                    .child(
+                        div()
+                            .id(set_id)
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border_hi))
+                            .text_size(px(11.))
+                            .text_color(rgb(p.text_dim))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(rgb(p.accent)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.begin_shortcut_capture(tool_id, window, cx);
+                            }))
+                            .child("设置快捷键"),
+                    ),
+            )
+    }
+
     fn render_shot(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let ss = shot_settings(&self.config);
@@ -6751,6 +7406,46 @@ impl SettingsView {
                 )),
         );
 
+        let pin_shortcut_card = card(
+            &p,
+            "快捷贴图",
+            "无需进入标注工具栏：快速贴图框选后直接贴图；文件贴图针对资源管理器中选中的图片文件；上一个贴图再次贴出贴图历史中的最后一张图片",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(section_label_small(
+                    "快速贴图（框选区域或单击窗口后直接贴图，跳过工具栏绘制步骤）",
+                    &p,
+                ))
+                .child(self.shot_shortcut_bar(
+                    wanx_shot::QUICK_PIN_TOOL_ID,
+                    "shot-quick-pin",
+                    cx,
+                ))
+                .child(section_label_small(
+                    "文件贴图（在资源管理器中选中图片文件后按下，直接贴图到屏幕）",
+                    &p,
+                ))
+                .child(self.shot_shortcut_bar(
+                    wanx_shot::FILE_PIN_TOOL_ID,
+                    "shot-file-pin",
+                    cx,
+                ))
+                .child(section_label_small(
+                    "上一个贴图（把贴图历史中的最后一张图片再次贴到屏幕）",
+                    &p,
+                ))
+                .child(self.shot_shortcut_bar(
+                    wanx_shot::LAST_PIN_TOOL_ID,
+                    "shot-last-pin",
+                    cx,
+                ))
+                .child(note(
+                    "· 快速贴图默认 Ctrl+F1：按住快捷键拖选区域或单击高亮窗口，松开后直接把选区贴到屏幕；文件贴图默认 F2：仅在选中图片文件时生效，未选中文件或非图片文件时不执行任何操作；上一个贴图默认 Ctrl+F2：读取贴图历史中最近的一张（保留最近 50 张，记录截图贴图与文件贴图）。",
+                )),
+        );
+
         div()
             .flex()
             .flex_col()
@@ -6762,6 +7457,7 @@ impl SettingsView {
                     .child("截图工具"),
             )
             .child(capture_card)
+            .child(pin_shortcut_card)
             .child(translate_card)
             .child(gif_card)
             .child(video_card)
@@ -8127,6 +8823,41 @@ fn render_keycaps(p: &Palette, shortcut: Option<&str>) -> Div {
             row = row.child(div().text_size(px(10.)).text_color(rgb(p.faint)).child("+"));
         }
         row = row.child(keycap_chip(part, p));
+    }
+    row
+}
+
+/// 紧凑键帽：用于工具箱卡片，尺寸更小、留白更舒展。
+fn render_keycaps_compact(p: &Palette, shortcut: Option<&str>) -> Div {
+    let parts = keycap_parts(shortcut);
+    if parts.is_empty() {
+        return div()
+            .text_size(px(10.))
+            .text_color(rgb(p.faint))
+            .child("未设置");
+    }
+    let mut row = div().flex().items_center().gap(px(4.));
+    for (ix, part) in parts.iter().enumerate() {
+        if ix > 0 {
+            row = row.child(div().text_size(px(9.)).text_color(rgb(p.faint)).child("+"));
+        }
+        row = row.child(
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .min_w(px(22.))
+                .rounded(px(5.))
+                .bg(rgb(p.panel_2))
+                .border_1()
+                .border_color(rgb(p.border_hi))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.text))
+                .child(part.clone()),
+        );
     }
     row
 }

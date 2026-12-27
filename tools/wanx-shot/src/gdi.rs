@@ -347,6 +347,45 @@ impl ImageBuf {
         Self::encode_png_rgb(path, &self.to_rgb(), w, h)
     }
 
+    /// 以默认压缩级别快速保存 PNG（用于贴图历史记录，避免高压缩耗时阻塞）。
+    pub fn save_png_fast(&self, path: &std::path::Path) -> Result<(), String> {
+        use image::ImageEncoder;
+        let w = self.w.max(1) as u32;
+        let h = self.h.max(1) as u32;
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let writer = std::io::BufWriter::new(file);
+        let enc = image::codecs::png::PngEncoder::new(writer);
+        enc.write_image(&self.to_rgb(), w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 从图片文件（PNG / JPG / BMP / GIF / WebP / TIFF 等）解码为位图缓冲。
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err("不是文件".into());
+        }
+        let decoded = image::open(path).map_err(|e| e.to_string())?;
+        Self::from_dynamic_image(&decoded)
+    }
+
+    pub fn from_dynamic_image(decoded: &image::DynamicImage) -> Result<Self, String> {
+        let rgba = decoded.to_rgba8();
+        let w = rgba.width() as i32;
+        let h = rgba.height() as i32;
+        if w <= 0 || h <= 0 {
+            return Err("图片尺寸无效".into());
+        }
+        if w > 12000 || h > 12000 {
+            return Err("图片尺寸过大".into());
+        }
+        let mut px = Vec::with_capacity((w as usize) * (h as usize));
+        for p in rgba.pixels() {
+            let [r, g, b, _a] = p.0;
+            px.push(0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | b as u32);
+        }
+        Ok(Self { w, h, px })
+    }
+
     /// 按保存质量量化调色板后保存为索引色 PNG（质量 10–100 映射到约 8–220 色）。
     fn encode_png_indexed(
         path: &std::path::Path,

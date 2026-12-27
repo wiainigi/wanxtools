@@ -67,8 +67,9 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-        GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO, HC_ACTION, HWND_TOPMOST,
+        GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+        GetMessageW, GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO, HC_ACTION,
+        HWND_TOPMOST,
         IDC_ARROW, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, PostMessageW,
         PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
         SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
@@ -97,6 +98,7 @@ mod platform {
     const VK_TAB: u32 = 0x09;
     const VK_RETURN: u32 = 0x0D;
     const VK_ESCAPE: u32 = 0x1B;
+    const VK_DELETE: u32 = 0x2E;
     const VK_UP: u32 = 0x26;
     const VK_DOWN: u32 = 0x28;
     const VK_CONTROL: i32 = 0x11;
@@ -175,6 +177,8 @@ mod platform {
     #[derive(Clone)]
     enum ClipMenuAction {
         Delete,
+        /// 删除选择模式中选中的所有条目。
+        DeleteMany(Vec<String>),
         AddTo { group_id: String, name: String },
         Export,
     }
@@ -229,6 +233,12 @@ mod platform {
         hover: Option<HoverTarget>,
         /// 是否已向系统注册 WM_MOUSELEAVE 跟踪。
         tracking_leave: bool,
+        /// 选择模式中已选中的条目 id（仅默认分组「剪切板」生效）。
+        selection: Vec<String>,
+        /// Shift 连选的锚点（视图位置）。
+        select_anchor: Option<usize>,
+        /// 弹出面板前的前台窗口是否处于纯文本输入状态。
+        prev_text_input: bool,
     }
 
     impl PanelState {
@@ -252,6 +262,9 @@ mod platform {
                 context_menu: None,
                 hover: None,
                 tracking_leave: false,
+                selection: Vec::new(),
+                select_anchor: None,
+                prev_text_input: false,
             };
             let root = st.root.clone();
             reload_state(&mut st, &root);
@@ -303,9 +316,47 @@ mod platform {
                 st.scroll = max_scroll;
             }
         }
+        // 筛选后只保留仍在当前视图中的选中项，避免误删被过滤掉的条目。
+        if !st.selection.is_empty() {
+            let visible: Vec<String> = st
+                .view
+                .iter()
+                .filter_map(|&ix| st.items.get(ix).map(|it| it.id.clone()))
+                .collect();
+            st.selection.retain(|id| visible.iter().any(|v| v == id));
+            if st.selection.is_empty() {
+                st.select_anchor = None;
+            }
+        }
+    }
+
+    fn clear_selection(st: &mut PanelState) {
+        st.selection.clear();
+        st.select_anchor = None;
+    }
+
+    /// 剪贴板更新 / 删除后剔除已不存在的选中项。
+    fn prune_selection(st: &mut PanelState) {
+        if st.selection.is_empty() {
+            st.select_anchor = None;
+            return;
+        }
+        st.selection
+            .retain(|id| st.items.iter().any(|item| &item.id == id));
+        if st.selection.is_empty() {
+            st.select_anchor = None;
+        }
+    }
+
+    fn is_default_active(st: &PanelState) -> bool {
+        st.groups
+            .get(st.active)
+            .map(|g| g.id == DEFAULT_GROUP_ID)
+            .unwrap_or(false)
     }
 
     fn load_active(st: &mut PanelState, root: &Path) {
+        clear_selection(st);
         let Some(g) = st.groups.get(st.active) else {
             st.items.clear();
             st.view.clear();
@@ -325,7 +376,14 @@ mod platform {
             .and_then(|id| st.groups.iter().position(|g| g.id == id))
             .unwrap_or(0);
         st.active = active.min(st.groups.len().saturating_sub(1));
-        load_active(st, root);
+        if let Some(g) = st.groups.get(st.active) {
+            let group_id = g.id.clone();
+            st.items = load_items(root, &group_id);
+        } else {
+            st.items.clear();
+        }
+        rebuild_view(st);
+        prune_selection(st);
     }
 
     fn ensure_selected_visible(st: &mut PanelState) {
@@ -836,6 +894,8 @@ mod platform {
             let face = wide("Microsoft YaHei UI");
             let symbol_face = wide("Segoe UI Symbol");
             let font_item = make_font(-17, 400, &face);
+            // 列表条目字号比搜索框 / 普通文本小一号。
+            let font_list = make_font(-15, 400, &face);
             let font_small = make_font(-14, 400, &face);
             let font_tab = make_font(TAB_FONT_H, FW_SEMIBOLD, &face);
             let font_symbol = make_font(-18, 400, &symbol_face);
@@ -970,15 +1030,39 @@ mod platform {
                         };
                         let y = LIST_TOP + r as i32 * ROW_H;
                         let selected = vi == st.selected;
-                        fill_round_rect(
-                            hdc,
-                            12,
-                            y,
-                            PANEL_W - 24,
-                            ROW_H - ROW_GAP,
-                            RADIUS,
-                            if selected { COL_SELECTED } else { COL_ROW },
-                        );
+                        let checked = !st.selection.is_empty()
+                            && st.selection.iter().any(|id| id == &item.id);
+                        if checked {
+                            // 选择模式：强调色描边 + 选中底色 + 右侧对勾。
+                            fill_round_rect(
+                                hdc,
+                                12,
+                                y,
+                                PANEL_W - 24,
+                                ROW_H - ROW_GAP,
+                                RADIUS,
+                                COL_ACCENT,
+                            );
+                            fill_round_rect(
+                                hdc,
+                                13,
+                                y + 1,
+                                PANEL_W - 26,
+                                ROW_H - ROW_GAP - 2,
+                                (RADIUS - 1).max(1),
+                                COL_SELECTED,
+                            );
+                        } else {
+                            fill_round_rect(
+                                hdc,
+                                12,
+                                y,
+                                PANEL_W - 24,
+                                ROW_H - ROW_GAP,
+                                RADIUS,
+                                if selected { COL_SELECTED } else { COL_ROW },
+                            );
+                        }
                         if vi < 9 {
                             fill_round_rect(
                                 hdc,
@@ -1043,17 +1127,33 @@ mod platform {
                         let mut t_rc = RECT {
                             left: 90,
                             top: y,
-                            right: PANEL_W - 28,
+                            right: if checked { PANEL_W - 48 } else { PANEL_W - 28 },
                             bottom: y + ROW_H - ROW_GAP,
                         };
                         draw_text(
                             hdc,
                             &text,
                             &mut t_rc,
-                            if selected { COL_TEXT } else { COL_TEXT_DIM },
-                            font_item,
+                            if selected || checked { COL_TEXT } else { COL_TEXT_DIM },
+                            font_list,
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
+                        if checked {
+                            let mut ck_rc = RECT {
+                                left: PANEL_W - 46,
+                                top: y,
+                                right: PANEL_W - 26,
+                                bottom: y + ROW_H - ROW_GAP,
+                            };
+                            draw_text(
+                                hdc,
+                                "✓",
+                                &mut ck_rc,
+                                COL_ACCENT,
+                                font_symbol,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
                     }
                     if st.view.len() > LIST_ROWS {
                         let track_x = PANEL_W - 10;
@@ -1070,12 +1170,23 @@ mod platform {
                 }
 
                 // 底部操作提示 / 操作结果提示（底部空白区域可拖动窗口）
+                let selection_hint = if st.notice.is_none() && !st.selection.is_empty() {
+                    Some(format!(
+                        "已选择 {} 项 · Ctrl/Shift+点击 多选 · Delete 删除 · Esc 退出",
+                        st.selection.len()
+                    ))
+                } else {
+                    None
+                };
                 let (hint, hint_color) = match &st.notice {
                     Some(n) => (n.as_str(), COL_ACCENT),
-                    None => (
-                        "↑/↓ 选择 · Enter 确认 · Tab 切换分组 · Ctrl+1-9 快选 · Esc 关闭",
-                        COL_MUTED,
-                    ),
+                    None => match selection_hint.as_deref() {
+                        Some(h) => (h, COL_ACCENT),
+                        None => (
+                            "↑/↓ 选择 · Enter 确认 · Tab 切换分组 · Ctrl+1-9 快选 · Esc 关闭",
+                            COL_MUTED,
+                        ),
+                    },
                 };
                 let mut hint_rc = RECT {
                     left: 16,
@@ -1124,7 +1235,9 @@ mod platform {
                                     );
                                 }
                                 let color = match action {
-                                    ClipMenuAction::Delete => 0x006E_6EEF,
+                                    ClipMenuAction::Delete | ClipMenuAction::DeleteMany(_) => {
+                                        0x006E_6EEF
+                                    }
                                     _ => COL_TEXT_DIM,
                                 };
                                 let mut rc = RECT {
@@ -1149,6 +1262,7 @@ mod platform {
             });
 
             DeleteObject(font_item);
+            DeleteObject(font_list);
             DeleteObject(font_small);
             DeleteObject(font_tab);
             DeleteObject(font_symbol);
@@ -1461,6 +1575,68 @@ mod platform {
         }
     }
 
+    /// 仅写入 Unicode 纯文本（用于文本输入框内粘贴图片 / 视频 / 目录的路径）。
+    fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
+        unsafe {
+            if !open_clipboard_retry(hwnd) {
+                return;
+            }
+            EmptyClipboard();
+            set_unicode_unlocked(text);
+            CloseClipboard();
+            let seq = GetClipboardSequenceNumber();
+            STATE.with(|c| {
+                c.borrow_mut().skip_seq = Some(seq);
+            });
+        }
+    }
+
+    /// 图片 / 视频 / 目录条目可粘贴的路径文本；其他类型返回 None 按系统默认处理。
+    fn path_text_for_item(root: &Path, item: &ClipItem) -> Option<String> {
+        match item.kind {
+            ClipKind::Image => {
+                image_full_path(root, item).map(|p| p.to_string_lossy().into_owned())
+            }
+            ClipKind::Video | ClipKind::Dir => {
+                let p = item.text.trim();
+                (!p.is_empty()).then(|| p.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    /// 前台窗口是否处于纯文本输入状态（存在输入光标或为常见编辑控件）。
+    fn target_is_text_input(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            let tid = GetWindowThreadProcessId(hwnd, ptr::null_mut());
+            if tid != 0 {
+                let mut gti: GUITHREADINFO = std::mem::zeroed();
+                gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                if GetGUIThreadInfo(tid, &mut gti) != 0 && !gti.hwndCaret.is_null() {
+                    return true;
+                }
+            }
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if n <= 0 {
+                return false;
+            }
+            let cls = String::from_utf16_lossy(&buf[..n as usize]);
+            matches!(
+                cls.as_str(),
+                "Edit"
+                    | "RichEdit"
+                    | "RichEdit20A"
+                    | "RichEdit20W"
+                    | "RichEdit50W"
+                    | "Scintilla"
+            )
+        }
+    }
+
     fn hide_panel(hwnd: HWND) {
         STATE.with(|c| {
             let mut st = c.borrow_mut();
@@ -1476,6 +1652,7 @@ mod platform {
             st.context_menu = None;
             st.hover = None;
             st.tracking_leave = false;
+            clear_selection(&mut st);
         });
         unsafe {
             KillTimer(hwnd, TIMER_HOVER);
@@ -1623,11 +1800,13 @@ mod platform {
     fn show_panel(hwnd: HWND) {
         unsafe {
             let prev = GetForegroundWindow();
+            let prev_text_input = prev != hwnd && target_is_text_input(prev);
             STATE.with(|c| {
                 let mut st = c.borrow_mut();
                 if !prev.is_null() && prev != hwnd {
                     st.prev_fg = prev;
                 }
+                st.prev_text_input = prev_text_input;
                 let root = st.root.clone();
                 st.visible = true;
                 st.query.clear();
@@ -1638,6 +1817,7 @@ mod platform {
                 st.context_menu = None;
                 st.hover = None;
                 st.tracking_leave = false;
+                clear_selection(&mut st);
                 reload_state(&mut st, &root);
             });
             KillTimer(hwnd, TIMER_HOVER);
@@ -1760,7 +1940,7 @@ mod platform {
     }
 
     fn copy_view_pos_and_hide(hwnd: HWND, pos: usize) {
-        let (item, root, prev) = STATE.with(|c| {
+        let (item, root, prev, text_input) = STATE.with(|c| {
             let st = c.borrow();
             (
                 st.view
@@ -1769,9 +1949,21 @@ mod platform {
                     .cloned(),
                 st.root.clone(),
                 st.prev_fg,
+                st.prev_text_input,
             )
         });
         if let Some(item) = item {
+            // 纯文本输入状态粘贴图片 / 视频 / 目录：改为粘贴路径文本。
+            if text_input {
+                if let Some(path) = path_text_for_item(&root, &item) {
+                    copy_text_to_clipboard(hwnd, &path);
+                    hide_panel(hwnd);
+                    unsafe {
+                        restore_and_paste(prev);
+                    }
+                    return;
+                }
+            }
             copy_item_to_clipboard(hwnd, &root, &item);
             hide_panel(hwnd);
             unsafe {
@@ -1816,6 +2008,52 @@ mod platform {
         }
     }
 
+    /// 删除选择模式中的全部选中项；未进入选择模式时删除当前高亮条目。
+    /// 仅默认分组「剪切板」支持，其他分组内容不执行删除。
+    fn delete_current_or_selected(hwnd: HWND) {
+        let data = STATE.with(|c| {
+            let st = c.borrow();
+            if !is_default_active(&st) {
+                return None;
+            }
+            let ids: Vec<String> = if !st.selection.is_empty() {
+                st.selection.clone()
+            } else if let Some(&ix) = st.view.get(st.selected) {
+                st.items
+                    .get(ix)
+                    .map(|it| vec![it.id.clone()])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if ids.is_empty() {
+                None
+            } else {
+                Some((st.root.clone(), ids))
+            }
+        });
+        let Some((root, ids)) = data else {
+            return;
+        };
+        let result = store::remove_items(&root, DEFAULT_GROUP_ID, &ids);
+        let notice = match result {
+            Ok(n) if n > 1 => format!("已删除选中的 {n} 条记录"),
+            Ok(1) => "已删除该条记录".to_string(),
+            Ok(_) => "没有可删除的记录".to_string(),
+            Err(e) => format!("删除失败：{e}"),
+        };
+        STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            st.notice = Some(notice);
+            st.context_menu = None;
+            clear_selection(&mut st);
+            reload_state(&mut st, &root);
+        });
+        unsafe {
+            InvalidateRect(hwnd, ptr::null(), 1);
+        }
+    }
+
     fn on_key_down(hwnd: HWND, vk: u32) {
         // 右键菜单打开时优先处理：Esc 关闭，其余按键不触发列表操作。
         let menu_open = STATE.with(|c| {
@@ -1841,7 +2079,26 @@ mod platform {
         let shift = unsafe { GetAsyncKeyState(VK_SHIFT) } < 0;
         match vk {
             VK_ESCAPE => {
-                hide_panel(hwnd);
+                // 选择模式下 Esc 先退出选择模式，再按一次才关闭面板。
+                let cleared = STATE.with(|c| {
+                    let mut st = c.borrow_mut();
+                    if !st.selection.is_empty() || st.select_anchor.is_some() {
+                        clear_selection(&mut st);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if cleared {
+                    unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    }
+                } else {
+                    hide_panel(hwnd);
+                }
+            }
+            VK_DELETE => {
+                delete_current_or_selected(hwnd);
             }
             VK_TAB => {
                 let root = STATE.with(|c| c.borrow().root.clone());
@@ -2041,6 +2298,7 @@ mod platform {
                 }
                 STATE.with(|c| {
                     let mut st = c.borrow_mut();
+                    clear_selection(&mut st);
                     if st.active != i {
                         let root = st.root.clone();
                         st.active = i;
@@ -2057,22 +2315,74 @@ mod platform {
             }
             return;
         }
-        // 列表行点击：确认复制并隐藏面板
+        // 列表行点击：默认分组下 Ctrl / Shift + 左键进入选择模式；普通点击确认复制并隐藏面板。
         if y >= LIST_TOP && y < LIST_TOP + LIST_ROWS as i32 * ROW_H && x >= 12 && x <= PANEL_W - 12
         {
             let row = ((y - LIST_TOP) / ROW_H) as usize;
             if row < LIST_ROWS {
-                let pos = STATE.with(|c| {
-                    let st = c.borrow();
+                let (ctrl, shift) = unsafe {
+                    (
+                        GetAsyncKeyState(VK_CONTROL) < 0,
+                        GetAsyncKeyState(VK_SHIFT) < 0,
+                    )
+                };
+                // Some(Some(pos))：复制该条并隐藏；Some(None)：仅刷新选择状态。
+                let outcome: Option<Option<usize>> = STATE.with(|c| {
+                    let mut st = c.borrow_mut();
                     let pos = st.scroll + row;
-                    if pos < st.view.len() {
-                        Some(pos)
-                    } else {
-                        None
+                    if pos >= st.view.len() {
+                        return None;
                     }
+                    // 仅 Ctrl / Shift 点击进入多选；不按修饰键的普通左键点击始终为选中并粘贴，
+                    // 同时退出多选模式（隐藏面板时会清空已选集合）。
+                    let selection_mode = is_default_active(&st) && (ctrl || shift);
+                    if !selection_mode {
+                        return Some(Some(pos));
+                    }
+                    let item_ix = *st.view.get(pos)?;
+                    let item_id = st.items.get(item_ix)?.id.clone();
+                    let prev_selected = st.selected;
+                    st.notice = None;
+                    if shift {
+                        let anchor = st
+                            .select_anchor
+                            .unwrap_or(prev_selected)
+                            .min(st.view.len().saturating_sub(1));
+                        let lo = anchor.min(pos);
+                        let hi = anchor.max(pos);
+                        let mut ids: Vec<String> = Vec::new();
+                        for vi in lo..=hi {
+                            if let Some(&ix) = st.view.get(vi) {
+                                if let Some(it) = st.items.get(ix) {
+                                    if !ids.contains(&it.id) {
+                                        ids.push(it.id.clone());
+                                    }
+                                }
+                            }
+                        }
+                        st.selection = ids;
+                        st.select_anchor = Some(anchor);
+                    } else {
+                        // Ctrl 点击：在已选集合中增减当前条目。
+                        if let Some(p) = st.selection.iter().position(|id| id == &item_id) {
+                            st.selection.remove(p);
+                        } else {
+                            st.selection.push(item_id);
+                        }
+                        st.select_anchor = Some(pos);
+                        if st.selection.is_empty() {
+                            st.select_anchor = None;
+                        }
+                    }
+                    st.selected = pos;
+                    Some(None)
                 });
-                if let Some(pos) = pos {
-                    copy_view_pos_and_hide(hwnd, pos);
+                match outcome {
+                    Some(Some(pos)) => copy_view_pos_and_hide(hwnd, pos),
+                    Some(None) => unsafe {
+                        InvalidateRect(hwnd, ptr::null(), 1);
+                    },
+                    None => {}
                 }
             }
         }
@@ -2087,12 +2397,7 @@ mod platform {
         });
         let info = STATE.with(|c| {
             let st = c.borrow();
-            let is_default = st
-                .groups
-                .get(st.active)
-                .map(|g| g.id == DEFAULT_GROUP_ID)
-                .unwrap_or(false);
-            if !is_default {
+            if !is_default_active(&st) {
                 return None;
             }
             if y < LIST_TOP
@@ -2114,19 +2419,47 @@ mod platform {
                 .filter(|g| g.id != DEFAULT_GROUP_ID)
                 .cloned()
                 .collect();
-            Some((pos, item, others))
+            let in_selection =
+                !st.selection.is_empty() && st.selection.iter().any(|id| id == &item.id);
+            Some((
+                pos,
+                item,
+                others,
+                in_selection,
+                st.selection.clone(),
+            ))
         });
-        let Some((pos, item, others)) = info else {
+        let Some((pos, item, others, in_selection, selection_ids)) = info else {
             STATE.with(|c| c.borrow_mut().context_menu = None);
             unsafe {
                 InvalidateRect(hwnd, ptr::null(), 1);
             }
             return;
         };
-        let mut entries = vec![ClipMenuEntry::Item {
-            label: "删除".into(),
-            action: ClipMenuAction::Delete,
-        }];
+        if !in_selection {
+            // 右键未选中的条目：退出选择模式，显示普通单项菜单。
+            STATE.with(|c| {
+                let mut st = c.borrow_mut();
+                clear_selection(&mut st);
+            });
+        }
+        let mut entries = Vec::new();
+        if in_selection {
+            let label = if selection_ids.len() > 1 {
+                format!("删除选中的 {} 项", selection_ids.len())
+            } else {
+                "删除".to_string()
+            };
+            entries.push(ClipMenuEntry::Item {
+                label,
+                action: ClipMenuAction::DeleteMany(selection_ids),
+            });
+        } else {
+            entries.push(ClipMenuEntry::Item {
+                label: "删除".into(),
+                action: ClipMenuAction::Delete,
+            });
+        }
         if !others.is_empty() {
             entries.push(ClipMenuEntry::Separator);
             for g in &others {
@@ -2178,6 +2511,13 @@ mod platform {
                     Err(e) => notice = Some(format!("删除失败：{e}")),
                 }
             }
+            ClipMenuAction::DeleteMany(ids) => {
+                match store::remove_items(&root, DEFAULT_GROUP_ID, &ids) {
+                    Ok(n) if n > 1 => notice = Some(format!("已删除选中的 {n} 条记录")),
+                    Ok(_) => notice = Some("已删除该条记录".into()),
+                    Err(e) => notice = Some(format!("删除失败：{e}")),
+                }
+            }
             ClipMenuAction::AddTo {
                 group_id,
                 name,
@@ -2206,6 +2546,7 @@ mod platform {
             let mut st = c.borrow_mut();
             st.notice = notice;
             st.context_menu = None;
+            clear_selection(&mut st);
             reload_state(&mut st, &root);
         });
         unsafe {

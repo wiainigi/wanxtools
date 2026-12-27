@@ -68,6 +68,15 @@ fn main() {
         } else if tool_id == wanx_shot::TRANSLATE_TOOL_ID {
             wanx_shot::trigger_fast_translate();
             true
+        } else if tool_id == wanx_shot::QUICK_PIN_TOOL_ID {
+            wanx_shot::trigger_fast_quick_pin();
+            true
+        } else if tool_id == wanx_shot::FILE_PIN_TOOL_ID {
+            wanx_shot::trigger_fast_file_pin();
+            true
+        } else if tool_id == wanx_shot::LAST_PIN_TOOL_ID {
+            wanx_shot::trigger_fast_last_pin();
+            true
         } else {
             false
         }
@@ -317,6 +326,12 @@ fn main() {
                                     host::trigger_shot(&win_loop);
                                 } else if tool_id == wanx_shot::TRANSLATE_TOOL_ID {
                                     host::trigger_shot_translate(&win_loop);
+                                } else if tool_id == wanx_shot::QUICK_PIN_TOOL_ID {
+                                    host::trigger_shot_quick_pin(&win_loop);
+                                } else if tool_id == wanx_shot::FILE_PIN_TOOL_ID {
+                                    host::trigger_shot_file_pin(&win_loop);
+                                } else if tool_id == wanx_shot::LAST_PIN_TOOL_ID {
+                                    host::trigger_shot_last_pin(&win_loop);
                                 } else if tool_id == wanx_clipboard::TOOL_ID {
                                     host::toggle_clipboard(&win_loop);
                                 }

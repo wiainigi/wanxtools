@@ -209,7 +209,37 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         name: "截图翻译",
         group: "工具设置",
         description: "框选截图后自动贴图并原位显示英译中译文",
+        default_shortcut: Some("ctrl-shift-f1"),
+        default_enabled: true,
+        cache_dir: "wanx-shot",
+        hidden: true,
+    },
+    ToolMeta {
+        id: "screenshot_quick_pin",
+        name: "快速贴图",
+        group: "工具设置",
+        description: "框选区域后直接贴图到屏幕上，跳过工具栏标注步骤",
         default_shortcut: Some("ctrl-f1"),
+        default_enabled: true,
+        cache_dir: "wanx-shot",
+        hidden: true,
+    },
+    ToolMeta {
+        id: "screenshot_file_pin",
+        name: "文件贴图",
+        group: "工具设置",
+        description: "在资源管理器中选中图片文件后按快捷键直接贴图",
+        default_shortcut: Some("f2"),
+        default_enabled: true,
+        cache_dir: "wanx-shot",
+        hidden: true,
+    },
+    ToolMeta {
+        id: "screenshot_last_pin",
+        name: "上一个贴图",
+        group: "工具设置",
+        description: "将贴图历史中的最后一张图片再次贴到屏幕上",
+        default_shortcut: Some("ctrl-f2"),
         default_enabled: true,
         cache_dir: "wanx-shot",
         hidden: true,
@@ -462,6 +492,9 @@ impl Config {
             self.theme.radius = 8.0;
         }
         self.general.cache_dir = crate::cache::sanitize_root_input(&self.general.cache_dir);
+        // 新增「快速贴图」默认占用 Ctrl+F1 前，把旧版默认 Ctrl+F1 的截图翻译迁移到新默认，
+        // 避免两个隐藏快捷键路由冲突（仅首次补齐快速贴图时执行一次）。
+        let had_quick_pin = self.tools.contains_key("screenshot_quick_pin");
         for meta in TOOL_REGISTRY {
             self.tools
                 .entry(meta.id.to_string())
@@ -479,6 +512,12 @@ impl Config {
                     tool.shortcut = Some(canonical);
                 }
             }
+        }
+        if !had_quick_pin
+            && let Some(translate) = self.tools.get_mut("screenshot_translate")
+            && translate.shortcut.as_deref() == Some("ctrl-f1")
+        {
+            translate.shortcut = Some("ctrl-shift-f1".to_string());
         }
         self.migrate_key_echo_settings();
     }
@@ -703,29 +742,70 @@ mod tests {
     }
 
     #[test]
-    fn translate_shortcut_defaults_to_ctrl_f1_and_stays_hidden() {
+    fn shot_hidden_shortcuts_default_and_migrate_translate() {
         let cfg = Config::default();
         assert!(cfg.is_enabled("screenshot_translate"));
         assert_eq!(
             cfg.tool("screenshot_translate").shortcut.as_deref(),
+            Some("ctrl-shift-f1")
+        );
+        assert_eq!(
+            cfg.tool("screenshot_quick_pin").shortcut.as_deref(),
             Some("ctrl-f1")
+        );
+        assert_eq!(
+            cfg.tool("screenshot_file_pin").shortcut.as_deref(),
+            Some("f2")
+        );
+        assert_eq!(
+            cfg.tool("screenshot_last_pin").shortcut.as_deref(),
+            Some("ctrl-f2")
         );
         let routes = cfg.active_shortcuts();
         assert!(routes
             .iter()
-            .any(|(s, id)| s == "ctrl-f1" && id == "screenshot_translate"));
+            .any(|(s, id)| s == "ctrl-f1" && id == "screenshot_quick_pin"));
+        assert!(routes
+            .iter()
+            .any(|(s, id)| s == "f2" && id == "screenshot_file_pin"));
+        assert!(routes
+            .iter()
+            .any(|(s, id)| s == "ctrl-f2" && id == "screenshot_last_pin"));
         assert!(cfg.enabled_tools().iter().all(|m| !m.hidden));
         assert!(cfg.enabled_tools().iter().all(|m| m.id != "screenshot_translate"));
 
-        // 旧配置升级时自动补齐截图翻译快捷键项。
+        // 旧配置升级时自动补齐隐藏快捷键项；旧默认 Ctrl+F1 的截图翻译迁移到 Ctrl+Shift+F1。
         let mut legacy: Config = serde_json::from_str(
-            r#"{"tools":{"screenshot_tool":{"enabled":true,"shortcut":"f1","settings":{}}}}"#,
+            r#"{"tools":{"screenshot_tool":{"enabled":true,"shortcut":"f1","settings":{}},"screenshot_translate":{"enabled":true,"shortcut":"ctrl-f1","settings":{}}}}"#,
         )
         .unwrap();
         legacy.normalize();
         assert_eq!(
             legacy.tool("screenshot_translate").shortcut.as_deref(),
+            Some("ctrl-shift-f1")
+        );
+        assert_eq!(
+            legacy.tool("screenshot_quick_pin").shortcut.as_deref(),
             Some("ctrl-f1")
+        );
+        assert_eq!(
+            legacy.tool("screenshot_file_pin").shortcut.as_deref(),
+            Some("f2")
+        );
+        assert_eq!(
+            legacy.tool("screenshot_last_pin").shortcut.as_deref(),
+            Some("ctrl-f2")
+        );
+
+        // 用户自定义的翻译快捷键保持不变。
+        let mut custom: Config = serde_json::from_str(
+            r#"{"tools":{"screenshot_translate":{"enabled":true,"shortcut":"alt-t","settings":{}}}}"#,
+        )
+        .unwrap();
+        custom.normalize();
+        assert_eq!(
+            custom.tool("screenshot_translate").shortcut.as_deref(),
+            Some("alt-t")
         );
     }
 }
