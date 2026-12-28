@@ -71,6 +71,7 @@ pub struct TextInput {
     max_lines: usize,
     /// 多行输入框最小显示行数（无内容时也保持该高度）。
     min_rows: usize,
+    font_size: Pixels,
     line_height: Pixels,
     multi: Option<MultiLayout>,
     measured_rows: usize,
@@ -1224,7 +1225,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll_wheel))
             .line_height(line_height)
-            .text_size(px(14.))
+            .text_size(self.font_size)
             .text_color(rgb(0xe6e8ee));
 
         if multiline {
@@ -1266,6 +1267,7 @@ impl TextInput {
             fill: false,
             max_lines: 1,
             min_rows: 1,
+            font_size: px(14.),
             line_height: px(24.),
             multi: None,
             measured_rows: 1,
@@ -1299,6 +1301,7 @@ impl TextInput {
             fill: false,
             max_lines: max_lines.max(1),
             min_rows: max_lines.max(1),
+            font_size: px(14.),
             line_height: px(22.),
             multi: None,
             measured_rows: 1,
@@ -1317,6 +1320,12 @@ impl TextInput {
 
     pub fn text(&self) -> String {
         self.content.to_string()
+    }
+
+    /// 设置输入框文本字号（默认 14px）；可在构造链中按场景缩小一号。
+    pub fn with_font_size(mut self, size: Pixels) -> Self {
+        self.font_size = size;
+        self
     }
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

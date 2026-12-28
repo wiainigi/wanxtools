@@ -9,9 +9,9 @@ use crate::store::{TodoData, TodoEntry, TodoItem, TodoKind};
 use crate::TodoCommand;
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, Div, Entity, Focusable, Font, FontStyle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Subscription, TextRun,
-    Window, div, px, rgb, svg,
+    ClickEvent, Context, CursorStyle, Div, Entity, Focusable, Font, FontStyle, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Subscription,
+    TextRun, Window, div, px, rgb, svg,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,8 @@ const REVEAL_FADE_UNITS: f32 = 2.0;
 const EDITOR_ANIM_STEP: f32 = 0.07;
 /// 子胶囊新增显示时从槽位上方滑入的偏移（逻辑像素）。
 const SHOW_SLIDE: f32 = 12.0;
+/// 编辑窗口（子胶囊界面）标题与内容文本字号：标准 14px 基础上缩小一号。
+const EDITOR_FONT: f32 = 13.0;
 /// 编辑窗口最小尺寸（右下角缩放时钳制下限）。
 pub const EDITOR_MIN_W: f32 = 300.0;
 pub const EDITOR_MIN_H: f32 = 220.0;
@@ -1314,6 +1316,8 @@ impl Render for TodoItemCapsuleView {
             .flex()
             .items_center()
             .gap(px(ICON_GAP))
+            // 左贴边时镜像排布：文字靠近关闭区，图标位于远离屏幕边缘的外侧（与右贴边一致）。
+            .when(side_left, |d| d.flex_row_reverse())
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_item_left_down))
             .child(
@@ -2074,7 +2078,7 @@ impl TodoEditorView {
         self.pinned = false;
 
         let item_id = id;
-        let title = cx.new(|cx| TextInput::new(cx, "标题"));
+        let title = cx.new(|cx| TextInput::new(cx, "标题").with_font_size(px(EDITOR_FONT)));
         title.update(cx, |input, cx| input.set_text(&item.title, window, cx));
         let shared_title = self.shared.clone();
         let title_sub = cx.observe(&title, move |_this, input, cx| {
@@ -2104,7 +2108,9 @@ impl TodoEditorView {
         match item.kind {
             TodoKind::Note => {
                 // 记事正文：多行普通文本框，填满内容区，Enter 直接换行。
-                let note = cx.new(|cx| TextInput::new_multiline_fill(cx, "开始记录…"));
+                let note = cx.new(|cx| {
+                    TextInput::new_multiline_fill(cx, "开始记录…").with_font_size(px(EDITOR_FONT))
+                });
                 note.update(cx, |input, cx| input.set_text(&item.content, window, cx));
                 let shared_note = self.shared.clone();
                 let note_sub = cx.observe(&note, move |_this, input, cx| {
@@ -2195,7 +2201,7 @@ impl TodoEditorView {
     ) -> EntryInput {
         let item_id = self.item_id;
         let entry_id = entry.id;
-        let input = cx.new(|cx| TextInput::new(cx, "待办事项"));
+        let input = cx.new(|cx| TextInput::new(cx, "待办事项").with_font_size(px(EDITOR_FONT)));
         input.update(cx, |inp, cx| inp.set_text(&entry.text, window, cx));
         let shared = self.shared.clone();
         let sub = cx.observe(&input, move |_this, inp, cx| {
@@ -2742,7 +2748,7 @@ impl Render for TodoEditorView {
             .flex()
             .items_end()
             .justify_end()
-            .cursor_pointer()
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_resize_down))
             .child(
                 div()
