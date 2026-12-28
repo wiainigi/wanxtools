@@ -1583,46 +1583,19 @@ pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
         && wanx_todo::press_info().is_none()
         && !wanx_todo::window_drag_active()
     {
-        let (
-            still,
-            expand_ids,
-            closing_ids,
-            closed_any,
-            finished_editors,
-            reveal_moved,
-        ) = shared
+        let (still, expand_ids, finished_editors, reveal_moved) = shared
             .lock()
             .map(|mut g| {
                 let ids = g.expand_active_ids();
                 let before = g.reveal;
-                let closing_before = g.closing_item_ids();
                 let still = g.step_animations();
-                let closing_ids = g.closing_item_ids();
-                let closed_any = closing_before
-                    .iter()
-                    .any(|id| !closing_ids.contains(id));
                 let finished = g.take_finished_editors();
-                (
-                    still,
-                    ids,
-                    closing_ids,
-                    closed_any,
-                    finished,
-                    g.reveal != before,
-                )
+                (still, ids, finished, g.reveal != before)
             })
-            .unwrap_or((false, Vec::new(), Vec::new(), false, Vec::new(), false));
+            .unwrap_or((false, Vec::new(), Vec::new(), false));
         if !expand_ids.is_empty() {
             // 悬停展开 / 折叠关闭按钮动画：逐帧刷新对应子胶囊窗口内滑动位置。
             notify_todo_item_views(windows, cx, &expand_ids);
-        }
-        if !closing_ids.is_empty() {
-            // 子胶囊关闭动画：逐帧刷新对应窗口的滑出 / 渐隐进度。
-            notify_todo_item_views(windows, cx, &closing_ids);
-        }
-        if closed_any {
-            // 关闭动画结束：同步子胶囊视图以隐藏窗口，其余胶囊缓动补位。
-            sync_todo_item_views_now(windows, cx);
         }
         if reveal_moved {
             // 展开 / 折叠渐显动画逐帧同步各子胶囊视图：按最新渐显进度刷新透明度，
@@ -1719,20 +1692,6 @@ pub fn poll_todo_item_hover(windows: &HostWindows) -> bool {
     let side_left = guard.settings.dock_side == wanx_todo::DockSide::Left;
     let ids: Vec<u64> = guard.data.visible_items().map(|it| it.id).collect();
     for id in &ids {
-        if guard.is_item_closing(*id) {
-            // 正在播放关闭动画的胶囊不响应悬停展开。
-            if guard.item_capsule_hover.insert(*id, false) == Some(true) {
-                changed = true;
-            }
-            if guard.item_close_hover.insert(*id, false) == Some(true) {
-                changed = true;
-            }
-            if guard.item_expand_target.get(id).copied().unwrap_or(0.0) != 0.0 {
-                guard.set_item_expand_target(*id, false);
-                changed = true;
-            }
-            continue;
-        }
         let width = guard.item_width(*id).max(ITEM_H);
         let expand_t = guard.item_expand_t(*id);
         let reveal = wanx_todo::view::CLOSE_BTN_W * expand_t;
@@ -2118,9 +2077,26 @@ pub fn toggle_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
     }
 }
 
-/// 关闭指定对象的编辑窗口（收起按钮 / 失焦 / 对象被删除）：立即隐藏并从共享状态移除
-/// （不播放几何折叠动画，避免出现由左上角折叠收缩的突兀效果；再次点击可重新展开）。
+/// 关闭指定对象的编辑窗口（收起按钮 / 失焦 / 对象被删除）：播放向左上缩小并渐隐的
+/// 消失动画，动画结束后由主循环隐藏窗口并移除状态（再次点击可重新展开）。
+/// 窗口状态已不存在（或尚未登记）时直接隐藏兜底。
 pub fn close_todo_editor(windows: &HostWindows, id: u64) {
+    let Some(shared) = windows.todo_shared() else {
+        return;
+    };
+    let (started, closing) = match shared.lock() {
+        Ok(mut guard) => {
+            if guard.editors.contains_key(&id) {
+                (guard.close_editor(id), true)
+            } else {
+                (false, false)
+            }
+        }
+        Err(_) => (false, false),
+    };
+    if started || closing {
+        return;
+    }
     force_close_todo_editor(windows, id);
 }
 

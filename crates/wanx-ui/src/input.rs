@@ -1536,7 +1536,7 @@ impl Render for TextInput {
             .on_scroll(cx.listener(Self::on_scroll_wheel))
             .line_height(line_height)
             .text_size(self.font_size)
-            .text_color(rgb(0xe6e8ee));
+            .text_color(rgb(crate::theme::active_text()));
 
         if multiline {
             let root = root.w_full().when(is_fill, |d| d.h_full());

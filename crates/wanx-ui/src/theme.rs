@@ -15,6 +15,13 @@ pub fn active_accent() -> u32 {
     ACTIVE_ACCENT.load(Ordering::Relaxed)
 }
 
+/// 当前主题的正文文字颜色（RGB），供无法直接访问 [`Palette`] 的通用控件（如输入框）读取。
+static ACTIVE_TEXT: AtomicU32 = AtomicU32::new(0xe6e8ee);
+
+pub fn active_text() -> u32 {
+    ACTIVE_TEXT.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub bg: u32,
@@ -114,6 +121,7 @@ impl Palette {
         let accent = parse_hex(accent_hex, p.accent);
         p.accent = accent;
         ACTIVE_ACCENT.store(accent, Ordering::Relaxed);
+        ACTIVE_TEXT.store(p.text, Ordering::Relaxed);
 
         // 选中项 / 按钮底色与描边跟随所选强调色，而不是固定淡蓝色。
         let dark = p.bg < 0x800000;

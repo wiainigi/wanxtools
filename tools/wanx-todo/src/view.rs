@@ -75,10 +75,8 @@ const REVEAL_DURATION_MS: f32 = 200.0;
 /// 单个子胶囊渐显 / 渐隐所占的进度跨度（以相邻条目的错峰间隔为 1 个单位；
 /// 大于 1 使相邻条目的渐显过程平滑重叠）。
 const REVEAL_FADE_UNITS: f32 = 2.0;
-/// 编辑窗口展开动画每帧推进进度（固定步长，保证展开过程平滑可辨，不闪现）。
-const EDITOR_ANIM_STEP: f32 = 0.07;
-/// 子胶囊关闭动画时长（毫秒）：向左上缩小并渐隐，时长需足够看清缩放过程。
-const ITEM_CLOSE_DURATION_MS: f32 = 260.0;
+/// 编辑窗口展开 / 折叠消失动画总时长（毫秒）：按真实时间推进，不受帧率影响。
+const EDITOR_ANIM_DURATION_MS: f32 = 200.0;
 /// 编辑窗口内容列表右侧纵向滚动条参数（放在列表与窗口边框之间的独立槽内，不遮挡文字）。
 const LIST_SCROLLBAR_PAD: f32 = 4.0;
 const LIST_SCROLLBAR_MIN_THUMB: f32 = 28.0;
@@ -174,6 +172,9 @@ pub struct EditorWindow {
     /// 展开 / 折叠动画进度 0..1。
     pub anim: f32,
     pub anim_target: f32,
+    /// 本轮展开 / 折叠动画的起始进度与起始时刻（按真实时间推进，总时长固定 200ms）。
+    pub anim_from: f32,
+    pub anim_started: Instant,
     pub closing: bool,
     /// 是否置顶（置顶时不随失焦关闭）。
     pub pinned: bool,
@@ -203,8 +204,6 @@ pub struct TodoShared {
     pub main_y: Option<f32>,
     /// 拖拽子胶囊排序 / 吸附动画期间的当前屏幕 y（逻辑坐标）。
     pub item_anim_y: HashMap<u64, f32>,
-    /// 正在播放关闭动画的子胶囊（id → 开始时刻）：动画结束后才真正隐藏并从列表移除。
-    item_closing: HashMap<u64, Instant>,
     /// 展开 / 折叠动画进度（0=完全收起，1=完全展开）与目标值。
     pub reveal: f32,
     pub reveal_target: f32,
@@ -237,7 +236,6 @@ impl TodoShared {
             item_w: HashMap::new(),
             main_y,
             item_anim_y: HashMap::new(),
-            item_closing: HashMap::new(),
             reveal: 0.0,
             reveal_target: 0.0,
             reveal_start: 0.0,
@@ -320,7 +318,9 @@ impl TodoShared {
             return false;
         }
         editor.closing = true;
+        editor.anim_from = editor.anim;
         editor.anim_target = 0.0;
+        editor.anim_started = Instant::now();
         crate::kick_anim();
         true
     }
@@ -382,60 +382,6 @@ impl TodoShared {
         self.reveal_started = Instant::now();
     }
 
-    /// 指定子胶囊是否正在播放关闭动画。
-    pub fn is_item_closing(&self, id: u64) -> bool {
-        self.item_closing.contains_key(&id)
-    }
-
-    /// 正在播放关闭动画的子胶囊 id 列表。
-    pub fn closing_item_ids(&self) -> Vec<u64> {
-        self.item_closing.keys().copied().collect()
-    }
-
-    /// 子胶囊关闭动画进度（0=尚未关闭，1=完全关闭）；带平滑缓动。
-    pub fn item_close_t(&self, id: u64) -> f32 {
-        match self.item_closing.get(&id) {
-            Some(started) => {
-                let raw = (started.elapsed().as_secs_f32() * 1000.0 / ITEM_CLOSE_DURATION_MS)
-                    .clamp(0.0, 1.0);
-                raw * raw * (3.0 - 2.0 * raw)
-            }
-            None => 0.0,
-        }
-    }
-
-    /// 开始关闭指定子胶囊：先播放滑出 / 渐隐动画，动画结束后再取消勾选并移除。
-    pub fn begin_item_close(&mut self, id: u64) -> bool {
-        let visible = self.data.item(id).map(|it| it.visible).unwrap_or(false);
-        if !visible || self.item_closing.contains_key(&id) {
-            return false;
-        }
-        self.item_closing.insert(id, Instant::now());
-        self.item_expand_target.remove(&id);
-        self.item_expand.remove(&id);
-        self.item_capsule_hover.remove(&id);
-        self.item_close_hover.remove(&id);
-        crate::kick_anim();
-        true
-    }
-
-    /// 推进子胶囊关闭动画：到期后真正隐藏该胶囊并让其下方胶囊缓动补位。
-    fn step_item_close(&mut self) -> bool {
-        let finished: Vec<u64> = self
-            .item_closing
-            .iter()
-            .filter(|(_, started)| {
-                started.elapsed().as_secs_f32() * 1000.0 >= ITEM_CLOSE_DURATION_MS
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in finished {
-            self.item_closing.remove(&id);
-            self.set_visible_animated(id, false);
-        }
-        !self.item_closing.is_empty()
-    }
-
     /// 显示 / 隐藏某个子胶囊（带占位 / 位移过渡）：其余子胶囊从原位置缓动到新槽位，
     /// 新显示的子胶囊从槽位上方滑入；隐藏时立即移除窗口。返回是否需要启动动画。
     pub fn set_visible_animated(&mut self, id: u64, show: bool) -> bool {
@@ -465,7 +411,6 @@ impl TodoShared {
         if !show {
             self.item_expand.remove(&id);
             self.item_expand_target.remove(&id);
-            self.item_closing.remove(&id);
         }
         if !self.shows_items() {
             self.item_anim_y.clear();
@@ -561,18 +506,27 @@ impl TodoShared {
         ids
     }
 
-    /// 推进全部编辑窗口的展开 / 折叠动画一帧，返回是否仍有动画未结束。
+    /// 推进全部编辑窗口的展开 / 折叠动画，返回是否仍有动画未结束。
+    /// 按真实时间推进（整段 0→1 固定 EDITOR_ANIM_DURATION_MS），不依赖帧率。
     fn step_editor_anim(&mut self) -> bool {
         let mut still = false;
         for editor in self.editors.values_mut() {
             if editor.anim == editor.anim_target {
                 continue;
             }
-            if editor.anim < editor.anim_target {
-                editor.anim = (editor.anim + EDITOR_ANIM_STEP).min(editor.anim_target);
-            } else {
-                editor.anim = (editor.anim - EDITOR_ANIM_STEP).max(editor.anim_target);
+            let distance = (editor.anim_target - editor.anim_from).abs();
+            if distance <= f32::EPSILON {
+                editor.anim = editor.anim_target;
+                continue;
             }
+            let duration_ms = EDITOR_ANIM_DURATION_MS * distance;
+            let elapsed_ms = editor.anim_started.elapsed().as_secs_f32() * 1000.0;
+            let t = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+            editor.anim = if t >= 1.0 {
+                editor.anim_target
+            } else {
+                editor.anim_from + (editor.anim_target - editor.anim_from) * t
+            };
             if editor.anim != editor.anim_target {
                 still = true;
             }
@@ -586,7 +540,6 @@ impl TodoShared {
         let mut still = self.step_reveal();
         still |= self.step_item_expand();
         still |= self.step_editor_anim();
-        still |= self.step_item_close();
         if !self.item_anim_y.is_empty() {
             still |= self.step_item_animations(None);
         }
@@ -871,9 +824,6 @@ fn ease_out_cubic(t: f32) -> f32 {
 /// 位于主胶囊下方按固定像素间隔依次排列；展开 / 折叠期间位置始终固定，
 /// 仅通过窗口内透明度渐显 / 渐隐（由 `item_reveal_progress` 驱动）。
 /// 排序 / 占位动画期间使用动画中的当前 y。
-///
-/// 关闭动画期间（`item_closing`）：窗口锚定胶囊本体左上角，宽高随关闭进度
-/// 同步缩小（向左上缩小消失），动画结束后隐藏窗口并由其余胶囊补位。
 pub fn item_bounds_logical(
     shared: &TodoShared,
     id: u64,
@@ -881,8 +831,12 @@ pub fn item_bounds_logical(
 ) -> Option<(f32, f32, f32, f32)> {
     let index = shared.visible_index(id)?;
     let layout = PixelLayout::current();
-    let capsule_w = width.max(ITEM_H);
-    let close_t = shared.item_close_t(id).clamp(0.0, 1.0);
+    let total_w = width.max(ITEM_H) + CLOSE_BTN_W;
+    let phys_w = ((total_w * layout.scale).round() as i32).max(1);
+    let x = match shared.settings.dock_side {
+        DockSide::Left => layout.work_left,
+        DockSide::Right => layout.work_right - phys_w,
+    };
     let top = match shared.item_anim_y.get(&id) {
         Some(y) => (y * layout.scale).round() as i32,
         None => {
@@ -892,32 +846,6 @@ pub fn item_bounds_logical(
             }
             layout.item_slot_top(shared, index)
         }
-    };
-    if close_t > 0.0 {
-        let scale = (1.0 - close_t).clamp(0.0, 1.0);
-        // 关闭时把悬停展开的关闭按钮区域一并纳入（整颗胶囊连关闭按钮一起向左上缩小），
-        // 避免起手瞬间宽度跳变。
-        let total_w = capsule_w + CLOSE_BTN_W;
-        let phys_w0 = ((total_w * layout.scale).round() as i32).max(1);
-        // 左上角固定：左贴边取工作区左缘，右贴边取胶囊本体左缘（= 工作区右缘 - 胶囊宽）。
-        let x = match shared.settings.dock_side {
-            DockSide::Left => layout.work_left,
-            DockSide::Right => layout.work_right - phys_w0,
-        };
-        let phys_w = ((phys_w0 as f32 * scale).round() as i32).max(1);
-        let phys_h = ((layout.item_h as f32 * scale).round() as i32).max(1);
-        return Some((
-            layout.to_logical(x),
-            layout.to_logical(top),
-            layout.to_logical(phys_w),
-            layout.to_logical(phys_h),
-        ));
-    }
-    let total_w = capsule_w + CLOSE_BTN_W;
-    let phys_w = ((total_w * layout.scale).round() as i32).max(1);
-    let x = match shared.settings.dock_side {
-        DockSide::Left => layout.work_left,
-        DockSide::Right => layout.work_right - phys_w,
     };
     Some((
         layout.to_logical(x),
@@ -1235,18 +1163,8 @@ impl TodoItemCapsuleView {
         self.sync(window, cx);
     }
 
-    /// 动画逐帧通知：普通展开 / 折叠动画窗口尺寸不变，仅重绘窗口内滑动进度；
-    /// 关闭动画期间窗口宽高逐帧收缩，需要同步更新窗口几何与视口。
+    /// 动画逐帧通知：窗口尺寸不变，仅在窗口内重绘关闭按钮滑动进度。
     pub fn on_anim_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let closing = self
-            .shared
-            .lock()
-            .map(|g| g.is_item_closing(self.item_id))
-            .unwrap_or(false);
-        if closing {
-            self.sync(window, cx);
-            return;
-        }
         let collapsed = self
             .shared
             .lock()
@@ -1307,7 +1225,7 @@ impl TodoItemCapsuleView {
         };
         let title = display_title(&item);
         let width = item_capsule_width(Some(window), &title);
-        let (visible, bounds, expand_t, closing) = match self.shared.lock() {
+        let (visible, bounds, expand_t) = match self.shared.lock() {
             Ok(mut guard) => {
                 guard.set_item_width(self.item_id, width);
                 let show = guard.shows_items() && item.visible && !guard.hidden_fullscreen;
@@ -1317,10 +1235,9 @@ impl TodoItemCapsuleView {
                     None
                 };
                 let expand = guard.item_expand_t(self.item_id);
-                let closing = guard.is_item_closing(self.item_id);
-                (show && bounds.is_some(), bounds, expand, closing)
+                (show && bounds.is_some(), bounds, expand)
             }
-            Err(_) => (false, None, 0.0, false),
+            Err(_) => (false, None, 0.0),
         };
         if visible {
             if let Some((x, y, w, h)) = bounds {
@@ -1340,7 +1257,7 @@ impl TodoItemCapsuleView {
                 // 不会让窗口产生帧请求；同步 UpdateWindow 又会在 App 借用期间丢失帧请求。
                 window.refresh();
                 win32::request_repaint_async(hwnd);
-                self.update_hit_region(expand_t <= 0.001 && !closing);
+                self.update_hit_region(expand_t <= 0.001);
             }
         } else {
             if win32::is_visible(hwnd) {
@@ -1350,16 +1267,25 @@ impl TodoItemCapsuleView {
         cx.notify();
     }
 
-    /// 点击关闭按钮：先播放子胶囊向左上缩小消失的关闭动画，动画结束后隐藏窗口并让其下方胶囊补位。
+    /// 点击关闭按钮：隐藏此子胶囊（其余子胶囊以占位动画移动到新槽位）。
     fn hide_item(&mut self, cx: &mut Context<Self>) {
-        let started = self
+        let visible = self
             .shared
             .lock()
-            .map(|mut guard| guard.begin_item_close(self.item_id))
+            .ok()
+            .and_then(|g| g.data.item(self.item_id).map(|it| it.visible))
             .unwrap_or(false);
-        if started {
-            cx.notify();
+        if visible {
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.set_visible_animated(self.item_id, false);
+            }
+            // 立即隐藏自身窗口，避免等待下一轮刷新造成闪烁。
+            if self.hwnd != 0 {
+                win32::hide(self.hwnd as *mut core::ffi::c_void);
+            }
+            crate::request_refresh();
         }
+        cx.notify();
     }
 
     /// 左键按下胶囊本体：记录起点，由宿主主循环区分「点击打开编辑」与「上下拖动排序」。
@@ -1383,7 +1309,7 @@ impl TodoItemCapsuleView {
 
 impl Render for TodoItemCapsuleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (p, side_left, item, active, expand_t, capsule_w, capsule_hovered, close_hovered, opacity, close_t) = {
+        let (p, side_left, item, active, expand_t, capsule_w, capsule_hovered, close_hovered, opacity) = {
             let Ok(guard) = self.shared.lock() else {
                 return div().into_any_element();
             };
@@ -1394,7 +1320,6 @@ impl Render for TodoItemCapsuleView {
                 .visible_index(self.item_id)
                 .map(|index| item_reveal_progress(&guard, index))
                 .unwrap_or(0.0);
-            let close_t = guard.item_close_t(self.item_id);
             (
                 guard.palette,
                 guard.settings.dock_side == DockSide::Left,
@@ -1405,7 +1330,6 @@ impl Render for TodoItemCapsuleView {
                 guard.item_capsule_hover.get(&self.item_id).copied().unwrap_or(false),
                 guard.item_close_hover.get(&self.item_id).copied().unwrap_or(false),
                 opacity,
-                close_t,
             )
         };
         let title = display_title(&item);
@@ -1444,20 +1368,8 @@ impl Render for TodoItemCapsuleView {
 
         // 悬停进度：关闭区宽度 0 → CLOSE_BTN_W；胶囊同步向屏幕内侧平移同样距离，
         // 整体贴边端始终固定在屏幕边缘（窗口几何不变，仅窗口内滑动，逐帧重绘流畅）。
-        // 关闭动画期间保持关闭区展开，整颗胶囊（含关闭按钮）作为一个整体向左上缩小。
-        let close_t = close_t.clamp(0.0, 1.0);
-        let closing = close_t > 0.0;
-        let expand = if closing { 1.0 } else { expand_t.clamp(0.0, 1.0) };
+        let expand = expand_t.clamp(0.0, 1.0);
         let reveal_w = (expand * CLOSE_BTN_W).max(0.0);
-        // 关闭动画：以胶囊左上角为锚点同步缩小宽高并渐隐（向左上缩小消失）。
-        let scale = (1.0 - close_t).max(0.01);
-        let total_opacity = opacity * (1.0 - close_t);
-        let inner_radius = (ITEM_RADIUS - BORDER_W) * scale;
-        let font_size = (CAPSULE_FONT * scale).max(1.0);
-        let icon_size = (ICON_SIZE * scale).max(1.0);
-        let icon_gap = (ICON_GAP * scale).max(0.0);
-        let pad_l = (pl * scale).max(0.0);
-        let pad_r = (pr * scale).max(0.0);
 
         // 胶囊本体分区：内部背景随悬停变化，文字 / 图标颜色恒定。
         let capsule_region = div()
@@ -1467,18 +1379,18 @@ impl Render for TodoItemCapsuleView {
             )))
             .flex_none()
             .h_full()
-            .w(px(((capsule_w - BORDER_W) * scale).max(1.0)))
+            .w(px((capsule_w - BORDER_W).max(1.0)))
             // 子元素背景会覆盖外层圆角描边的内侧区域（GPUI 内容遮罩仅按矩形裁剪），
             // 因此内层按钮必须跟随外层绘制同半径的内侧圆角，避免露出矩形直角。
-            .when(!side_left, |d| d.rounded_l(px(inner_radius)))
-            .when(side_left, |d| d.rounded_r(px(inner_radius)))
-            .pl(px(pad_l))
-            .pr(px(pad_r))
+            .when(!side_left, |d| d.rounded_l(px(ITEM_RADIUS - BORDER_W)))
+            .when(side_left, |d| d.rounded_r(px(ITEM_RADIUS - BORDER_W)))
+            .pl(px(pl))
+            .pr(px(pr))
             .bg(rgb(capsule_bg))
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(icon_gap))
+            .gap(px(ICON_GAP))
             // 左贴边时镜像排布：文字靠近关闭区，图标位于远离屏幕边缘的外侧（与右贴边一致）。
             .when(side_left, |d| d.flex_row_reverse())
             .cursor_pointer()
@@ -1487,14 +1399,14 @@ impl Render for TodoItemCapsuleView {
                 svg()
                     .data(icon_svg(item.kind))
                     .flex_none()
-                    .w(px(icon_size))
-                    .h(px(icon_size))
+                    .w(px(ICON_SIZE))
+                    .h(px(ICON_SIZE))
                     .text_color(rgb(icon_color)),
             )
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(font_size))
+                    .text_size(px(CAPSULE_FONT))
                     .text_color(rgb(capsule_text))
                     .whitespace_nowrap()
                     .child(title),
@@ -1506,7 +1418,7 @@ impl Render for TodoItemCapsuleView {
             .id(SharedString::from(format!("todo-item-close-{}", self.item_id)))
             .flex_none()
             .h_full()
-            .w(px(reveal_w * scale))
+            .w(px(reveal_w))
             .bg(rgb(close_bg))
             .overflow_hidden()
             .flex()
@@ -1516,14 +1428,14 @@ impl Render for TodoItemCapsuleView {
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.hide_item(cx)))
             .child(
                 div()
-                    .text_size(px((12. * scale).max(1.0)))
+                    .text_size(px(12.))
                     .text_color(rgb(close_text))
                     .child("✕"),
             );
 
         // 整体容器：贴边端固定于屏幕边缘，随关闭区展开向屏幕内侧增长；内侧半圆、贴边侧直角；
         // 仅上方 / 下方 / 内侧描边（贴边侧无边框）。
-        // 关闭动画期间窗口左上角固定，容器铺满逐帧缩小的窗口并同步缩小圆角与内容。
+        // 展开 / 折叠期间纵向位置始终固定，仅整体透明度按进度渐显 / 渐隐。
         div()
             .id(SharedString::from(format!(
                 "todo-item-capsule-{}",
@@ -1531,25 +1443,24 @@ impl Render for TodoItemCapsuleView {
             )))
             .absolute()
             .top_0()
-            .when(closing, |d| d.left_0().h_full())
-            .when(!closing, |d| d.bottom_0())
+            .bottom_0()
             .when(!side_left, |d| {
-                d.when(!closing, |d| d.right_0())
-                    .rounded_l(px(ITEM_RADIUS * scale))
+                d.right_0()
+                    .rounded_l(px(ITEM_RADIUS))
                     .border_l_1()
             })
             .when(side_left, |d| {
-                d.when(!closing, |d| d.left_0())
-                    .rounded_r(px(ITEM_RADIUS * scale))
+                d.left_0()
+                    .rounded_r(px(ITEM_RADIUS))
                     .border_r_1()
             })
-            .w(px((capsule_w + reveal_w) * scale))
+            .w(px(capsule_w + reveal_w))
             .border_t_1()
             .border_b_1()
             .border_color(rgb(border_color))
             // 外层底色与胶囊本体一致，避免圆角描边内缘出现异色描边缝。
             .bg(rgb(capsule_bg))
-            .opacity(total_opacity)
+            .opacity(opacity)
             .overflow_hidden()
             .flex()
             .items_center()
@@ -2326,6 +2237,8 @@ impl TodoEditorView {
                     rect: target,
                     anim: 0.0,
                     anim_target: 1.0,
+                    anim_from: 0.0,
+                    anim_started: Instant::now(),
                     closing: false,
                     pinned: false,
                 },
@@ -2921,14 +2834,25 @@ impl TodoEditorView {
 
 impl Render for TodoEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (p, item) = match self.shared.lock() {
-            Ok(guard) => (
-                guard.palette,
-                guard.data.item(self.item_id).cloned(),
-            ),
+        let (p, item, fade) = match self.shared.lock() {
+            Ok(guard) => {
+                // 关闭消失动画期间内容随窗口缩小同步渐隐。
+                let fade = guard
+                    .editors
+                    .get(&self.item_id)
+                    .filter(|e| e.closing)
+                    .map(|e| e.anim.clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                (
+                    guard.palette,
+                    guard.data.item(self.item_id).cloned(),
+                    fade,
+                )
+            }
             Err(_) => (
                 Palette::from_theme(wanx_core::ThemeMode::Dark, "60a5fa"),
                 None,
+                1.0,
             ),
         };
         let Some(item) = item else {
@@ -3110,6 +3034,7 @@ impl Render for TodoEditorView {
             .bg(rgb(p.bg))
             .border_1()
             .border_color(rgb(p.border_hi))
+            .opacity(fade)
             .flex()
             .flex_col()
             .child(header)
@@ -3162,7 +3087,6 @@ mod tests {
             item_w: HashMap::new(),
             main_y,
             item_anim_y: HashMap::new(),
-            item_closing: HashMap::new(),
             reveal: if expanded { 1.0 } else { 0.0 },
             reveal_target: if expanded { 1.0 } else { 0.0 },
             reveal_start: if expanded { 1.0 } else { 0.0 },
@@ -3316,34 +3240,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_item_shrinks_toward_top_left() {
-        let mut s = shared(vec![item(1, true)], true, Some(500.0));
-        s.reveal = 1.0;
-        let (x0, y0, w0, h0) = item_bounds_logical(&s, 1, 100.0).unwrap();
-        // 关闭起始帧：窗口保持展开宽度（含关闭按钮区），左上角不变，不出现宽度跳变。
-        assert!(s.begin_item_close(1));
-        let (x1, y1, w1, h1) = item_bounds_logical(&s, 1, 100.0).unwrap();
-        assert!((x1 - x0).abs() < 0.01 && (y1 - y0).abs() < 0.01);
-        assert!((w1 - w0).abs() < 0.01 && (h1 - h0).abs() < 0.01);
-
-        // 动画过半：左上角固定，宽高同步缩小（右缘左移、下缘上移 → 向左上缩小消失）。
-        s.item_closing.insert(
-            1,
-            std::time::Instant::now()
-                - std::time::Duration::from_millis((ITEM_CLOSE_DURATION_MS * 0.5) as u64),
-        );
-        let (x2, y2, w2, h2) = item_bounds_logical(&s, 1, 100.0).unwrap();
-        assert!((x2 - x0).abs() < 0.01, "左上角 x 固定");
-        assert!((y2 - y0).abs() < 0.01, "左上角 y 固定");
-        assert!(w2 > 0.0 && w2 < w0, "宽度缩小：{w2} / {w0}");
-        assert!(h2 > 0.0 && h2 < h0, "高度缩小：{h2} / {h0}");
-        assert!(
-            (w2 / w0 - h2 / h0).abs() < 0.08,
-            "宽高按同一比例缩小：{w2}/{w0} vs {h2}/{h0}"
-        );
-    }
-
-    #[test]
     fn reveal_keeps_vertical_positions_and_fades_in_order() {
         let mut s = shared(
             vec![item(1, true), item(2, true), item(3, true)],
@@ -3462,6 +3358,8 @@ mod tests {
                 rect: (10.0, 20.0, 320.0, 240.0),
                 anim: 1.0,
                 anim_target: 1.0,
+                anim_from: 1.0,
+                anim_started: std::time::Instant::now(),
                 closing: false,
                 pinned: false,
             },
@@ -3472,6 +3370,8 @@ mod tests {
                 rect: (400.0, 120.0, 360.0, 300.0),
                 anim: 1.0,
                 anim_target: 1.0,
+                anim_from: 1.0,
+                anim_started: std::time::Instant::now(),
                 closing: false,
                 pinned: true,
             },
@@ -3482,12 +3382,48 @@ mod tests {
         assert!(s.close_editor(1));
         assert!(!s.is_editing(1));
         assert!(s.is_editing(2));
-        for _ in 0..80 {
+        // 折叠动画按真实时间推进：约 200ms 内完成并移除状态。
+        let t0 = std::time::Instant::now();
+        let mut finished = Vec::new();
+        while finished.is_empty() && t0.elapsed() < Duration::from_millis(500) {
             s.step_animations();
+            finished = s.take_finished_editors();
+            if finished.is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
-        let finished = s.take_finished_editors();
         assert_eq!(finished, vec![1]);
+        assert!(t0.elapsed() < Duration::from_millis(400), "折叠动画约 200ms 完成");
+        assert!(t0.elapsed() >= Duration::from_millis(180), "不应瞬间消失");
         assert!(s.editors.contains_key(&2), "另一个编辑窗口保持打开");
+    }
+
+    #[test]
+    fn editor_open_anim_takes_about_200ms() {
+        let mut s = shared(vec![item(1, true)], true, Some(500.0));
+        s.editors.insert(
+            1,
+            EditorWindow {
+                rect: (10.0, 20.0, 320.0, 240.0),
+                anim: 0.0,
+                anim_target: 1.0,
+                anim_from: 0.0,
+                anim_started: std::time::Instant::now(),
+                closing: false,
+                pinned: false,
+            },
+        );
+        // 起始：刚打开时尚未展开。
+        assert!(s.step_animations());
+        let early = s.editors.get(&1).unwrap().anim;
+        assert!(early < 0.5, "刚开始展开时进度较小：{early}");
+        let t0 = std::time::Instant::now();
+        while s.step_animations() && t0.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let anim = s.editors.get(&1).unwrap().anim;
+        assert!((anim - 1.0).abs() < 0.001, "展开完成：{anim}");
+        assert!(t0.elapsed() < Duration::from_millis(350), "展开动画约 200ms 完成");
     }
 
     #[test]

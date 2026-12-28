@@ -40,13 +40,14 @@ mod platform {
         GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CLEARTYPE_QUALITY, ClientToScreen, CreateFontW, CreatePen, CreateRoundRectRgn,
-        CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
-        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK,
-        DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FillRgn, GetDC, GetMonitorInfoW,
+        BeginPaint, BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap,
+        CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+        DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
+        DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FillRgn, GetDC, GetMonitorInfoW,
         GetTextExtentPoint32W, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromPoint, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, ScreenToClient, SelectObject,
-        SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+        MonitorFromPoint, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, SRCCOPY, ScreenToClient,
+        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -80,9 +81,9 @@ mod platform {
         HWND_TOPMOST,
         IDC_ARROW, IDC_SIZENWSE, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG,
         PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA,
-        SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
-        SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+        SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
         WH_KEYBOARD_LL, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ERASEBKGND,
         WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
@@ -214,13 +215,10 @@ mod platform {
         x >= w - GRIP_SIZE && x < w && y >= h - GRIP_SIZE && y < h
     }
 
-    /// 同步窗口圆角裁剪区域与客户区尺寸。
+    /// 同步窗口圆角裁剪区域与客户区尺寸。更新期间禁止重绘，由调用方统一重绘整帧，
+    /// 避免尺寸 / 区域变化之间露出未绘制区域而闪烁。
     fn set_panel_surface(hwnd: HWND, w: i32, h: i32) {
         unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
-            if !rgn.is_null() {
-                SetWindowRgn(hwnd, rgn, 1);
-            }
             let mut rc: RECT = std::mem::zeroed();
             let size_differs = GetClientRect(hwnd, &mut rc) == 0
                 || (rc.right - rc.left) != w
@@ -233,8 +231,12 @@ mod platform {
                     0,
                     w,
                     h,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
                 );
+            }
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
+            if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 0) == 0 {
+                DeleteObject(rgn);
             }
         }
     }
@@ -990,9 +992,19 @@ mod platform {
     fn paint_panel(hwnd: HWND) {
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let wdc = BeginPaint(hwnd, &mut ps);
             let (w, h) = panel_size();
             let rows = list_rows_for_height(h);
+            // 双缓冲：整帧先绘制到内存位图再一次性拷贝到窗口，避免拖动缩放时逐项绘制闪烁。
+            let memdc = CreateCompatibleDC(wdc);
+            let bmp = CreateCompatibleBitmap(wdc, w.max(1), h.max(1));
+            let use_mem = !memdc.is_null() && !bmp.is_null();
+            let old_bmp = if use_mem {
+                SelectObject(memdc, bmp)
+            } else {
+                ptr::null_mut()
+            };
+            let hdc = if use_mem { memdc } else { wdc };
             fill_rect(hdc, 0, 0, w, h, COL_BG);
             let face = wide("Microsoft YaHei UI");
             let symbol_face = wide("Segoe UI Symbol");
@@ -1381,6 +1393,12 @@ mod platform {
             DeleteObject(font_small);
             DeleteObject(font_tab);
             DeleteObject(font_symbol);
+            if use_mem {
+                BitBlt(wdc, 0, 0, w, h, memdc, 0, 0, SRCCOPY);
+                SelectObject(memdc, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(memdc);
+            }
             EndPaint(hwnd, &ps);
         }
     }
@@ -2940,7 +2958,10 @@ mod platform {
                                 let mut st = c.borrow_mut();
                                 rebuild_view(&mut st);
                             });
-                            InvalidateRect(hwnd, ptr::null(), 1);
+                            // 在同一条消息处理内同步输出完整一帧（双缓冲），
+                            // 避免 SetWindowPos / 区域更新之间露出旧帧或空白帧。
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                            UpdateWindow(hwnd);
                         }
                         let cur = LoadCursorW(ptr::null_mut(), IDC_SIZENWSE);
                         if !cur.is_null() {
