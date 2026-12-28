@@ -77,8 +77,8 @@ const REVEAL_DURATION_MS: f32 = 200.0;
 const REVEAL_FADE_UNITS: f32 = 2.0;
 /// 编辑窗口展开动画每帧推进进度（固定步长，保证展开过程平滑可辨，不闪现）。
 const EDITOR_ANIM_STEP: f32 = 0.07;
-/// 子胶囊关闭动画时长（毫秒）：向贴边侧滑出并渐隐。
-const ITEM_CLOSE_DURATION_MS: f32 = 160.0;
+/// 子胶囊关闭动画时长（毫秒）：向左上缩小并渐隐，时长需足够看清缩放过程。
+const ITEM_CLOSE_DURATION_MS: f32 = 260.0;
 /// 编辑窗口内容列表右侧纵向滚动条参数（放在列表与窗口边框之间的独立槽内，不遮挡文字）。
 const LIST_SCROLLBAR_PAD: f32 = 4.0;
 const LIST_SCROLLBAR_MIN_THUMB: f32 = 28.0;
@@ -895,7 +895,10 @@ pub fn item_bounds_logical(
     };
     if close_t > 0.0 {
         let scale = (1.0 - close_t).clamp(0.0, 1.0);
-        let phys_w0 = ((capsule_w * layout.scale).round() as i32).max(1);
+        // 关闭时把悬停展开的关闭按钮区域一并纳入（整颗胶囊连关闭按钮一起向左上缩小），
+        // 避免起手瞬间宽度跳变。
+        let total_w = capsule_w + CLOSE_BTN_W;
+        let phys_w0 = ((total_w * layout.scale).round() as i32).max(1);
         // 左上角固定：左贴边取工作区左缘，右贴边取胶囊本体左缘（= 工作区右缘 - 胶囊宽）。
         let x = match shared.settings.dock_side {
             DockSide::Left => layout.work_left,
@@ -1441,11 +1444,12 @@ impl Render for TodoItemCapsuleView {
 
         // 悬停进度：关闭区宽度 0 → CLOSE_BTN_W；胶囊同步向屏幕内侧平移同样距离，
         // 整体贴边端始终固定在屏幕边缘（窗口几何不变，仅窗口内滑动，逐帧重绘流畅）。
-        let expand = expand_t.clamp(0.0, 1.0);
-        let reveal_w = (expand * CLOSE_BTN_W).max(0.0);
-        // 关闭动画：以胶囊左上角为锚点同步缩小宽高并渐隐（向左上缩小消失）。
+        // 关闭动画期间保持关闭区展开，整颗胶囊（含关闭按钮）作为一个整体向左上缩小。
         let close_t = close_t.clamp(0.0, 1.0);
         let closing = close_t > 0.0;
+        let expand = if closing { 1.0 } else { expand_t.clamp(0.0, 1.0) };
+        let reveal_w = (expand * CLOSE_BTN_W).max(0.0);
+        // 关闭动画：以胶囊左上角为锚点同步缩小宽高并渐隐（向左上缩小消失）。
         let scale = (1.0 - close_t).max(0.01);
         let total_opacity = opacity * (1.0 - close_t);
         let inner_radius = (ITEM_RADIUS - BORDER_W) * scale;
@@ -1512,7 +1516,7 @@ impl Render for TodoItemCapsuleView {
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.hide_item(cx)))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px((12. * scale).max(1.0)))
                     .text_color(rgb(close_text))
                     .child("✕"),
             );
@@ -3309,6 +3313,34 @@ mod tests {
         );
         assert!((px1 + pw1 - 2560.0 / SCALE).abs() < 0.01);
         assert!(px1 < px0);
+    }
+
+    #[test]
+    fn closing_item_shrinks_toward_top_left() {
+        let mut s = shared(vec![item(1, true)], true, Some(500.0));
+        s.reveal = 1.0;
+        let (x0, y0, w0, h0) = item_bounds_logical(&s, 1, 100.0).unwrap();
+        // 关闭起始帧：窗口保持展开宽度（含关闭按钮区），左上角不变，不出现宽度跳变。
+        assert!(s.begin_item_close(1));
+        let (x1, y1, w1, h1) = item_bounds_logical(&s, 1, 100.0).unwrap();
+        assert!((x1 - x0).abs() < 0.01 && (y1 - y0).abs() < 0.01);
+        assert!((w1 - w0).abs() < 0.01 && (h1 - h0).abs() < 0.01);
+
+        // 动画过半：左上角固定，宽高同步缩小（右缘左移、下缘上移 → 向左上缩小消失）。
+        s.item_closing.insert(
+            1,
+            std::time::Instant::now()
+                - std::time::Duration::from_millis((ITEM_CLOSE_DURATION_MS * 0.5) as u64),
+        );
+        let (x2, y2, w2, h2) = item_bounds_logical(&s, 1, 100.0).unwrap();
+        assert!((x2 - x0).abs() < 0.01, "左上角 x 固定");
+        assert!((y2 - y0).abs() < 0.01, "左上角 y 固定");
+        assert!(w2 > 0.0 && w2 < w0, "宽度缩小：{w2} / {w0}");
+        assert!(h2 > 0.0 && h2 < h0, "高度缩小：{h2} / {h0}");
+        assert!(
+            (w2 / w0 - h2 / h0).abs() < 0.08,
+            "宽高按同一比例缩小：{w2}/{w0} vs {h2}/{h0}"
+        );
     }
 
     #[test]
