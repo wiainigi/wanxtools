@@ -861,6 +861,7 @@ mod platform {
                 &settings.key_echo_pos,
                 settings.key_echo_duration_ms,
                 settings.key_echo_size_px,
+                settings.key_echo_transparency,
                 settings.theme_dark,
                 settings.theme_accent,
             );
@@ -895,6 +896,7 @@ mod platform {
                 &settings.key_echo_pos,
                 settings.key_echo_duration_ms,
                 settings.key_echo_size_px,
+                settings.key_echo_transparency,
                 settings.theme_dark,
                 settings.theme_accent,
             );

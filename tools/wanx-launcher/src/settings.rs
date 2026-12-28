@@ -44,6 +44,11 @@ pub struct LaunchHistoryEntry {
     pub launched_at: u64,
 }
 
+/// 启动器窗口透明度范围与默认值：0 为完全不透明，数值越大越透明（最大 0.65，保留至少 35% 不透明度）。
+pub const LAUNCHER_TRANSPARENCY_MIN: f32 = 0.0;
+pub const LAUNCHER_TRANSPARENCY_MAX: f32 = 0.65;
+pub const LAUNCHER_TRANSPARENCY_DEFAULT: f32 = 0.06;
+
 /// 单个启动目标的使用频率与最近使用时间（Unix 秒），用于搜索排序加权。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageStat {
@@ -77,9 +82,9 @@ pub struct LauncherSettings {
     /// 用户自定义命令 / 常用路径。
     #[serde(default)]
     pub custom_commands: Vec<CustomCommand>,
-    /// 启动器窗口不透明度（0.35 - 1.00）。
-    #[serde(default = "default_opacity")]
-    pub opacity: f32,
+    /// 启动器窗口透明度（0.00 - 0.65，数值越大越透明；0 为完全不透明）。
+    #[serde(default = "default_transparency")]
+    pub transparency: f32,
     /// 搜索范围：应用程序。
     #[serde(default = "default_true")]
     pub search_apps: bool,
@@ -109,8 +114,8 @@ fn default_max_results() -> usize {
 fn default_true() -> bool {
     true
 }
-fn default_opacity() -> f32 {
-    0.94
+fn default_transparency() -> f32 {
+    LAUNCHER_TRANSPARENCY_DEFAULT
 }
 /// 大输入框默认提示文案；用户可在设置中自行修改，留空时回退到该默认值。
 pub fn default_placeholder() -> String {
@@ -168,7 +173,7 @@ impl Default for LauncherSettings {
                     tab: "files".into(),
                 },
             ],
-            opacity: default_opacity(),
+            transparency: default_transparency(),
             search_apps: true,
             search_filenames: true,
             search_contents: false,
@@ -185,8 +190,17 @@ impl LauncherSettings {
         if v.is_null() {
             return Self::default();
         }
+        // 旧版本配置保存的是窗口不透明度 `opacity`（0.35–1.00），迁移为透明度 = 1 - opacity。
+        let legacy_opacity = if v.get("transparency").is_none() {
+            v.get("opacity").and_then(|x| x.as_f64()).map(|x| x as f32)
+        } else {
+            None
+        };
         // 优先一次性反序列化，避免构造默认值时重复访问文件系统。
         if let Ok(mut parsed) = serde_json::from_value::<Self>(v.clone()) {
+            if let Some(op) = legacy_opacity {
+                parsed.transparency = 1.0 - op;
+            }
             parsed.normalize();
             return parsed;
         }
@@ -205,8 +219,10 @@ impl LauncherSettings {
             if let Some(b) = obj.get("show_hint").and_then(|x| x.as_bool()) {
                 base.show_hint = b;
             }
-            if let Some(n) = obj.get("opacity").and_then(|x| x.as_f64()) {
-                base.opacity = (n as f32).clamp(0.35, 1.0);
+            if let Some(op) = legacy_opacity {
+                base.transparency = 1.0 - op;
+            } else if let Some(n) = obj.get("transparency").and_then(|x| x.as_f64()) {
+                base.transparency = n as f32;
             }
             if let Some(b) = obj.get("search_apps").and_then(|x| x.as_bool()) {
                 base.search_apps = b;
@@ -269,10 +285,12 @@ impl LauncherSettings {
             self.max_results = default_max_results();
         }
         self.max_results = self.max_results.clamp(1, 30);
-        if !self.opacity.is_finite() {
-            self.opacity = default_opacity();
+        if !self.transparency.is_finite() {
+            self.transparency = LAUNCHER_TRANSPARENCY_DEFAULT;
         }
-        self.opacity = self.opacity.clamp(0.35, 1.0);
+        self.transparency = self
+            .transparency
+            .clamp(LAUNCHER_TRANSPARENCY_MIN, LAUNCHER_TRANSPARENCY_MAX);
         // 输入框提示文案不允许为空，留空时回退到默认文案（仍允许用户修改）。
         if self.placeholder.trim().is_empty() {
             self.placeholder = default_placeholder();
@@ -338,6 +356,16 @@ impl LauncherSettings {
         }
         self.usage.sort_by(|a, b| b.last_used.cmp(&a.last_used));
         self.usage.truncate(USAGE_MAX);
+    }
+
+    /// 移除单条启动历史（按目标路径忽略大小写匹配）。
+    pub fn remove_history(&mut self, target: &str) {
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        self.history
+            .retain(|h| !h.target.trim().eq_ignore_ascii_case(target));
     }
 
     /// 清空启动历史。
@@ -425,10 +453,37 @@ mod tests {
     }
 
     #[test]
+    fn remove_history_drops_single_entry_case_insensitively() {
+        let mut s = LauncherSettings::default();
+        s.record_launch(entry("A", r"C://a.exe", 1));
+        s.record_launch(entry("B", r"C://b.exe", 2));
+        s.remove_history("c:/does-not-match.exe");
+        assert_eq!(s.history.len(), 2);
+        s.remove_history(r"c://A.EXE");
+        let titles: Vec<&str> = s.history.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["B"]);
+    }
+
+    #[test]
     fn history_round_trips_through_json() {
         let mut s = LauncherSettings::default();
         s.record_launch(entry("记事本", "notepad.exe", 42));
         let restored = LauncherSettings::from_value(&s.to_value());
         assert_eq!(restored.history, s.history);
+    }
+
+    #[test]
+    fn transparency_defaults_migrates_legacy_opacity_and_clamps() {
+        let s = LauncherSettings::default();
+        assert!((s.transparency - LAUNCHER_TRANSPARENCY_DEFAULT).abs() < 1e-6);
+        // 旧配置的 opacity 0.8（不透明度）应迁移为 0.2 透明度。
+        let legacy = serde_json::json!({"opacity": 0.8});
+        let migrated = LauncherSettings::from_value(&legacy);
+        assert!((migrated.transparency - 0.2).abs() < 1e-5);
+        // 新字段直接生效并夹在合法范围内。
+        let too_clear = LauncherSettings::from_value(&serde_json::json!({"transparency": 0.95}));
+        assert!((too_clear.transparency - LAUNCHER_TRANSPARENCY_MAX).abs() < 1e-6);
+        let round = LauncherSettings::from_value(&migrated.to_value());
+        assert!((round.transparency - 0.2).abs() < 1e-5);
     }
 }

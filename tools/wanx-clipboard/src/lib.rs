@@ -5,8 +5,13 @@ pub mod service;
 pub mod settings;
 pub mod store;
 
-pub use service::{ClipboardService, take_open_settings_request};
-pub use settings::{ClipboardSettings, MAX_ITEMS_DEFAULT, MAX_ITEMS_MAX, MAX_ITEMS_MIN};
+pub use service::{
+    ClipboardService, take_open_settings_request, take_panel_size_request,
+};
+pub use settings::{
+    ClipboardSettings, MAX_ITEMS_DEFAULT, MAX_ITEMS_MAX, MAX_ITEMS_MIN, PANEL_H_DEFAULT,
+    PANEL_H_MAX, PANEL_H_MIN, PANEL_W_DEFAULT, PANEL_W_MAX, PANEL_W_MIN,
+};
 pub use store::{
     ClipGroup, ClipItem, ClipKind, add_group, add_item_copy, add_named_phrase, add_phrase,
     clear_history, data_root, delete_group, ensure_layout, export_group_txt, export_item_txt,

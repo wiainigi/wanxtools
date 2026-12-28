@@ -85,6 +85,8 @@ pub enum LauncherCommand {
     AddQuick(QuickLaunchItem),
     /// 记录一次启动历史：由设置页持久化并同步。
     RecordHistory(LaunchHistoryEntry),
+    /// 移除单条启动历史（目标路径）：由设置页持久化并同步。
+    RemoveHistory(String),
     /// 清空全部启动历史。
     ClearHistory,
 }
@@ -712,6 +714,23 @@ impl LauncherView {
 
     fn on_item_click(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.execute(ix, cx);
+    }
+
+    /// 移除单条启动历史：本地立即更新界面，并通知设置页持久化与同步。
+    fn remove_history_item(&mut self, target: String, cx: &mut Context<Self>) {
+        let target = target.trim().to_string();
+        if target.is_empty() {
+            return;
+        }
+        let before = self.settings.history.len();
+        self.settings.remove_history(&target);
+        if self.settings.history.len() == before {
+            return;
+        }
+        let _ = self.tx.send(LauncherCommand::RemoveHistory(target));
+        let q = self.input.read(cx).text();
+        self.rebuild_items(&q);
+        cx.notify();
     }
 
     /// 清空启动历史：本地立即更新界面，并通知设置页持久化与同步。
@@ -1390,6 +1409,28 @@ impl Render for LauncherView {
                             .text_color(rgb(p.muted))
                             .child(when),
                     );
+                    if let LauncherAction::Open(target) = &item.action {
+                        let target = target.clone();
+                        right = right.child(
+                            div()
+                                .id(SharedString::from(format!("launcher-history-remove-{ix}")))
+                                .w(px(24.))
+                                .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(RADIUS))
+                                .text_size(px(12.))
+                                .text_color(rgb(p.muted))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(p.panel_3)).text_color(rgb(p.accent)))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_history_item(target.clone(), cx);
+                                }))
+                                .child("✕"),
+                        );
+                    }
                 } else {
                     let tag: SharedString = item.tag.clone().into();
                     right = right.child(

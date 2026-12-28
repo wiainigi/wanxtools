@@ -298,23 +298,6 @@ fn remove_image_unlocked(root: &Path, item: &ClipItem) {
     }
 }
 
-/// 超过最大数量时从尾部移除未置顶的最旧条目，并清理其图片文件。
-fn trim_unlocked(root: &Path, items: &mut Vec<ClipItem>, max_items: usize) {
-    let mut unpinned = items.iter().filter(|i| !i.pinned).count();
-    if unpinned <= max_items {
-        return;
-    }
-    let mut ix = items.len();
-    while ix > 0 && unpinned > max_items {
-        ix -= 1;
-        if !items[ix].pinned {
-            let removed = items.remove(ix);
-            remove_image_unlocked(root, &removed);
-            unpinned -= 1;
-        }
-    }
-}
-
 fn next_item_id(prefix: &str, existing: &[ClipItem]) -> String {
     let mut ms = now_ms();
     loop {
@@ -327,9 +310,10 @@ fn next_item_id(prefix: &str, existing: &[ClipItem]) -> String {
 }
 
 /// 采集到的新条目写入默认分组：仅与上一条记录比对，内容一致则不重复记录；
-/// 否则插入到最前并裁剪超出最大数量的最旧未置顶条目。
+/// 否则插入到最前。存储不再按「最大显示数量」裁剪（该上限仅作用于剪贴板面板列表），
+/// 所有历史记录都会保留，可在分组配置中查看与管理。
 /// 返回是否实际写入（重复跳过时返回 `Ok(false)`，并清理新生成的图片文件）。
-pub fn push_capture(root: &Path, item: ClipItem, max_items: usize) -> Result<bool, String> {
+pub fn push_capture(root: &Path, item: ClipItem) -> Result<bool, String> {
     let _guard = lock();
     std::fs::create_dir_all(images_dir(root, DEFAULT_GROUP_ID)).map_err(|e| e.to_string())?;
     let mut items = read_items_unlocked(root, DEFAULT_GROUP_ID);
@@ -341,7 +325,6 @@ pub fn push_capture(root: &Path, item: ClipItem, max_items: usize) -> Result<boo
         }
     }
     items.insert(0, item);
-    trim_unlocked(root, &mut items, max_items);
     write_items_unlocked(root, DEFAULT_GROUP_ID, &items)?;
     Ok(true)
 }
@@ -793,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_dedupes_against_previous_and_trims() {
+    fn capture_dedupes_against_previous_and_keeps_all_history() {
         let root = temp_root("capture");
         ensure_layout(&root).unwrap();
         for i in 0..5 {
@@ -808,14 +791,14 @@ mod tests {
                     pinned: false,
                     created_at: i as u64,
                 },
-                3,
             )
             .unwrap();
         }
+        // 存储不再按最大显示数量裁剪：5 条全部保留。
         let items = load_items(&root, DEFAULT_GROUP_ID);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0].text, "text-4");
-        assert_eq!(items[2].text, "text-2");
+        assert_eq!(items[4].text, "text-0");
         // 与上一条一致：不重复记录，列表不变。
         let wrote = push_capture(
             &root,
@@ -828,12 +811,11 @@ mod tests {
                 pinned: false,
                 created_at: 99,
             },
-            3,
         )
         .unwrap();
         assert!(!wrote);
         let items = load_items(&root, DEFAULT_GROUP_ID);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0].id, "cap_4");
         // 与上一条不一致（即便是更早出现过的内容）：正常写入并排到最前。
         let wrote = push_capture(
@@ -847,12 +829,11 @@ mod tests {
                 pinned: false,
                 created_at: 100,
             },
-            3,
         )
         .unwrap();
         assert!(wrote);
         let items = load_items(&root, DEFAULT_GROUP_ID);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 6);
         assert_eq!(items[0].id, "cap_dup");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -889,7 +870,6 @@ mod tests {
                 pinned: false,
                 created_at: 1,
             },
-            100,
         )
         .unwrap();
 
@@ -966,7 +946,6 @@ mod tests {
                 pinned: false,
                 created_at: 1,
             },
-            100,
         )
         .unwrap();
         let copied = add_item_copy(&root, DEFAULT_GROUP_ID, "cap_img", &g.id).unwrap();
@@ -997,7 +976,6 @@ mod tests {
                 pinned: false,
                 created_at: 1,
             },
-            100,
         )
         .unwrap();
         let copied = add_item_copy(&root, DEFAULT_GROUP_ID, "cap_long", &g.id).unwrap();

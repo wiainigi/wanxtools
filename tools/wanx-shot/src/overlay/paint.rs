@@ -133,14 +133,13 @@ pub(crate) fn draw_hit(dl: &DrawBarLayout, x: i32, y: i32) -> Option<DrawHit> {
 }
 
 fn draw_bar_layout(
-    sw: i32,
-    sh: i32,
+    area: Rect,
     sel: Rect,
     tb: &ToolbarLayout,
     active: bool,
     show_styles: bool,
 ) -> DrawBarLayout {
-    if !active || !tb.valid || sw < 220 || sh < 120 {
+    if !active || !tb.valid || area.w < 220 || area.h < 120 {
         return DrawBarLayout::default();
     }
     const H: i32 = 42;
@@ -175,22 +174,24 @@ fn draw_bar_layout(
     let custom_x = cur;
     cur += 24;
 
-    let bw = (cur + PAD * 2).min(sw - 16).max(220);
-    let x = (tb.bar.x + (tb.bar.w - bw) / 2).clamp(8, (sw - bw - 8).max(8));
+    let bw = (cur + PAD * 2).min(area.w - 16).max(220);
+    let min_x = area.x + 8;
+    let x = (tb.bar.x + (tb.bar.w - bw) / 2).clamp(min_x, (area.right() - bw - 8).max(min_x));
     let tb_above = tb.bar.bottom() <= sel.y + 6;
+    let min_y = area.y + 8;
     let mut y;
     if tb_above {
         y = tb.bar.y - H - 8;
-        if y < 8 {
+        if y < min_y {
             y = tb.bar.bottom() + 8;
         }
     } else {
         y = tb.bar.bottom() + 8;
-        if y + H > sh - 8 {
+        if y + H > area.bottom() - 8 {
             y = tb.bar.y - H - 8;
         }
     }
-    y = y.clamp(8, (sh - H - 8).max(8));
+    y = y.clamp(min_y, (area.bottom() - H - 8).max(min_y));
     let bar = Rect::new(x, y, bw, H);
     let cy = y + (H - 28) / 2;
     let ox = x + PAD;
@@ -407,14 +408,8 @@ pub(crate) fn paint_session(s: &mut Session) {
             blit_between(&s.back, 0, 0, bg, 0, 0, bw, bh);
         }
         let hdc = s.back.hdc;
-        paint_dialog(
-            hdc,
-            s.screen.w,
-            s.screen.h,
-            &dialog,
-            opaque(s.accent),
-            s.cursor,
-        );
+        let area = s.dialog_area();
+        paint_dialog(hdc, area, &dialog, opaque(s.accent), s.cursor);
         return;
     }
     // 3) 绘制场景
@@ -761,7 +756,15 @@ fn paint_edit_scene(s: &mut Session) {
     let cursor = s.cursor;
     let bw = s.settings.border_width.clamp(1, 8) as i32;
 
-    // 长截图模式：不显示遮罩，也不在选区内重绘旧画面；仅绘制选区外框与预览面板。
+    // 当前选区（编辑工具 / 长截图预览 / 工具栏 / 二级菜单）限制在选区中心所在显示器内。
+    let area = match &s.mode {
+        Mode::Editing(e) => {
+            monitor_area(s.screen, e.origin.0 + e.base.w / 2, e.origin.1 + e.base.h / 2)
+        }
+        _ => s.screen,
+    };
+
+    // 长截图模式：不显示遮罩，也不在选区内重绘旧画面；仅绘制选区外框与无边框预览。
     // 其余区域通过窗口区域裁剪为透明，直接显示并操作下方真实窗口，滚动时不再隐藏/恢复整层。
     if let Mode::Editing(edit) = &s.mode {
         if let Some(long) = &edit.long {
@@ -769,7 +772,8 @@ fn paint_edit_scene(s: &mut Session) {
             let oy = edit.origin.1;
             let sel = Rect::new(ox, oy, edit.base.w, edit.base.h);
             stroke_rect(s.back.hdc, sel.inflate(bw), bw, accent);
-            let (panel, preview, finish, cancel) = long_preview_layout(sw, sh, sel);
+            let (preview, finish, cancel) =
+                long_preview_layout(area, sel, long.stitched.w, long.stitched.h);
             s.long_finish = finish;
             s.long_cancel = cancel;
             s.draw_bar = DrawBarLayout::default();
@@ -778,14 +782,12 @@ fn paint_edit_scene(s: &mut Session) {
             s.toolbar.valid = false;
             draw_long_preview(
                 s.back.hdc,
-                panel,
                 preview,
                 finish,
                 cancel,
                 &long.stitched,
                 accent,
                 cursor,
-                long.horizontal,
             );
             return;
         }
@@ -882,7 +884,7 @@ fn paint_edit_scene(s: &mut Session) {
     }
 
     // 工具栏
-    let layout = toolbar_layout(sw, sh, sel, s.translate);
+    let layout = toolbar_layout(area, sel, s.translate);
     let hover = if layout.valid {
         toolbar_indices(s.translate)
             .iter()
@@ -896,7 +898,7 @@ fn paint_edit_scene(s: &mut Session) {
     };
     let active_key = edit.tool.key();
     let dl = match active_key {
-        Some(_) => draw_bar_layout(sw, sh, sel, &layout, true, edit.tool.supports_line_style()),
+        Some(_) => draw_bar_layout(area, sel, &layout, true, edit.tool.supports_line_style()),
         None => DrawBarLayout::default(),
     };
     let dh = draw_hit(&dl, cursor.0, cursor.1);
@@ -906,7 +908,7 @@ fn paint_edit_scene(s: &mut Session) {
     };
     s.toolbar = layout;
     s.toolbar_hover = hover;
-    draw_toolbar(hdc, &layout, edit, accent, hover, sw, sh, s.translate);
+    draw_toolbar(hdc, &layout, edit, accent, hover, area, s.translate);
     s.draw_bar = dl;
     s.draw_hover = dh.clone();
     if s.draw_bar.valid {
@@ -922,11 +924,11 @@ fn paint_edit_scene(s: &mut Session) {
         s.draw_hover = None;
     }
     if s.long_menu {
-        let geom = long_menu_geom(&s.toolbar, sw, sh);
+        let geom = long_menu_geom(&s.toolbar, area);
         draw_two_item_menu(hdc, &geom, ["竖向长截图", "横向长截图"], accent, cursor);
     }
     if s.more_menu {
-        let geom = more_menu_geom(&s.toolbar, sw, sh);
+        let geom = more_menu_geom(&s.toolbar, area);
         draw_two_item_menu(hdc, &geom, ["OCR 识别文字", "翻译"], accent, cursor);
     }
 }
@@ -959,7 +961,19 @@ pub(crate) fn handle_points(ox: i32, oy: i32, bounds: Rect) -> [(i32, i32); 8] {
     ]
 }
 
-fn toolbar_layout(sw: i32, sh: i32, sel: Rect, translate: bool) -> ToolbarLayout {
+/// 覆盖层局部坐标下、指定逻辑点所在显示器的矩形（多显示器时工具栏 / 菜单 / 预览
+/// 均必须限制在本显示器内，不能落到虚拟屏中的其他显示器或屏幕缝隙上）。
+pub(crate) fn monitor_area(screen: Rect, local_x: i32, local_y: i32) -> Rect {
+    let m = crate::gdi::monitor_rect_at(screen.x + local_x, screen.y + local_y);
+    Rect::new(
+        m.x - screen.x,
+        m.y - screen.y,
+        m.w.max(1),
+        m.h.max(1),
+    )
+}
+
+fn toolbar_layout(area: Rect, sel: Rect, translate: bool) -> ToolbarLayout {
     const BTN: i32 = 34;
     const GAP: i32 = 2;
     const PAD: i32 = 8;
@@ -967,16 +981,17 @@ fn toolbar_layout(sw: i32, sh: i32, sel: Rect, translate: bool) -> ToolbarLayout
     let n = indices.len() as i32;
     let bw = n * BTN + (n - 1) * GAP + PAD * 2;
     let bh = BTN + PAD * 2;
+    let min_x = area.x + 8;
+    let max_x = (area.right() - bw - 8).max(min_x);
     let mut x = sel.x + (sel.w - bw) / 2;
-    let max_x = (sw - bw - 8).max(8);
-    x = x.clamp(8, max_x);
+    x = x.clamp(min_x, max_x);
+    let min_y = area.y + 8;
+    let max_y = (area.bottom() - bh - 8).max(min_y);
     let mut y = sel.bottom() + 10;
-    if y + bh > sh - 8 {
+    if y > max_y {
         y = sel.y - bh - 10;
     }
-    if y < 8 {
-        y = 8;
-    }
+    y = y.clamp(min_y, max_y);
     let bar = Rect::new(x, y, bw, bh);
     let mut items = [Rect::default(); 18];
     for (slot_i, &idx) in indices.iter().enumerate() {
@@ -1002,8 +1017,7 @@ fn draw_toolbar(
     edit: &Edit,
     accent: u32,
     hover: Option<usize>,
-    sw: i32,
-    sh: i32,
+    area: Rect,
     translate: bool,
 ) {
     if !layout.valid {
@@ -1040,14 +1054,16 @@ fn draw_toolbar(
         let h = 32;
         let item = layout.items[i];
         let mut x = item.x + item.w / 2 - w / 2;
-        let max_x = (sw - w - 8).max(8);
-        x = x.clamp(8, max_x);
+        let min_x = area.x + 8;
+        let max_x = (area.right() - w - 8).max(min_x);
+        x = x.clamp(min_x, max_x);
         let mut y = layout.bar.y - h - 8;
-        if y < 6 {
+        if y < area.y + 6 {
             y = layout.bar.bottom() + 8;
         }
-        if y + h > sh - 6 {
-            y = (sh - h - 6).max(6);
+        let max_y = (area.bottom() - h - 6).max(area.y + 6);
+        if y > max_y {
+            y = max_y;
         }
         let rr = Rect::new(x, y, w, h);
         round_rect(hdc, rr.offset(0, 3), 7, Some(rgb(0x05070C)), None);
@@ -1056,109 +1072,114 @@ fn draw_toolbar(
     }
 }
 
-pub(crate) fn long_preview_layout(sw: i32, sh: i32, sel: Rect) -> (Rect, Rect, Rect, Rect) {
-    const PW: i32 = 232;
-    let vis = sel.intersect(&Rect::new(0, 0, sw, sh));
-    let ph = vis.h.clamp(300, 560).min((sh - 32).max(240)).max(240);
-    let gap = 16;
-    let mut px = if sw - vis.right() >= PW + gap + 12 {
-        vis.right() + gap
-    } else if vis.x >= PW + gap + 12 {
-        vis.x - gap - PW
-    } else if sw - vis.right() >= vis.x {
-        sw - PW - 12
+/// 长截图预览边框厚度（像素，绘制在预览图外侧，窗口区域需同步外扩该厚度）。
+pub(crate) const LONG_PREVIEW_BORDER: i32 = 2;
+
+/// 长截图预览布局：计算预览图片、边框与「取消 / 完成」按钮位置，
+/// 按钮紧贴预览图片上方（空间不足时改放图片下方），全部限制在当前显示器 `area` 内；
+/// 预览图宽高随拼接结果尺寸变化，边框随之同步变化。
+pub(crate) fn long_preview_layout(
+    area: Rect,
+    sel: Rect,
+    stitched_w: i32,
+    stitched_h: i32,
+) -> (Rect, Rect, Rect) {
+    const GAP: i32 = 16;
+    const BTN_H: i32 = 30;
+    const BTN_GAP: i32 = 8;
+    const PAD: i32 = 8;
+    const MAX_W: i32 = 232;
+    let vis = sel.intersect(&area);
+    let max_img_w = (area.w - PAD * 2).min(MAX_W).max(48);
+    let max_img_h = (area.h - PAD * 2 - BTN_H - BTN_GAP).max(48).min(620);
+    let (iw, ih) = if stitched_w > 0 && stitched_h > 0 {
+        let scale = (max_img_w as f32 / stitched_w as f32)
+            .min(max_img_h as f32 / stitched_h as f32)
+            .min(1.0);
+        (
+            ((stitched_w as f32 * scale).round() as i32).max(1),
+            ((stitched_h as f32 * scale).round() as i32).max(1),
+        )
     } else {
-        12
+        (max_img_w.max(120), max_img_h.min(240))
     };
-    px = px.clamp(8, (sw - PW - 8).max(8));
-    let max_py = (sh - ph - 12).max(12);
-    let py = (vis.y + (vis.h - ph) / 2).clamp(12, max_py);
-    let panel = Rect::new(px, py, PW, ph);
-    let by = py + ph - 40;
-    let hint_y = by - 22;
-    let preview = Rect::new(px + 12, py + 40, PW - 24, (hint_y - 6 - (py + 40)).max(40));
-    let bw = (PW - 24 - 8) / 2;
-    let cancel = Rect::new(px + 12, by, bw, 30);
-    let finish = Rect::new(cancel.right() + 8, by, bw, 30);
-    (panel, preview, finish, cancel)
+    let min_x = area.x + PAD;
+    let max_x = (area.right() - PAD - iw).max(min_x);
+    let right_space = area.right() - PAD - (vis.right() + GAP);
+    let left_space = (vis.x - GAP) - min_x;
+    let mut x = if right_space >= iw {
+        vis.right() + GAP
+    } else if left_space >= iw {
+        vis.x - GAP - iw
+    } else {
+        vis.x + (vis.w - iw) / 2
+    };
+    x = x.clamp(min_x, max_x);
+    let min_y = area.y + PAD;
+    let max_y = (area.bottom() - PAD - ih).max(min_y);
+    let want_y = (vis.y + (vis.h - ih) / 2).clamp(min_y, max_y);
+    // 优先把按钮放在图片上方；上方放不下且下方有空间则改放下方；都不够时下移图片给按钮留位。
+    let (y, buttons_above) = if want_y - BTN_GAP - BTN_H >= min_y {
+        (want_y, true)
+    } else if want_y + ih + BTN_GAP + BTN_H <= area.bottom() - PAD {
+        (want_y, false)
+    } else if min_y + BTN_H + BTN_GAP <= max_y {
+        ((min_y + BTN_H + BTN_GAP).min(max_y), true)
+    } else {
+        (max_y, false)
+    };
+    let preview = Rect::new(x, y, iw, ih);
+    let row_w = iw.clamp(120, MAX_W).min(area.w - PAD * 2);
+    let bw = ((row_w - BTN_GAP) / 2).max(30);
+    let total_w = bw * 2 + BTN_GAP;
+    let row_x = (x + (iw - total_w) / 2)
+        .clamp(min_x, (area.right() - PAD - total_w).max(min_x));
+    let by = if buttons_above {
+        (y - BTN_GAP - BTN_H).max(area.y)
+    } else {
+        (y + ih + BTN_GAP).min((area.bottom() - BTN_H).max(area.y))
+    };
+    let cancel = Rect::new(row_x, by, bw, BTN_H);
+    let finish = Rect::new(cancel.right() + BTN_GAP, by, bw, BTN_H);
+    (preview, finish, cancel)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_long_preview(
     hdc: HDC,
-    panel: Rect,
     preview: Rect,
     finish: Rect,
     cancel: Rect,
     stitched: &crate::gdi::ImageBuf,
     accent: u32,
     cursor: (i32, i32),
-    horizontal: bool,
 ) {
-    round_rect(hdc, panel.offset(0, 5), 13, Some(rgb(0x05070C)), None);
-    round_rect(hdc, panel, 12, Some(COL_PANEL), Some((COL_BORDER, 1)));
-    round_rect(
-        hdc,
-        Rect::new(panel.x + 12, panel.y + 13, 4, 14),
-        2,
-        Some(accent),
-        None,
-    );
-    text_at(
-        hdc,
-        panel.x + 22,
-        panel.y + 10,
-        "长截图预览",
-        13,
-        COL_TEXT,
-        700,
-    );
-    text_in_rect(
-        hdc,
-        Rect::new(panel.x, panel.y + 10, panel.w - 12, 18),
-        &format!("{} × {}", stitched.w, stitched.h),
-        11,
-        COL_TEXT_DIM,
-        500,
-        2,
-        0,
-        false,
-    );
-
-    round_rect(
-        hdc,
-        preview,
-        8,
-        Some(rgb(0x0D121B)),
-        Some((rgb(0x27324A), 1)),
-    );
-    if stitched.w > 0 && stitched.h > 0 {
-        let avail_w = (preview.w - 12).max(1);
-        let avail_h = (preview.h - 12).max(1);
-        let scale = (avail_w as f32 / stitched.w as f32)
-            .min(avail_h as f32 / stitched.h as f32)
-            .min(1.0);
-        let dw = ((stitched.w as f32 * scale).round() as i32).max(1);
-        let dh = ((stitched.h as f32 * scale).round() as i32).max(1);
-        let dx = preview.x + (preview.w - dw) / 2;
-        let dy = preview.y + 6;
-        stretch_dib(hdc, dx, dy, dw, dh, stitched, 0, 0, stitched.w, stitched.h);
-        stroke_rect(hdc, Rect::new(dx, dy, dw, dh), 1, accent);
+    // 预览图直接绘制拼接结果，外侧绘制随截图长度变化的边框，按钮位于图片上方。
+    if stitched.w > 0 && stitched.h > 0 && preview.w > 0 && preview.h > 0 {
+        stretch_dib(
+            hdc,
+            preview.x,
+            preview.y,
+            preview.w,
+            preview.h,
+            stitched,
+            0,
+            0,
+            stitched.w,
+            stitched.h,
+        );
     }
-
-    text_at(
-        hdc,
-        panel.x + 12,
-        finish.y - 22,
-        if horizontal {
-            "滚轮 / 横向滚动自动拼接，完成即保存"
-        } else {
-            "滚轮滚动自动拼接，完成即保存"
-        },
-        11,
-        COL_TEXT_DIM,
-        400,
-    );
+    if preview.w > 0 && preview.h > 0 {
+        // 描边中心线位于预览图外 1px 处、线宽 2px：边框恰好覆盖预览图外侧 0..2px，
+        // 不遮挡图片内容，窗口裁剪区域按 LONG_PREVIEW_BORDER 外扩。
+        round_rect(
+            hdc,
+            preview.inflate(1),
+            8,
+            None,
+            Some((accent, LONG_PREVIEW_BORDER)),
+        );
+    }
     draw_button(hdc, cancel, "取消", false, accent, hovered(cancel, cursor));
     draw_button(hdc, finish, "完成", true, accent, hovered(finish, cursor));
 }
@@ -1277,10 +1298,15 @@ struct GifLayout {
 }
 
 impl GifLayout {
-    fn new(sw: i32, sh: i32) -> Self {
-        let pw = 384.min((sw - 16).max(240));
+    fn new(area: Rect) -> Self {
+        let pw = 384.min((area.w - 16).max(240));
         let ph = 270;
-        let p = Rect::new(((sw - pw) / 2).max(8), ((sh - ph) / 2).max(8), pw, ph);
+        let p = Rect::new(
+            (area.x + (area.w - pw) / 2).max(area.x + 8),
+            (area.y + (area.h - ph) / 2).max(area.y + 8),
+            pw,
+            ph,
+        );
         let x0 = p.x + 24;
         let mut fps = [(0u32, Rect::default()); 5];
         for (i, v) in GIF_FPS.iter().enumerate() {
@@ -1315,10 +1341,15 @@ struct VideoLayout {
 }
 
 impl VideoLayout {
-    fn new(sw: i32, sh: i32) -> Self {
-        let pw = 404.min((sw - 16).max(240));
+    fn new(area: Rect) -> Self {
+        let pw = 404.min((area.w - 16).max(240));
         let ph = 392;
-        let p = Rect::new(((sw - pw) / 2).max(8), ((sh - ph) / 2).max(8), pw, ph);
+        let p = Rect::new(
+            (area.x + (area.w - pw) / 2).max(area.x + 8),
+            (area.y + (area.h - ph) / 2).max(area.y + 8),
+            pw,
+            ph,
+        );
         let x0 = p.x + 24;
         let inner = pw - 48;
         let mut fps = [(0u32, Rect::default()); 4];
@@ -1357,9 +1388,14 @@ struct SimpleLayout {
 }
 
 impl SimpleLayout {
-    fn new(sw: i32, sh: i32, pw: i32, ph: i32, with_copy: bool) -> Self {
-        let pw = pw.min((sw - 16).max(240));
-        let p = Rect::new(((sw - pw) / 2).max(8), ((sh - ph) / 2).max(8), pw, ph);
+    fn new(area: Rect, pw: i32, ph: i32, with_copy: bool) -> Self {
+        let pw = pw.min((area.w - 16).max(240));
+        let p = Rect::new(
+            (area.x + (area.w - pw) / 2).max(area.x + 8),
+            (area.y + (area.h - ph) / 2).max(area.y + 8),
+            pw,
+            ph,
+        );
         let text = Rect::new(p.x + 24, p.y + 54, pw - 48, 84);
         let wrap = Rect::new(text.x + 8, text.y + 8, text.w - 16, text.h - 16);
         let by = p.y + ph - 56;
@@ -1382,9 +1418,9 @@ impl SimpleLayout {
 // ───────────────────────────── 弹窗命中 ─────────────────────────────
 
 /// 返回覆盖层坐标 `(x, y)` 命中的弹窗控件；未命中返回 `None`（点击穿透无效，不关闭弹窗）。
+/// `area` 为弹窗所在显示器在覆盖层内的局部矩形（多显示器时按选区所在屏幕居中）。
 pub(crate) fn dialog_hit(
-    sw: i32,
-    sh: i32,
+    area: Rect,
     dialog: &Dialog,
     x: i32,
     y: i32,
@@ -1392,7 +1428,7 @@ pub(crate) fn dialog_hit(
     use super::DlgHit;
     match dialog {
         Dialog::Gif(_) => {
-            let l = GifLayout::new(sw, sh);
+            let l = GifLayout::new(area);
             for (v, r) in l.fps.iter() {
                 if r.contains(x, y) {
                     return Some(DlgHit::GifFps(*v));
@@ -1412,7 +1448,7 @@ pub(crate) fn dialog_hit(
             None
         }
         Dialog::Video(_) => {
-            let l = VideoLayout::new(sw, sh);
+            let l = VideoLayout::new(area);
             for (v, r) in l.fps.iter() {
                 if r.contains(x, y) {
                     return Some(DlgHit::VidFps(*v));
@@ -1441,7 +1477,7 @@ pub(crate) fn dialog_hit(
             None
         }
         Dialog::Qr { text, .. } | Dialog::Ocr { text, .. } => {
-            let l = SimpleLayout::new(sw, sh, 440, 244, text.is_some());
+            let l = SimpleLayout::new(area, 440, 244, text.is_some());
             if l.ok.contains(x, y) {
                 return Some(DlgHit::Ok);
             }
@@ -1453,7 +1489,7 @@ pub(crate) fn dialog_hit(
             None
         }
         Dialog::Message { .. } => {
-            let l = SimpleLayout::new(sw, sh, 400, 206, false);
+            let l = SimpleLayout::new(area, 400, 206, false);
             if l.ok.contains(x, y) {
                 return Some(DlgHit::Ok);
             }
@@ -1466,15 +1502,14 @@ pub(crate) fn dialog_hit(
 
 pub(crate) fn paint_dialog(
     hdc: HDC,
-    sw: i32,
-    sh: i32,
+    area: Rect,
     dialog: &Dialog,
     accent: u32,
     cursor: (i32, i32),
 ) {
     match dialog {
         Dialog::Gif(d) => {
-            let l = GifLayout::new(sw, sh);
+            let l = GifLayout::new(area);
             let p = l.panel;
             draw_panel(hdc, p, accent, "录制 GIF");
             draw_label(hdc, p.x + 24, p.y + 58, "帧率");
@@ -1517,7 +1552,7 @@ pub(crate) fn paint_dialog(
             );
         }
         Dialog::Video(d) => {
-            let l = VideoLayout::new(sw, sh);
+            let l = VideoLayout::new(area);
             let p = l.panel;
             draw_panel(hdc, p, accent, "录制视频");
             draw_label(hdc, p.x + 24, p.y + 56, "帧率");
@@ -1593,7 +1628,7 @@ pub(crate) fn paint_dialog(
             );
         }
         Dialog::Qr { text, copied } => {
-            let l = SimpleLayout::new(sw, sh, 440, 244, text.is_some());
+            let l = SimpleLayout::new(area, 440, 244, text.is_some());
             let p = l.panel;
             draw_panel(hdc, p, accent, "识别二维码");
             match text {
@@ -1628,7 +1663,7 @@ pub(crate) fn paint_dialog(
             draw_button(hdc, l.ok, "确定", true, accent, hovered(l.ok, cursor));
         }
         Dialog::Ocr { text, copied } => {
-            let l = SimpleLayout::new(sw, sh, 480, 300, text.is_some());
+            let l = SimpleLayout::new(area, 480, 300, text.is_some());
             let p = l.panel;
             draw_panel(hdc, p, accent, "OCR 识别文字");
             match text {
@@ -1674,7 +1709,7 @@ pub(crate) fn paint_dialog(
             draw_button(hdc, l.ok, "确定", true, accent, hovered(l.ok, cursor));
         }
         Dialog::Message { title, text } => {
-            let l = SimpleLayout::new(sw, sh, 400, 206, false);
+            let l = SimpleLayout::new(area, 400, 206, false);
             draw_panel(hdc, l.panel, accent, title);
             if l.wrap.w > 0 && l.wrap.h > 0 {
                 text_block(hdc, l.wrap, &short_display(text), 13, COL_TEXT, 500);
@@ -1686,21 +1721,23 @@ pub(crate) fn paint_dialog(
 
 // ───────────────────────────── 工具栏二级菜单 ─────────────────────────────
 
-fn popup_column(anchor: Rect, item_w: i32, item_h: i32, count: i32, sw: i32, sh: i32, right_align: bool) -> ([Rect; 2], Rect) {
+fn popup_column(anchor: Rect, item_w: i32, item_h: i32, count: i32, area: Rect, right_align: bool) -> ([Rect; 2], Rect) {
     let pad = 6;
     let w = item_w + pad * 2;
     let h = count * item_h + (count - 1) * 2 + pad * 2;
+    let min_x = area.x + 8;
     let mut x = if right_align {
         anchor.right() - w
     } else {
         anchor.x
     };
-    x = x.clamp(8, (sw - w - 8).max(8));
+    x = x.clamp(min_x, (area.right() - w - 8).max(min_x));
+    let min_y = area.y + 8;
     let mut y = anchor.bottom() + 8;
-    if y + h > sh - 8 {
+    if y + h > area.bottom() - 8 {
         y = anchor.y - h - 8;
     }
-    y = y.clamp(8, (sh - h - 8).max(8));
+    y = y.clamp(min_y, (area.bottom() - h - 8).max(min_y));
     let panel = Rect::new(x, y, w, h);
     let r0 = Rect::new(x + pad, y + pad, item_w, item_h);
     let r1 = Rect::new(x + pad, y + pad + item_h + 2, item_w, item_h);
@@ -1708,24 +1745,24 @@ fn popup_column(anchor: Rect, item_w: i32, item_h: i32, count: i32, sw: i32, sh:
 }
 
 
-/// 截图工具栏末尾「更多」菜单几何：基于工具栏所在屏幕尺寸计算两个选项矩形与面板矩形。
-pub(crate) fn more_menu_geom(layout: &ToolbarLayout, sw: i32, sh: i32) -> ([Rect; 2], Rect) {
+/// 截图工具栏末尾「更多」菜单几何：基于工具栏所在显示器范围计算两个选项矩形与面板矩形。
+pub(crate) fn more_menu_geom(layout: &ToolbarLayout, area: Rect) -> ([Rect; 2], Rect) {
     let anchor = if layout.valid && layout.items[17].w > 0 {
         layout.items[17]
     } else {
         layout.bar
     };
-    popup_column(anchor, 128, 32, 2, sw, sh, true)
+    popup_column(anchor, 128, 32, 2, area, true)
 }
 
 /// 长截图按钮下拉菜单几何：竖向长截图 / 横向长截图。
-pub(crate) fn long_menu_geom(layout: &ToolbarLayout, sw: i32, sh: i32) -> ([Rect; 2], Rect) {
+pub(crate) fn long_menu_geom(layout: &ToolbarLayout, area: Rect) -> ([Rect; 2], Rect) {
     let anchor = if layout.valid && layout.items[9].w > 0 {
         layout.items[9]
     } else {
         layout.bar
     };
-    popup_column(anchor, 136, 32, 2, sw, sh, false)
+    popup_column(anchor, 136, 32, 2, area, false)
 }
 
 pub(crate) fn draw_two_item_menu(

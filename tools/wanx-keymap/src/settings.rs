@@ -14,6 +14,11 @@ pub const KEY_ECHO_SIZE_MIN: u32 = 32;
 pub const KEY_ECHO_SIZE_MAX: u32 = 96;
 pub const KEY_ECHO_SIZE_STEP: u32 = 4;
 pub const KEY_ECHO_SIZE_DEFAULT: u32 = 56;
+/// 按键回显透明度百分比：0% 为完全不透明，90% 为最透明，步进 10%，默认 20%。
+pub const KEY_ECHO_TRANSPARENCY_MIN: u32 = 0;
+pub const KEY_ECHO_TRANSPARENCY_MAX: u32 = 90;
+pub const KEY_ECHO_TRANSPARENCY_STEP: u32 = 10;
+pub const KEY_ECHO_TRANSPARENCY_DEFAULT: u32 = 20;
 
 /// 按键回显位置（屏幕八方向）。
 pub const KEY_ECHO_POSITIONS: [(&str, &str); 8] = [
@@ -41,6 +46,9 @@ fn default_key_echo_duration() -> u32 {
 }
 fn default_key_echo_size() -> u32 {
     KEY_ECHO_SIZE_DEFAULT
+}
+fn default_key_echo_transparency() -> u32 {
+    KEY_ECHO_TRANSPARENCY_DEFAULT
 }
 fn default_theme_dark() -> bool {
     true
@@ -108,6 +116,9 @@ pub struct KeymapSettings {
     /// 按键回显键帽高度（像素，32–96，步进 4）。
     #[serde(default = "default_key_echo_size")]
     pub key_echo_size_px: u32,
+    /// 按键回显透明度百分比（0–90，步进 10，默认 20；数值越大越透明）。
+    #[serde(default = "default_key_echo_transparency")]
+    pub key_echo_transparency: u32,
     /// 运行时主题信息（不写入配置）：按键回显深浅色。
     #[serde(skip, default = "default_theme_dark")]
     pub theme_dark: bool,
@@ -125,6 +136,7 @@ impl Default for KeymapSettings {
             key_echo_pos: default_key_echo_pos(),
             key_echo_duration_ms: KEY_ECHO_DURATION_DEFAULT_MS,
             key_echo_size_px: KEY_ECHO_SIZE_DEFAULT,
+            key_echo_transparency: KEY_ECHO_TRANSPARENCY_DEFAULT,
             theme_dark: default_theme_dark(),
             theme_accent: default_theme_accent(),
         }
@@ -203,6 +215,14 @@ impl KeymapSettings {
         self.key_echo_size_px = self
             .key_echo_size_px
             .clamp(KEY_ECHO_SIZE_MIN, KEY_ECHO_SIZE_MAX);
+        // 透明度按 10% 步进取整并限制在 0%–90%。
+        let t = self
+            .key_echo_transparency
+            .min(KEY_ECHO_TRANSPARENCY_MAX);
+        self.key_echo_transparency =
+            ((t + KEY_ECHO_TRANSPARENCY_STEP / 2) / KEY_ECHO_TRANSPARENCY_STEP
+                * KEY_ECHO_TRANSPARENCY_STEP)
+                .min(KEY_ECHO_TRANSPARENCY_MAX);
     }
 }
 
@@ -493,5 +513,21 @@ mod tests {
         // device 会随配置往返保存。
         let back = KeymapSettings::from_value(&s.to_value());
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn echo_transparency_defaults_and_clamps_to_steps() {
+        let s = KeymapSettings::default();
+        assert_eq!(s.key_echo_transparency, 20);
+        let mut s = KeymapSettings::from_value(&serde_json::json!({}));
+        assert_eq!(s.key_echo_transparency, KEY_ECHO_TRANSPARENCY_DEFAULT);
+        s.key_echo_transparency = 96;
+        s.sanitize();
+        assert_eq!(s.key_echo_transparency, KEY_ECHO_TRANSPARENCY_MAX);
+        s.key_echo_transparency = 34;
+        s.sanitize();
+        assert_eq!(s.key_echo_transparency, 30);
+        let back = KeymapSettings::from_value(&s.to_value());
+        assert_eq!(back.key_echo_transparency, 30);
     }
 }

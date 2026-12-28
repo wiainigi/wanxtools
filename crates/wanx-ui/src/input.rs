@@ -1,14 +1,15 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, canvas, div,
+    fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+use std::time::Duration;
 
 actions!(
     text_input,
@@ -54,6 +55,25 @@ struct MultiLayout {
     total_rows: usize,
 }
 
+/// 多行输入框内置纵向滚动条的槽宽（独立占位，不覆盖文字内容区）。
+const SCROLLBAR_GUTTER_W: f32 = 9.0;
+const SCROLLBAR_THUMB_W: f32 = 5.0;
+const SCROLLBAR_THUMB_W_ACTIVE: f32 = 7.0;
+const SCROLLBAR_PAD: f32 = 2.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+/// 拖选自动滚动边缘感应距离（逻辑像素）。
+const DRAG_EDGE: f32 = 14.0;
+/// 拖选自动滚动每帧最大位移（逻辑像素，约 60fps）。
+const DRAG_SCROLL_MAX: f32 = 28.0;
+
+#[derive(Clone, Copy)]
+struct ScrollbarDrag {
+    start_y: f32,
+    start_scroll: f32,
+    travel: f32,
+    max_scroll: f32,
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -77,6 +97,15 @@ pub struct TextInput {
     measured_rows: usize,
     scroll_y: Pixels,
     max_scroll: Pixels,
+    /// 是否允许按光标位置自动调整滚动（打字 / 键盘移动光标时为 true；
+    /// 滚轮 / 滚动条 / 鼠标拖选滚动时置 false，避免光标把视图拉回原位）。
+    ensure_cursor_visible: bool,
+    /// 内置纵向滚动条（多行 + fill 模式）：放在右侧独立槽内，仅内容超出时绘制。
+    scrollbar: bool,
+    scrollbar_hover: bool,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    /// 拖选自动滚动任务代号：每次按下递增，旧任务据此自动退出。
+    drag_gen: u64,
 }
 
 impl TextInput {
@@ -221,18 +250,21 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.is_selecting = true;
+        self.ensure_cursor_visible = false;
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
 
         if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            self.select_to_internal(self.index_for_mouse_position(event.position), false, window, cx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx)
+            self.move_to_internal(self.index_for_mouse_position(event.position), false, window, cx)
         }
+        self.spawn_drag_autoscroll(cx);
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
         self.is_selecting = false;
+        self.scrollbar_drag = None;
     }
 
     fn on_mouse_move(
@@ -241,8 +273,12 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_drag.is_some() {
+            return;
+        }
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            let pos = self.clamp_to_bounds(event.position);
+            self.select_to_internal(self.index_for_mouse_position(pos), false, window, cx);
         }
     }
 
@@ -259,11 +295,89 @@ impl TextInput {
             ScrollDelta::Pixels(p) => p.y,
             ScrollDelta::Lines(p) => px(p.y * 24.),
         };
-        // 内容向上滚动时 delta.y 为负。
-        let next = (self.scroll_y + dy).clamp(px(0.), self.max_scroll);
+        // GPUI 约定：滚轮向上滚动时 delta.y 为正，对应内容向下滚动（scroll_y 减小）。
+        let next = (self.scroll_y - dy).clamp(px(0.), self.max_scroll);
         if next != self.scroll_y {
             self.scroll_y = next;
+            self.ensure_cursor_visible = false;
             cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// 把拖选指针位置限制在文本框可视区域内，指针移出时仍映射到最近的可视行。
+    fn clamp_to_bounds(&self, pos: Point<Pixels>) -> Point<Pixels> {
+        let Some(bounds) = self.last_bounds.as_ref() else {
+            return pos;
+        };
+        point(
+            pos.x.clamp(bounds.left(), bounds.right()),
+            pos
+                .y
+                .clamp(bounds.top(), bounds.bottom() - px(1.)),
+        )
+    }
+
+    /// 鼠标按下后启动拖选自动滚动循环（~60fps）：指针拖到文本框上 / 下边缘以外时
+    /// 持续滚动内容并同步更新选区终点，直到松开鼠标或开始新的拖选。
+    fn spawn_drag_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if !self.multiline {
+            return;
+        }
+        self.drag_gen = self.drag_gen.wrapping_add(1);
+        let drag_id = self.drag_gen;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let Ok(keep) = this.update_in(cx, |this, window, cx| {
+                    if !this.is_selecting || this.drag_gen != drag_id {
+                        return false;
+                    }
+                    this.autoscroll_drag(window, cx);
+                    true
+                }) else {
+                    break;
+                };
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn autoscroll_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = self.last_bounds else {
+            return;
+        };
+        let cursor = window.mouse_position();
+        let mut changed = false;
+        if self.max_scroll > px(0.) {
+            let top_edge = bounds.top() + px(DRAG_EDGE);
+            let bottom_edge = bounds.bottom() - px(DRAG_EDGE);
+            let mut dy = px(0.);
+            if cursor.y < top_edge {
+                let over = f32::from(top_edge - cursor.y);
+                dy = -px((over * 0.45).clamp(2.0, DRAG_SCROLL_MAX));
+            } else if cursor.y > bottom_edge {
+                let over = f32::from(cursor.y - bottom_edge);
+                dy = px((over * 0.45).clamp(2.0, DRAG_SCROLL_MAX));
+            }
+            if dy != px(0.) {
+                let next = (self.scroll_y + dy).clamp(px(0.), self.max_scroll);
+                if next != self.scroll_y {
+                    self.scroll_y = next;
+                    self.ensure_cursor_visible = false;
+                    changed = true;
+                }
+            }
+        }
+        let pos = self.clamp_to_bounds(cursor);
+        let index = self.index_for_mouse_position(pos);
+        self.select_to_internal(index, false, window, cx);
+        if changed {
             cx.notify();
         }
     }
@@ -313,8 +427,21 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.move_to_internal(offset, true, window, cx)
+    }
+
+    fn move_to_internal(
+        &mut self,
+        offset: usize,
+        ensure_visible: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        if ensure_visible {
+            self.ensure_cursor_visible = true;
+        }
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -380,6 +507,16 @@ impl TextInput {
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.select_to_internal(offset, true, window, cx)
+    }
+
+    fn select_to_internal(
+        &mut self,
+        offset: usize,
+        ensure_visible: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {
@@ -389,8 +526,127 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        if ensure_visible {
+            self.ensure_cursor_visible = true;
+        }
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
+    }
+
+    /// 滚动条几何：返回 (track 高度, thumb 顶部偏移, thumb 高度, 可移动行程, max_scroll)。
+    /// 内容未超出视口时返回 None（不显示滚动条）。
+    fn scrollbar_geometry(&self, viewport_h: f32) -> Option<(f32, f32, f32, f32, f32)> {
+        let max_scroll = f32::from(self.max_scroll);
+        if viewport_h <= 1.0 || max_scroll <= 0.5 {
+            return None;
+        }
+        let track_h = (viewport_h - SCROLLBAR_PAD * 2.0).max(1.0);
+        let content_h = viewport_h + max_scroll;
+        let thumb_h =
+            (track_h * viewport_h / content_h).clamp(SCROLLBAR_MIN_THUMB.min(track_h), track_h);
+        let travel = (track_h - thumb_h).max(0.0);
+        let ratio = (f32::from(self.scroll_y) / max_scroll).clamp(0.0, 1.0);
+        Some((
+            track_h,
+            SCROLLBAR_PAD + travel * ratio,
+            thumb_h,
+            travel,
+            max_scroll,
+        ))
+    }
+
+    fn on_scrollbar_hover(&mut self, hovered: &bool, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar_hover != *hovered {
+            self.scrollbar_hover = *hovered;
+            cx.notify();
+        }
+    }
+
+    fn on_scrollbar_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.last_bounds else {
+            return;
+        };
+        let Some((_track_h, thumb_top, thumb_h, travel, max_scroll)) =
+            self.scrollbar_geometry(f32::from(bounds.size.height))
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        self.is_selecting = false;
+        let local_y = f32::from(event.position.y - bounds.top());
+        if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
+            // 拖动滑块。
+        } else {
+            // 点击轨道：先把滑块中心移到点击位置。
+            let target_top = (local_y - thumb_h * 0.5 - SCROLLBAR_PAD).clamp(0.0, travel);
+            let ratio = if travel > 0.0 {
+                target_top / travel
+            } else {
+                0.0
+            };
+            self.scroll_y = px(ratio * max_scroll);
+            self.ensure_cursor_visible = false;
+        }
+        self.scrollbar_drag = Some(ScrollbarDrag {
+            start_y: f32::from(event.position.y),
+            start_scroll: f32::from(self.scroll_y),
+            travel,
+            max_scroll,
+        });
+        cx.notify();
+    }
+
+    fn on_scrollbar_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.scrollbar_drag = None;
+            cx.notify();
+            return;
+        }
+        let dy = f32::from(event.position.y) - drag.start_y;
+        let scrolled = if drag.travel > 0.0 {
+            (drag.start_scroll + dy / drag.travel * drag.max_scroll)
+                .clamp(0.0, drag.max_scroll)
+        } else {
+            drag.start_scroll
+        };
+        self.scroll_y = px(scrolled);
+        self.ensure_cursor_visible = false;
+        cx.notify();
+    }
+
+    /// 窗口级鼠标移动：拖选与滚动条拖动即使指针移出控件区域也能持续更新。
+    fn on_window_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar_drag.is_some() {
+            self.on_scrollbar_move(event, cx);
+            return;
+        }
+        if self.is_selecting && self.multiline {
+            let pos = self.clamp_to_bounds(event.position);
+            let index = self.index_for_mouse_position(pos);
+            self.select_to_internal(index, false, window, cx);
+        }
+    }
+
+    fn on_window_mouse_up(&mut self, cx: &mut Context<Self>) {
+        let changed = self.is_selecting || self.scrollbar_drag.is_some();
+        self.is_selecting = false;
+        self.scrollbar_drag = None;
+        if changed {
+            cx.notify();
+        }
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -458,6 +714,8 @@ impl TextInput {
         self.measured_rows = 1;
         self.scroll_y = px(0.);
         self.max_scroll = px(0.);
+        self.ensure_cursor_visible = true;
+        self.scrollbar_drag = None;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -553,6 +811,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = start + new_text.len()..start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
+        self.ensure_cursor_visible = true;
         window.notify_text_input_changed(&self.focus_handle);
         // 内容变化后光标位置随之改变，立即通知平台刷新输入法候选窗位置。
         window.invalidate_character_coordinates();
@@ -601,6 +860,7 @@ impl EntityInputHandler for TextInput {
             })
             .unwrap_or_else(|| start + new_text.len()..start + new_text.len());
         self.selection_reversed = false;
+        self.ensure_cursor_visible = true;
 
         window.notify_text_input_changed(&self.focus_handle);
         // 组合输入每次更新都重新定位 IME 候选窗，避免其停留在旧位置或闪烁消失。
@@ -721,6 +981,8 @@ enum PrepaintState {
         layout: MultiLayout,
         scroll_y: Pixels,
         max_scroll: Pixels,
+        /// 行盒高度小于字形上下伸部时，内容遮罩需要上下额外扩展的像素（避免首行顶部被裁切）。
+        mask_pad: Pixels,
         cursor: Option<PaintQuad>,
         selection: Vec<PaintQuad>,
     },
@@ -937,6 +1199,7 @@ impl Element for TextElement {
         let mut total_height = px(0.);
         let mut cursor_line: Option<(usize, usize)> = None; // (line index, local byte)
         let mut cursor_xy: Option<Point<Pixels>> = None;
+        let mut mask_pad = px(0.);
 
         for (line_start, line_end) in spans {
             let text: SharedString = display_text[line_start..line_end].to_string().into();
@@ -953,6 +1216,12 @@ impl Element for TextElement {
                     }
                 })
                 .unwrap_or_default();
+            // 行盒上下留白为 (line_height - ascent - descent)/2；若字形上下伸部超过行高，
+            // 该值为负、字形顶部会超出行盒并被内容遮罩裁掉，这里记录需要额外扩展的遮罩量。
+            let glyph_pad = (line_height - line.ascent() - line.descent()) / 2.0;
+            if glyph_pad < px(0.) {
+                mask_pad = mask_pad.max(-glyph_pad);
+            }
             let rows = line.wrap_boundaries().len() + 1;
             let line_len = line_end - line_start;
             let mut row_breaks: Vec<usize> = Vec::with_capacity(rows + 1);
@@ -1022,7 +1291,9 @@ impl Element for TextElement {
         };
         let max_scroll = (total_height - visible_height).max(px(0.));
         let mut scroll_y = input.scroll_y.clamp(px(0.), max_scroll);
-        if let Some(pos) = cursor_xy {
+        if input.ensure_cursor_visible
+            && let Some(pos) = cursor_xy
+        {
             let cy = pos.y - bounds.top();
             if cy < scroll_y {
                 scroll_y = cy;
@@ -1030,6 +1301,9 @@ impl Element for TextElement {
                 scroll_y = cy + line_height - visible_height;
             }
             scroll_y = scroll_y.clamp(px(0.), max_scroll);
+        }
+        if mask_pad > px(0.) {
+            mask_pad += px(1.);
         }
 
         // 选区高亮（按视觉行拆分）。
@@ -1083,6 +1357,7 @@ impl Element for TextElement {
             layout: MultiLayout { lines, total_rows },
             scroll_y,
             max_scroll,
+            mask_pad,
             cursor,
             selection,
         }
@@ -1140,13 +1415,44 @@ impl Element for TextElement {
                 layout,
                 scroll_y,
                 max_scroll,
+                mask_pad,
                 cursor,
                 selection,
             } => {
                 let line_height = self.input.read(cx).line_height;
                 let focused = focus_handle.is_focused(window);
                 let scroll = *scroll_y;
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let mask_pad = *mask_pad;
+                // 窗口级鼠标监听：拖选 / 滚动条拖动时指针离开控件区域（甚至移出窗口）仍能更新。
+                if self.input.read(cx).multiline {
+                    let input_entity = self.input.clone();
+                    let move_entity = input_entity.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let _ = move_entity.update(cx, |input, cx| {
+                            input.on_window_mouse_move(ev, window, cx);
+                        });
+                    });
+                    let up_entity = input_entity.clone();
+                    window.on_mouse_event(move |_ev: &MouseUpEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let _ = up_entity.update(cx, |input, cx| {
+                            input.on_window_mouse_up(cx);
+                        });
+                    });
+                }
+                let mask_bounds = Bounds {
+                    origin: point(bounds.left(), bounds.top() - mask_pad),
+                    size: gpui::size(
+                        bounds.size.width,
+                        bounds.size.height + mask_pad * 2.0,
+                    ),
+                };
+                window.with_content_mask(Some(ContentMask { bounds: mask_bounds }), |window| {
                     for quad in selection.drain(..) {
                         window.paint_quad(quad);
                     }
@@ -1180,8 +1486,12 @@ impl Element for TextElement {
                     input.last_layout = None;
                     input.last_bounds = Some(bounds);
                     input.multi = Some(layout);
+                    let scroll_changed = input.scroll_y != scroll_y || input.max_scroll != max_scroll;
                     input.scroll_y = scroll_y;
                     input.max_scroll = max_scroll;
+                    if scroll_changed {
+                        cx.notify();
+                    }
                     if input.measured_rows != total_rows {
                         input.measured_rows = total_rows;
                         cx.notify();
@@ -1195,7 +1505,7 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let multiline = self.multiline;
-        let fill = self.fill;
+        let is_fill = self.fill;
         let line_height = self.line_height;
         let root = div()
             .flex()
@@ -1229,9 +1539,84 @@ impl Render for TextInput {
             .text_color(rgb(0xe6e8ee));
 
         if multiline {
-            root.w_full()
-                .when(fill, |d| d.h_full())
-                .child(TextElement { input: cx.entity() })
+            let root = root.w_full().when(is_fill, |d| d.h_full());
+            let text_col = div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.))
+                .when(is_fill, |d| d.h_full())
+                .child(TextElement { input: cx.entity() });
+            if self.scrollbar && is_fill {
+                let entity = cx.entity();
+                let accent = crate::theme::active_accent();
+                let hovered = self.scrollbar_hover;
+                let dragging = self.scrollbar_drag.is_some();
+                let gutter = div()
+                    .id("text-input-scrollbar")
+                    .flex_none()
+                    .w(px(SCROLLBAR_GUTTER_W))
+                    .h_full()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(Self::on_scrollbar_hover))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_scrollbar_down))
+                    .child(
+                        canvas(
+                            |_b, _w, _cx| {},
+                            move |b, _state: (), window, cx| {
+                                let input = entity.read(cx);
+                                let Some((_track_h, thumb_top, thumb_h, _travel, _max)) =
+                                    input.scrollbar_geometry(f32::from(b.size.height))
+                                else {
+                                    return;
+                                };
+                                let center_x = b.origin.x + b.size.width * 0.5;
+                                let thumb_w = if dragging || hovered {
+                                    SCROLLBAR_THUMB_W_ACTIVE
+                                } else {
+                                    SCROLLBAR_THUMB_W
+                                };
+                                if hovered || dragging {
+                                    let track_w = px(SCROLLBAR_THUMB_W);
+                                    let track = Bounds::new(
+                                        point(
+                                            center_x - track_w * 0.5,
+                                            b.origin.y + px(SCROLLBAR_PAD),
+                                        ),
+                                        size(
+                                            track_w,
+                                            px(f32::from(b.size.height) - SCROLLBAR_PAD * 2.0),
+                                        ),
+                                    );
+                                    window.paint_quad(
+                                        fill(track, rgba(0x8A929E33)).corner_radii(
+                                            Corners::all(track_w * 0.5),
+                                        ),
+                                    );
+                                }
+                                let thumb = Bounds::new(
+                                    point(center_x - px(thumb_w) * 0.5, b.origin.y + px(thumb_top)),
+                                    size(px(thumb_w), px(thumb_h)),
+                                );
+                                let color = if dragging || hovered {
+                                    rgba((accent << 8) | 0xCC)
+                                } else {
+                                    rgba(0x8A929E88)
+                                };
+                                window.paint_quad(
+                                    fill(thumb, color).corner_radii(Corners::all(
+                                        px(thumb_w * 0.5),
+                                    )),
+                                );
+                            },
+                        )
+                        .w_full()
+                        .h_full(),
+                    );
+                root.child(div().flex().flex_1().min_w(px(0.)).h_full().child(text_col))
+                    .child(gutter)
+            } else {
+                root.child(text_col)
+            }
         } else {
             root.child(
                 div()
@@ -1273,6 +1658,11 @@ impl TextInput {
             measured_rows: 1,
             scroll_y: px(0.),
             max_scroll: px(0.),
+            ensure_cursor_visible: true,
+            scrollbar: false,
+            scrollbar_hover: false,
+            scrollbar_drag: None,
+            drag_gen: 0,
         }
     }
 
@@ -1307,6 +1697,11 @@ impl TextInput {
             measured_rows: 1,
             scroll_y: px(0.),
             max_scroll: px(0.),
+            ensure_cursor_visible: true,
+            scrollbar: false,
+            scrollbar_hover: false,
+            scrollbar_drag: None,
+            drag_gen: 0,
         }
     }
 
@@ -1315,7 +1710,15 @@ impl TextInput {
         let mut this = Self::new_multiline(cx, placeholder, 1);
         this.fill = true;
         this.min_rows = 1;
+        // 填满高度模式默认自带右侧纵向滚动条（内容超出时显示）。
+        this.scrollbar = true;
         this
+    }
+
+    /// 开启 / 关闭多行填满模式下的内置纵向滚动条。
+    pub fn with_scrollbar(mut self, enabled: bool) -> Self {
+        self.scrollbar = enabled;
+        self
     }
 
     pub fn text(&self) -> String {
@@ -1340,6 +1743,7 @@ impl TextInput {
         self.selection_reversed = false;
         self.marked_range = None;
         self.scroll_y = px(0.);
+        self.ensure_cursor_visible = true;
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }

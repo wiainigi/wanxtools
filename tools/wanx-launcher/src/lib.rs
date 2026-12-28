@@ -18,7 +18,8 @@ pub use pinyin::{
     full_pinyin as pinyin_full, initials as pinyin_initials, matches_pinyin as pinyin_matches,
 };
 pub use settings::{
-    CustomCommand, HISTORY_MAX, LaunchHistoryEntry, LauncherSettings, LauncherTab, QuickLaunchItem,
+    CustomCommand, HISTORY_MAX, LAUNCHER_TRANSPARENCY_DEFAULT, LAUNCHER_TRANSPARENCY_MAX,
+    LAUNCHER_TRANSPARENCY_MIN, LaunchHistoryEntry, LauncherSettings, LauncherTab, QuickLaunchItem,
     USAGE_MAX, UsageStat, default_placeholder,
 };
 pub use view::{LauncherCommand, LauncherView, file_work_pending};

@@ -38,7 +38,7 @@ pub struct HostWindows {
     pub launcher_view: Arc<Mutex<Option<WindowHandle<LauncherView>>>>,
     pub settings_hwnd: Arc<Mutex<Option<isize>>>,
     pub launcher_hwnd: Arc<Mutex<Option<isize>>>,
-    pub launcher_opacity: Arc<Mutex<f32>>,
+    pub launcher_transparency: Arc<Mutex<f32>>,
     /// 工具刚挂载完成时立即显示（避免 mount 异步创建窗口与 show 的竞态）。
     pub pending_show: Arc<AtomicBool>,
     /// 快速启动器当前是否处于显示状态（配合窗口 IsWindowVisible 判断切换显隐）。
@@ -171,10 +171,10 @@ pub enum HostEvent {
     /// 仅主题/色板变化：不重建任何工具索引。
     UpdateAppearance {
         palette: Palette,
-        opacity: f32,
+        transparency: f32,
     },
-    /// 仅启动器不透明度变化：直接修改窗口分层属性。
-    SetOpacity(f32),
+    /// 仅启动器窗口透明度变化：直接修改窗口分层属性。
+    SetTransparency(f32),
     /// 启动器工具配置变化；reindex 为 true 时刷新应用索引并重建基础条目。
     SyncLauncher {
         settings: LauncherSettings,
@@ -236,8 +236,8 @@ pub fn mount_launcher(
     if windows.launcher_mounted() {
         return;
     }
-    if let Ok(mut g) = windows.launcher_opacity.lock() {
-        *g = settings.opacity;
+    if let Ok(mut g) = windows.launcher_transparency.lock() {
+        *g = settings.transparency;
     }
     let win_launcher = windows.clone();
     let (lw, lh) = win32::launcher_logical_size(LAUNCHER_WIDTH_RATIO, LAUNCHER_HEIGHT_RATIO);
@@ -317,7 +317,11 @@ pub fn show_launcher(windows: &HostWindows, cx: &mut App) {
         return;
     };
     let hwnd = hwnd as *mut core::ffi::c_void;
-    let opacity = windows.launcher_opacity.lock().map(|g| *g).unwrap_or(0.94);
+    let transparency = windows
+        .launcher_transparency
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(wanx_launcher::LAUNCHER_TRANSPARENCY_DEFAULT);
     wanx_hotkey::suppress_click_outside(300);
     // 1. 隐藏状态下先移动到光标所在显示器并写入精确物理尺寸。
     //    跨 DPI 移动时 Windows 会以 WM_DPICHANGED 的建议矩形覆盖首次 SetWindowPos，
@@ -334,7 +338,7 @@ pub fn show_launcher(windows: &HostWindows, cx: &mut App) {
     }
     // 3. 显示置顶并获取前景焦点，随后再应用分层透明度。
     win32::show_ready(hwnd, true);
-    win32::set_window_opacity(hwnd, opacity);
+    win32::set_window_opacity(hwnd, launcher_alpha(transparency));
     win32::request_repaint(hwnd);
     windows.launcher_shown.store(true, Ordering::Release);
     windows.mark_repaint();
@@ -467,15 +471,28 @@ pub fn update_appearance(windows: &HostWindows, cx: &mut App, palette: Palette) 
     }
 }
 
-pub fn set_opacity(windows: &HostWindows, opacity: f32) {
-    let opacity = opacity.clamp(0.35, 1.0);
-    let changed = match windows.launcher_opacity.lock() {
+/// 窗口透明度（0 = 完全不透明，越大越透明）换算为分层窗口使用的不透明度 alpha。
+fn launcher_alpha(transparency: f32) -> f32 {
+    (1.0
+        - transparency.clamp(
+            wanx_launcher::LAUNCHER_TRANSPARENCY_MIN,
+            wanx_launcher::LAUNCHER_TRANSPARENCY_MAX,
+        ))
+    .clamp(0.35, 1.0)
+}
+
+pub fn set_transparency(windows: &HostWindows, transparency: f32) {
+    let transparency = transparency.clamp(
+        wanx_launcher::LAUNCHER_TRANSPARENCY_MIN,
+        wanx_launcher::LAUNCHER_TRANSPARENCY_MAX,
+    );
+    let changed = match windows.launcher_transparency.lock() {
         Ok(mut g) => {
             let old = *g;
-            if (old - opacity).abs() < 0.001 {
+            if (old - transparency).abs() < 0.001 {
                 false
             } else {
-                *g = opacity;
+                *g = transparency;
                 true
             }
         }
@@ -489,7 +506,7 @@ pub fn set_opacity(windows: &HostWindows, opacity: f32) {
             // WM_PAINT / ValidateRect 的持续循环（CPU 约 90%~100%）。
             // 因此隐藏期间只缓存目标透明度，在 show_launcher 中窗口可见时统一应用。
             if win32::is_visible(hwnd) {
-                win32::set_window_opacity(hwnd, opacity);
+                win32::set_window_opacity(hwnd, launcher_alpha(transparency));
             }
         }
     }
@@ -528,6 +545,17 @@ pub fn record_launch_history(windows: &HostWindows, cx: &mut App, entry: LaunchH
     }
 }
 
+/// 启动器移除单条启动历史：由设置页写入配置、持久化并同步回启动器。
+pub fn remove_launch_history(windows: &HostWindows, cx: &mut App, target: String) {
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                view.remove_launch_history(target, cx);
+            });
+        }
+    }
+}
+
 /// 启动器清空启动历史：由设置页写入配置、持久化并同步回启动器。
 pub fn clear_launch_history(windows: &HostWindows, cx: &mut App) {
     if let Ok(guard) = windows.settings_view.lock() {
@@ -546,7 +574,7 @@ pub fn sync_launcher(
     palette: Palette,
     reindex: bool,
 ) {
-    set_opacity(windows, settings.opacity);
+    set_transparency(windows, settings.transparency);
     let visible = windows
         .launcher_hwnd()
         .map(|h| win32::is_visible(h as *mut core::ffi::c_void))
@@ -876,6 +904,17 @@ pub fn sync_clipboard(windows: &HostWindows, settings: ClipboardSettings) {
     if let Ok(guard) = windows.clipboard_service.lock() {
         if let Some(service) = guard.as_ref() {
             service.update(settings);
+        }
+    }
+}
+
+/// 剪贴板面板拖动右下角调整尺寸后：写回设置页配置并落盘，下次显示沿用该尺寸。
+pub fn persist_clipboard_panel_size(windows: &HostWindows, cx: &mut App, width: i32, height: i32) {
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                view.persist_clipboard_panel_size(width, height, cx);
+            });
         }
     }
 }
@@ -1544,19 +1583,46 @@ pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
         && wanx_todo::press_info().is_none()
         && !wanx_todo::window_drag_active()
     {
-        let (still, expand_ids, finished_editors, reveal_moved) = shared
+        let (
+            still,
+            expand_ids,
+            closing_ids,
+            closed_any,
+            finished_editors,
+            reveal_moved,
+        ) = shared
             .lock()
             .map(|mut g| {
                 let ids = g.expand_active_ids();
                 let before = g.reveal;
+                let closing_before = g.closing_item_ids();
                 let still = g.step_animations();
+                let closing_ids = g.closing_item_ids();
+                let closed_any = closing_before
+                    .iter()
+                    .any(|id| !closing_ids.contains(id));
                 let finished = g.take_finished_editors();
-                (still, ids, finished, g.reveal != before)
+                (
+                    still,
+                    ids,
+                    closing_ids,
+                    closed_any,
+                    finished,
+                    g.reveal != before,
+                )
             })
-            .unwrap_or((false, Vec::new(), Vec::new(), false));
+            .unwrap_or((false, Vec::new(), Vec::new(), false, Vec::new(), false));
         if !expand_ids.is_empty() {
             // 悬停展开 / 折叠关闭按钮动画：逐帧刷新对应子胶囊窗口内滑动位置。
             notify_todo_item_views(windows, cx, &expand_ids);
+        }
+        if !closing_ids.is_empty() {
+            // 子胶囊关闭动画：逐帧刷新对应窗口的滑出 / 渐隐进度。
+            notify_todo_item_views(windows, cx, &closing_ids);
+        }
+        if closed_any {
+            // 关闭动画结束：同步子胶囊视图以隐藏窗口，其余胶囊缓动补位。
+            sync_todo_item_views_now(windows, cx);
         }
         if reveal_moved {
             // 展开 / 折叠渐显动画逐帧同步各子胶囊视图：按最新渐显进度刷新透明度，
@@ -1653,6 +1719,20 @@ pub fn poll_todo_item_hover(windows: &HostWindows) -> bool {
     let side_left = guard.settings.dock_side == wanx_todo::DockSide::Left;
     let ids: Vec<u64> = guard.data.visible_items().map(|it| it.id).collect();
     for id in &ids {
+        if guard.is_item_closing(*id) {
+            // 正在播放关闭动画的胶囊不响应悬停展开。
+            if guard.item_capsule_hover.insert(*id, false) == Some(true) {
+                changed = true;
+            }
+            if guard.item_close_hover.insert(*id, false) == Some(true) {
+                changed = true;
+            }
+            if guard.item_expand_target.get(id).copied().unwrap_or(0.0) != 0.0 {
+                guard.set_item_expand_target(*id, false);
+                changed = true;
+            }
+            continue;
+        }
         let width = guard.item_width(*id).max(ITEM_H);
         let expand_t = guard.item_expand_t(*id);
         let reveal = wanx_todo::view::CLOSE_BTN_W * expand_t;

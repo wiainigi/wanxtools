@@ -9,11 +9,14 @@ use crate::store::{TodoData, TodoEntry, TodoItem, TodoKind};
 use crate::TodoCommand;
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, CursorStyle, Div, Entity, Focusable, Font, FontStyle, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Subscription,
-    TextRun, Window, div, px, rgb, svg,
+    Bounds, ClickEvent, Context, Corners, CursorStyle, DispatchPhase, Div, Entity, Focusable, Font,
+    FontStyle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Render, ScrollHandle, SharedString, Subscription, TextRun, Window, canvas, div,
+    fill, point, px, rgb, size, svg,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wanx_ui::{Palette, RADIUS, TextInput, win32};
@@ -74,6 +77,58 @@ const REVEAL_DURATION_MS: f32 = 200.0;
 const REVEAL_FADE_UNITS: f32 = 2.0;
 /// 编辑窗口展开动画每帧推进进度（固定步长，保证展开过程平滑可辨，不闪现）。
 const EDITOR_ANIM_STEP: f32 = 0.07;
+/// 子胶囊关闭动画时长（毫秒）：向贴边侧滑出并渐隐。
+const ITEM_CLOSE_DURATION_MS: f32 = 160.0;
+/// 编辑窗口内容列表右侧纵向滚动条参数（放在列表与窗口边框之间的独立槽内，不遮挡文字）。
+const LIST_SCROLLBAR_PAD: f32 = 4.0;
+const LIST_SCROLLBAR_MIN_THUMB: f32 = 28.0;
+const LIST_SCROLLBAR_THUMB_W: f32 = 5.0;
+const LIST_SCROLLBAR_THUMB_W_ACTIVE: f32 = 7.0;
+const LIST_SCROLLBAR_GUTTER_W: f32 = 10.0;
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| {
+        let ca = ((a >> shift) & 0xFF) as f32;
+        let cb = ((b >> shift) & 0xFF) as f32;
+        ((ca + (cb - ca) * t).round() as u32).clamp(0, 255) << shift
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+#[derive(Clone, Copy)]
+struct ListScrollDrag {
+    start_y: f32,
+    start_scroll: f32,
+    travel: f32,
+    max_scroll: f32,
+}
+
+/// 依据 ScrollHandle 当前视口高度与偏移计算滚动条几何：
+/// 返回 (轨道高度, 滑块顶部偏移, 滑块高度, 滑块可移动行程, 最大滚动距离)；未超出时返回 None。
+fn list_scrollbar_geometry(
+    scroll: &ScrollHandle,
+    viewport_h: f32,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    let max_scroll = f32::from(scroll.max_offset().y);
+    if viewport_h <= 1.0 || max_scroll <= 0.5 {
+        return None;
+    }
+    let scrolled = (-f32::from(scroll.offset().y)).clamp(0.0, max_scroll);
+    let track_h = (viewport_h - LIST_SCROLLBAR_PAD * 2.0).max(1.0);
+    let content_h = viewport_h + max_scroll;
+    let thumb_h = (track_h * viewport_h / content_h)
+        .clamp(LIST_SCROLLBAR_MIN_THUMB.min(track_h), track_h);
+    let travel = (track_h - thumb_h).max(0.0);
+    let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
+    Some((
+        track_h,
+        LIST_SCROLLBAR_PAD + travel * ratio,
+        thumb_h,
+        travel,
+        max_scroll,
+    ))
+}
 /// 子胶囊新增显示时从槽位上方滑入的偏移（逻辑像素）。
 const SHOW_SLIDE: f32 = 12.0;
 /// 编辑窗口（子胶囊界面）标题与内容文本字号：标准 14px 基础上缩小一号。
@@ -148,6 +203,8 @@ pub struct TodoShared {
     pub main_y: Option<f32>,
     /// 拖拽子胶囊排序 / 吸附动画期间的当前屏幕 y（逻辑坐标）。
     pub item_anim_y: HashMap<u64, f32>,
+    /// 正在播放关闭动画的子胶囊（id → 开始时刻）：动画结束后才真正隐藏并从列表移除。
+    item_closing: HashMap<u64, Instant>,
     /// 展开 / 折叠动画进度（0=完全收起，1=完全展开）与目标值。
     pub reveal: f32,
     pub reveal_target: f32,
@@ -180,6 +237,7 @@ impl TodoShared {
             item_w: HashMap::new(),
             main_y,
             item_anim_y: HashMap::new(),
+            item_closing: HashMap::new(),
             reveal: 0.0,
             reveal_target: 0.0,
             reveal_start: 0.0,
@@ -324,6 +382,60 @@ impl TodoShared {
         self.reveal_started = Instant::now();
     }
 
+    /// 指定子胶囊是否正在播放关闭动画。
+    pub fn is_item_closing(&self, id: u64) -> bool {
+        self.item_closing.contains_key(&id)
+    }
+
+    /// 正在播放关闭动画的子胶囊 id 列表。
+    pub fn closing_item_ids(&self) -> Vec<u64> {
+        self.item_closing.keys().copied().collect()
+    }
+
+    /// 子胶囊关闭动画进度（0=尚未关闭，1=完全关闭）；带平滑缓动。
+    pub fn item_close_t(&self, id: u64) -> f32 {
+        match self.item_closing.get(&id) {
+            Some(started) => {
+                let raw = (started.elapsed().as_secs_f32() * 1000.0 / ITEM_CLOSE_DURATION_MS)
+                    .clamp(0.0, 1.0);
+                raw * raw * (3.0 - 2.0 * raw)
+            }
+            None => 0.0,
+        }
+    }
+
+    /// 开始关闭指定子胶囊：先播放滑出 / 渐隐动画，动画结束后再取消勾选并移除。
+    pub fn begin_item_close(&mut self, id: u64) -> bool {
+        let visible = self.data.item(id).map(|it| it.visible).unwrap_or(false);
+        if !visible || self.item_closing.contains_key(&id) {
+            return false;
+        }
+        self.item_closing.insert(id, Instant::now());
+        self.item_expand_target.remove(&id);
+        self.item_expand.remove(&id);
+        self.item_capsule_hover.remove(&id);
+        self.item_close_hover.remove(&id);
+        crate::kick_anim();
+        true
+    }
+
+    /// 推进子胶囊关闭动画：到期后真正隐藏该胶囊并让其下方胶囊缓动补位。
+    fn step_item_close(&mut self) -> bool {
+        let finished: Vec<u64> = self
+            .item_closing
+            .iter()
+            .filter(|(_, started)| {
+                started.elapsed().as_secs_f32() * 1000.0 >= ITEM_CLOSE_DURATION_MS
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in finished {
+            self.item_closing.remove(&id);
+            self.set_visible_animated(id, false);
+        }
+        !self.item_closing.is_empty()
+    }
+
     /// 显示 / 隐藏某个子胶囊（带占位 / 位移过渡）：其余子胶囊从原位置缓动到新槽位，
     /// 新显示的子胶囊从槽位上方滑入；隐藏时立即移除窗口。返回是否需要启动动画。
     pub fn set_visible_animated(&mut self, id: u64, show: bool) -> bool {
@@ -353,6 +465,7 @@ impl TodoShared {
         if !show {
             self.item_expand.remove(&id);
             self.item_expand_target.remove(&id);
+            self.item_closing.remove(&id);
         }
         if !self.shows_items() {
             self.item_anim_y.clear();
@@ -473,6 +586,7 @@ impl TodoShared {
         let mut still = self.step_reveal();
         still |= self.step_item_expand();
         still |= self.step_editor_anim();
+        still |= self.step_item_close();
         if !self.item_anim_y.is_empty() {
             still |= self.step_item_animations(None);
         }
@@ -757,6 +871,9 @@ fn ease_out_cubic(t: f32) -> f32 {
 /// 位于主胶囊下方按固定像素间隔依次排列；展开 / 折叠期间位置始终固定，
 /// 仅通过窗口内透明度渐显 / 渐隐（由 `item_reveal_progress` 驱动）。
 /// 排序 / 占位动画期间使用动画中的当前 y。
+///
+/// 关闭动画期间（`item_closing`）：窗口锚定胶囊本体左上角，宽高随关闭进度
+/// 同步缩小（向左上缩小消失），动画结束后隐藏窗口并由其余胶囊补位。
 pub fn item_bounds_logical(
     shared: &TodoShared,
     id: u64,
@@ -764,12 +881,8 @@ pub fn item_bounds_logical(
 ) -> Option<(f32, f32, f32, f32)> {
     let index = shared.visible_index(id)?;
     let layout = PixelLayout::current();
-    let total_w = width.max(ITEM_H) + CLOSE_BTN_W;
-    let phys_w = ((total_w * layout.scale).round() as i32).max(1);
-    let x = match shared.settings.dock_side {
-        DockSide::Left => layout.work_left,
-        DockSide::Right => layout.work_right - phys_w,
-    };
+    let capsule_w = width.max(ITEM_H);
+    let close_t = shared.item_close_t(id).clamp(0.0, 1.0);
     let top = match shared.item_anim_y.get(&id) {
         Some(y) => (y * layout.scale).round() as i32,
         None => {
@@ -779,6 +892,29 @@ pub fn item_bounds_logical(
             }
             layout.item_slot_top(shared, index)
         }
+    };
+    if close_t > 0.0 {
+        let scale = (1.0 - close_t).clamp(0.0, 1.0);
+        let phys_w0 = ((capsule_w * layout.scale).round() as i32).max(1);
+        // 左上角固定：左贴边取工作区左缘，右贴边取胶囊本体左缘（= 工作区右缘 - 胶囊宽）。
+        let x = match shared.settings.dock_side {
+            DockSide::Left => layout.work_left,
+            DockSide::Right => layout.work_right - phys_w0,
+        };
+        let phys_w = ((phys_w0 as f32 * scale).round() as i32).max(1);
+        let phys_h = ((layout.item_h as f32 * scale).round() as i32).max(1);
+        return Some((
+            layout.to_logical(x),
+            layout.to_logical(top),
+            layout.to_logical(phys_w),
+            layout.to_logical(phys_h),
+        ));
+    }
+    let total_w = capsule_w + CLOSE_BTN_W;
+    let phys_w = ((total_w * layout.scale).round() as i32).max(1);
+    let x = match shared.settings.dock_side {
+        DockSide::Left => layout.work_left,
+        DockSide::Right => layout.work_right - phys_w,
     };
     Some((
         layout.to_logical(x),
@@ -1096,8 +1232,18 @@ impl TodoItemCapsuleView {
         self.sync(window, cx);
     }
 
-    /// 动画逐帧通知：窗口尺寸不变，仅在窗口内重绘关闭按钮滑动进度。
+    /// 动画逐帧通知：普通展开 / 折叠动画窗口尺寸不变，仅重绘窗口内滑动进度；
+    /// 关闭动画期间窗口宽高逐帧收缩，需要同步更新窗口几何与视口。
     pub fn on_anim_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closing = self
+            .shared
+            .lock()
+            .map(|g| g.is_item_closing(self.item_id))
+            .unwrap_or(false);
+        if closing {
+            self.sync(window, cx);
+            return;
+        }
         let collapsed = self
             .shared
             .lock()
@@ -1158,7 +1304,7 @@ impl TodoItemCapsuleView {
         };
         let title = display_title(&item);
         let width = item_capsule_width(Some(window), &title);
-        let (visible, bounds, expand_t) = match self.shared.lock() {
+        let (visible, bounds, expand_t, closing) = match self.shared.lock() {
             Ok(mut guard) => {
                 guard.set_item_width(self.item_id, width);
                 let show = guard.shows_items() && item.visible && !guard.hidden_fullscreen;
@@ -1168,9 +1314,10 @@ impl TodoItemCapsuleView {
                     None
                 };
                 let expand = guard.item_expand_t(self.item_id);
-                (show && bounds.is_some(), bounds, expand)
+                let closing = guard.is_item_closing(self.item_id);
+                (show && bounds.is_some(), bounds, expand, closing)
             }
-            Err(_) => (false, None, 0.0),
+            Err(_) => (false, None, 0.0, false),
         };
         if visible {
             if let Some((x, y, w, h)) = bounds {
@@ -1190,7 +1337,7 @@ impl TodoItemCapsuleView {
                 // 不会让窗口产生帧请求；同步 UpdateWindow 又会在 App 借用期间丢失帧请求。
                 window.refresh();
                 win32::request_repaint_async(hwnd);
-                self.update_hit_region(expand_t <= 0.001);
+                self.update_hit_region(expand_t <= 0.001 && !closing);
             }
         } else {
             if win32::is_visible(hwnd) {
@@ -1200,25 +1347,16 @@ impl TodoItemCapsuleView {
         cx.notify();
     }
 
-    /// 点击关闭按钮：隐藏此子胶囊（其余子胶囊以占位动画移动到新槽位）。
+    /// 点击关闭按钮：先播放子胶囊向左上缩小消失的关闭动画，动画结束后隐藏窗口并让其下方胶囊补位。
     fn hide_item(&mut self, cx: &mut Context<Self>) {
-        let visible = self
+        let started = self
             .shared
             .lock()
-            .ok()
-            .and_then(|g| g.data.item(self.item_id).map(|it| it.visible))
+            .map(|mut guard| guard.begin_item_close(self.item_id))
             .unwrap_or(false);
-        if visible {
-            if let Ok(mut guard) = self.shared.lock() {
-                guard.set_visible_animated(self.item_id, false);
-            }
-            // 立即隐藏自身窗口，避免等待下一轮刷新造成闪烁。
-            if self.hwnd != 0 {
-                win32::hide(self.hwnd as *mut core::ffi::c_void);
-            }
-            crate::request_refresh();
+        if started {
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// 左键按下胶囊本体：记录起点，由宿主主循环区分「点击打开编辑」与「上下拖动排序」。
@@ -1242,7 +1380,7 @@ impl TodoItemCapsuleView {
 
 impl Render for TodoItemCapsuleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (p, side_left, item, active, expand_t, capsule_w, capsule_hovered, close_hovered, opacity) = {
+        let (p, side_left, item, active, expand_t, capsule_w, capsule_hovered, close_hovered, opacity, close_t) = {
             let Ok(guard) = self.shared.lock() else {
                 return div().into_any_element();
             };
@@ -1253,6 +1391,7 @@ impl Render for TodoItemCapsuleView {
                 .visible_index(self.item_id)
                 .map(|index| item_reveal_progress(&guard, index))
                 .unwrap_or(0.0);
+            let close_t = guard.item_close_t(self.item_id);
             (
                 guard.palette,
                 guard.settings.dock_side == DockSide::Left,
@@ -1263,6 +1402,7 @@ impl Render for TodoItemCapsuleView {
                 guard.item_capsule_hover.get(&self.item_id).copied().unwrap_or(false),
                 guard.item_close_hover.get(&self.item_id).copied().unwrap_or(false),
                 opacity,
+                close_t,
             )
         };
         let title = display_title(&item);
@@ -1280,7 +1420,14 @@ impl Render for TodoItemCapsuleView {
         } else {
             p.panel
         };
-        let capsule_text = if capsule_hovered { p.accent } else { fg };
+        // 已打开编辑窗口的子胶囊：图标与文字都用类型色标记；关闭按钮文字不参与标记。
+        let capsule_text = if capsule_hovered {
+            p.accent
+        } else if active {
+            kind_color(item.kind, p)
+        } else {
+            fg
+        };
         let icon_color = if capsule_hovered {
             p.accent
         } else if active {
@@ -1288,13 +1435,25 @@ impl Render for TodoItemCapsuleView {
         } else {
             fg
         };
-        let close_bg = if close_hovered { p.accent_dim } else { p.bg };
+        // 关闭按钮默认底色与胶囊按钮一致，悬停时再切换为主题高亮。
+        let close_bg = if close_hovered { p.accent_dim } else { p.panel };
         let close_text = if close_hovered { p.accent } else { fg };
 
         // 悬停进度：关闭区宽度 0 → CLOSE_BTN_W；胶囊同步向屏幕内侧平移同样距离，
         // 整体贴边端始终固定在屏幕边缘（窗口几何不变，仅窗口内滑动，逐帧重绘流畅）。
         let expand = expand_t.clamp(0.0, 1.0);
         let reveal_w = (expand * CLOSE_BTN_W).max(0.0);
+        // 关闭动画：以胶囊左上角为锚点同步缩小宽高并渐隐（向左上缩小消失）。
+        let close_t = close_t.clamp(0.0, 1.0);
+        let closing = close_t > 0.0;
+        let scale = (1.0 - close_t).max(0.01);
+        let total_opacity = opacity * (1.0 - close_t);
+        let inner_radius = (ITEM_RADIUS - BORDER_W) * scale;
+        let font_size = (CAPSULE_FONT * scale).max(1.0);
+        let icon_size = (ICON_SIZE * scale).max(1.0);
+        let icon_gap = (ICON_GAP * scale).max(0.0);
+        let pad_l = (pl * scale).max(0.0);
+        let pad_r = (pr * scale).max(0.0);
 
         // 胶囊本体分区：内部背景随悬停变化，文字 / 图标颜色恒定。
         let capsule_region = div()
@@ -1304,18 +1463,18 @@ impl Render for TodoItemCapsuleView {
             )))
             .flex_none()
             .h_full()
-            .w(px((capsule_w - BORDER_W).max(1.0)))
+            .w(px(((capsule_w - BORDER_W) * scale).max(1.0)))
             // 子元素背景会覆盖外层圆角描边的内侧区域（GPUI 内容遮罩仅按矩形裁剪），
             // 因此内层按钮必须跟随外层绘制同半径的内侧圆角，避免露出矩形直角。
-            .when(!side_left, |d| d.rounded_l(px(ITEM_RADIUS - BORDER_W)))
-            .when(side_left, |d| d.rounded_r(px(ITEM_RADIUS - BORDER_W)))
-            .pl(px(pl))
-            .pr(px(pr))
+            .when(!side_left, |d| d.rounded_l(px(inner_radius)))
+            .when(side_left, |d| d.rounded_r(px(inner_radius)))
+            .pl(px(pad_l))
+            .pr(px(pad_r))
             .bg(rgb(capsule_bg))
             .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(ICON_GAP))
+            .gap(px(icon_gap))
             // 左贴边时镜像排布：文字靠近关闭区，图标位于远离屏幕边缘的外侧（与右贴边一致）。
             .when(side_left, |d| d.flex_row_reverse())
             .cursor_pointer()
@@ -1324,14 +1483,14 @@ impl Render for TodoItemCapsuleView {
                 svg()
                     .data(icon_svg(item.kind))
                     .flex_none()
-                    .w(px(ICON_SIZE))
-                    .h(px(ICON_SIZE))
+                    .w(px(icon_size))
+                    .h(px(icon_size))
                     .text_color(rgb(icon_color)),
             )
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(CAPSULE_FONT))
+                    .text_size(px(font_size))
                     .text_color(rgb(capsule_text))
                     .whitespace_nowrap()
                     .child(title),
@@ -1343,7 +1502,7 @@ impl Render for TodoItemCapsuleView {
             .id(SharedString::from(format!("todo-item-close-{}", self.item_id)))
             .flex_none()
             .h_full()
-            .w(px(reveal_w))
+            .w(px(reveal_w * scale))
             .bg(rgb(close_bg))
             .overflow_hidden()
             .flex()
@@ -1360,7 +1519,7 @@ impl Render for TodoItemCapsuleView {
 
         // 整体容器：贴边端固定于屏幕边缘，随关闭区展开向屏幕内侧增长；内侧半圆、贴边侧直角；
         // 仅上方 / 下方 / 内侧描边（贴边侧无边框）。
-        // 展开 / 折叠期间纵向位置始终固定，仅整体透明度按进度渐显 / 渐隐。
+        // 关闭动画期间窗口左上角固定，容器铺满逐帧缩小的窗口并同步缩小圆角与内容。
         div()
             .id(SharedString::from(format!(
                 "todo-item-capsule-{}",
@@ -1368,24 +1527,25 @@ impl Render for TodoItemCapsuleView {
             )))
             .absolute()
             .top_0()
-            .bottom_0()
+            .when(closing, |d| d.left_0().h_full())
+            .when(!closing, |d| d.bottom_0())
             .when(!side_left, |d| {
-                d.right_0()
-                    .rounded_l(px(ITEM_RADIUS))
+                d.when(!closing, |d| d.right_0())
+                    .rounded_l(px(ITEM_RADIUS * scale))
                     .border_l_1()
             })
             .when(side_left, |d| {
-                d.left_0()
-                    .rounded_r(px(ITEM_RADIUS))
+                d.when(!closing, |d| d.left_0())
+                    .rounded_r(px(ITEM_RADIUS * scale))
                     .border_r_1()
             })
-            .w(px(capsule_w + reveal_w))
+            .w(px((capsule_w + reveal_w) * scale))
             .border_t_1()
             .border_b_1()
             .border_color(rgb(border_color))
             // 外层底色与胶囊本体一致，避免圆角描边内缘出现异色描边缝。
             .bg(rgb(capsule_bg))
-            .opacity(opacity)
+            .opacity(total_opacity)
             .overflow_hidden()
             .flex()
             .items_center()
@@ -2015,6 +2175,9 @@ pub struct TodoEditorView {
     _title_sub: Option<Subscription>,
     _note_sub: Option<Subscription>,
     scroll: ScrollHandle,
+    scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    scrollbar_hover: bool,
+    scrollbar_drag: Option<ListScrollDrag>,
     pinned: bool,
 }
 
@@ -2036,6 +2199,9 @@ impl TodoEditorView {
             _title_sub: None,
             _note_sub: None,
             scroll: ScrollHandle::new(),
+            scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
+            scrollbar_hover: false,
+            scrollbar_drag: None,
             pinned: false,
         }
     }
@@ -2075,6 +2241,8 @@ impl TodoEditorView {
         self._note_sub = None;
         self.entries.clear();
         self.scroll = ScrollHandle::new();
+        self.scrollbar_hover = false;
+        self.scrollbar_drag = None;
         self.pinned = false;
 
         let item_id = id;
@@ -2584,6 +2752,167 @@ impl TodoEditorView {
             )
             .child(delete)
     }
+    /// 列表右侧纵向滚动条：放在列表与窗口边框之间的独立槽内（不遮挡正文），
+    /// 仅当列表内容超出视口时绘制滑块；支持悬停高亮、拖动与点击轨道跳转。
+    fn render_list_scrollbar(&self, p: Palette, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let handle = self.scroll.clone();
+        let bounds_cell = self.scrollbar_bounds.clone();
+        let app = cx.entity();
+        let hovered = self.scrollbar_hover;
+        let dragging = self.scrollbar_drag.is_some();
+        let track_color = mix_rgb(p.bg, p.border_hi, 0.36);
+        let thumb_color = if dragging {
+            p.accent
+        } else if hovered {
+            mix_rgb(p.bg, p.muted, 0.72)
+        } else {
+            mix_rgb(p.bg, p.muted, 0.46)
+        };
+        let thumb_w = if hovered || dragging {
+            LIST_SCROLLBAR_THUMB_W_ACTIVE
+        } else {
+            LIST_SCROLLBAR_THUMB_W
+        };
+        let show_track = hovered || dragging;
+        div()
+            .id("todo-editor-list-scrollbar")
+            .flex_none()
+            .w(px(LIST_SCROLLBAR_GUTTER_W))
+            .h_full()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                if this.scrollbar_hover != *hovered {
+                    this.scrollbar_hover = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_list_scrollbar_down))
+            .child(
+                canvas(
+                    move |b, _w, _cx| {
+                        bounds_cell.set(b);
+                    },
+                    move |b, _state: (), window, _cx| {
+                        window.on_mouse_event({
+                            let app = app.clone();
+                            move |ev: &MouseMoveEvent, phase, _w, cx| {
+                                if phase != DispatchPhase::Bubble
+                                    || app.read(cx).scrollbar_drag.is_none()
+                                {
+                                    return;
+                                }
+                                let _ = app.update(cx, |this, cx| {
+                                    this.on_list_scrollbar_move(ev, cx);
+                                });
+                            }
+                        });
+                        window.on_mouse_event({
+                            let app = app.clone();
+                            move |_ev: &MouseUpEvent, phase, _w, cx| {
+                                if phase != DispatchPhase::Bubble
+                                    || app.read(cx).scrollbar_drag.is_none()
+                                {
+                                    return;
+                                }
+                                let _ = app.update(cx, |this, cx| this.on_list_scrollbar_up(cx));
+                            }
+                        });
+                        let Some((_track_h, thumb_top, thumb_h, _travel, _max)) =
+                            list_scrollbar_geometry(&handle, f32::from(b.size.height))
+                        else {
+                            return;
+                        };
+                        let center_x = b.origin.x + b.size.width * 0.5;
+                        if show_track {
+                            let track_w = px(LIST_SCROLLBAR_THUMB_W);
+                            let track = Bounds::new(
+                                point(center_x - track_w * 0.5, b.origin.y + px(LIST_SCROLLBAR_PAD)),
+                                size(
+                                    track_w,
+                                    px(f32::from(b.size.height) - LIST_SCROLLBAR_PAD * 2.0),
+                                ),
+                            );
+                            window.paint_quad(
+                                fill(track, rgb(track_color))
+                                    .corner_radii(Corners::all(px(LIST_SCROLLBAR_THUMB_W * 0.5))),
+                            );
+                        }
+                        let thumb = Bounds::new(
+                            point(center_x - px(thumb_w) * 0.5, b.origin.y + px(thumb_top)),
+                            size(px(thumb_w), px(thumb_h)),
+                        );
+                        window.paint_quad(
+                            fill(thumb, rgb(thumb_color))
+                                .corner_radii(Corners::all(px(thumb_w * 0.5))),
+                        );
+                    },
+                )
+                .w_full()
+                .h_full(),
+            )
+    }
+
+    fn on_list_scrollbar_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.scrollbar_bounds.get();
+        let Some((_track_h, thumb_top, thumb_h, travel, max_scroll)) =
+            list_scrollbar_geometry(&self.scroll, f32::from(bounds.size.height))
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        let local_y = f32::from(ev.position.y) - f32::from(bounds.origin.y);
+        // 点击滑块以外的轨道：先将滑块中心移至点击处，再进入拖拽。
+        if local_y < thumb_top || local_y > thumb_top + thumb_h {
+            let target_top = (local_y - LIST_SCROLLBAR_PAD - thumb_h * 0.5).clamp(0.0, travel);
+            let ratio = if travel > 0.0 {
+                target_top / travel
+            } else {
+                0.0
+            };
+            let offset = self.scroll.offset();
+            self.scroll.set_offset(point(offset.x, px(-(ratio * max_scroll))));
+        }
+        let start_scroll = (-f32::from(self.scroll.offset().y)).clamp(0.0, max_scroll);
+        self.scrollbar_drag = Some(ListScrollDrag {
+            start_y: f32::from(ev.position.y),
+            start_scroll,
+            travel,
+            max_scroll,
+        });
+        cx.notify();
+    }
+
+    fn on_list_scrollbar_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.scrollbar_drag = None;
+            cx.notify();
+            return;
+        }
+        let dy = f32::from(ev.position.y) - drag.start_y;
+        let scrolled = if drag.travel > 0.0 {
+            (drag.start_scroll + dy / drag.travel * drag.max_scroll)
+                .clamp(0.0, drag.max_scroll)
+        } else {
+            drag.start_scroll
+        };
+        let offset = self.scroll.offset();
+        self.scroll.set_offset(point(offset.x, px(-scrolled)));
+        cx.notify();
+    }
+
+    fn on_list_scrollbar_up(&mut self, cx: &mut Context<Self>) {
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
+    }
 }
 
 impl Render for TodoEditorView {
@@ -2699,11 +3028,11 @@ impl Render for TodoEditorView {
             }
             TodoKind::Todo => {
                 let entries = item.entries.clone();
-                let mut body = div()
-                    .id("todo-editor-body")
+                let mut list = div()
+                    .id("todo-editor-list")
                     .flex_1()
+                    .min_w(px(0.))
                     .min_h(px(0.))
-                    .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .px(px(10.))
@@ -2712,7 +3041,7 @@ impl Render for TodoEditorView {
                     .flex_col()
                     .gap(px(1.));
                 if entries.is_empty() {
-                    body = body.child(
+                    list = list.child(
                         div()
                             .w_full()
                             .py(px(6.))
@@ -2723,7 +3052,7 @@ impl Render for TodoEditorView {
                 } else {
                     for entry in &entries {
                         if let Some(ei) = self.entries.iter().find(|e| e.id == entry.id) {
-                            body = body.child(self.render_entry_row(
+                            list = list.child(self.render_entry_row(
                                 item_id,
                                 entry,
                                 ei.input.clone(),
@@ -2733,7 +3062,16 @@ impl Render for TodoEditorView {
                         }
                     }
                 }
-                body
+                // 列表区 + 右侧独立滚动条槽：滚动条位于列表与窗口边框之间，不遮挡文字内容。
+                div()
+                    .id("todo-editor-body")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(list)
+                    .child(self.render_list_scrollbar(p, cx))
             }
         };
 
@@ -2820,6 +3158,7 @@ mod tests {
             item_w: HashMap::new(),
             main_y,
             item_anim_y: HashMap::new(),
+            item_closing: HashMap::new(),
             reveal: if expanded { 1.0 } else { 0.0 },
             reveal_target: if expanded { 1.0 } else { 0.0 },
             reveal_start: if expanded { 1.0 } else { 0.0 },

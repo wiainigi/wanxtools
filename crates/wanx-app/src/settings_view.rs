@@ -40,9 +40,9 @@ use wanx_ui::{Palette, RADIUS, TextInput, win32};
 
 actions!(wanx_settings, [OpenLauncherAction]);
 
-/// 窗口透明度取值范围（轨道宽度随卡片铺满，运行时记录）。
-const OPACITY_MIN: f32 = 0.35;
-const OPACITY_MAX: f32 = 1.0;
+/// 启动器窗口透明度取值范围（0 为完全不透明，越大越透明）。
+const TRANSPARENCY_MIN: f32 = wanx_launcher::LAUNCHER_TRANSPARENCY_MIN;
+const TRANSPARENCY_MAX: f32 = wanx_launcher::LAUNCHER_TRANSPARENCY_MAX;
 
 /// 设置页快速启动宫格：单格宽 88（图标 50 + 名称两行 + 内边距与边框）、间距 10。
 const QUICK_TILE_W: f32 = 88.0;
@@ -521,6 +521,9 @@ pub struct SettingsView {
     /// 截图遮罩透明度滑块拖动状态与轨道几何。
     shot_mask_drag: bool,
     shot_mask_geom: Rc<Cell<(f32, f32)>>,
+    /// 按键回显透明度滑块拖动状态与轨道几何。
+    key_echo_trans_drag: bool,
+    key_echo_trans_geom: Rc<Cell<(f32, f32)>>,
     /// 设置页快速启动宫格拖动中的实时排序预览。
     quick_drag_state: Option<QuickDragState>,
     /// 每个快速启动项（按 target）的补位动画。
@@ -536,6 +539,11 @@ pub struct SettingsView {
     scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     scrollbar_hover: bool,
     scrollbar_drag: Option<ScrollbarDrag>,
+    /// 剪贴板设置弹窗右侧列表的滚动句柄与自绘滚动条状态。
+    clip_settings_scroll: ScrollHandle,
+    clip_scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
+    clip_scrollbar_hover: bool,
+    clip_scrollbar_drag: Option<ScrollbarDrag>,
     error: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -703,6 +711,8 @@ impl SettingsView {
                 opacity_geom: Rc::new(Cell::new((0.0, 0.0))),
                 shot_mask_drag: false,
                 shot_mask_geom: Rc::new(Cell::new((0.0, 0.0))),
+                key_echo_trans_drag: false,
+                key_echo_trans_geom: Rc::new(Cell::new((0.0, 0.0))),
                 quick_drag_state: None,
                 quick_slide_anims: HashMap::new(),
                 quick_anim_seq: 0,
@@ -714,6 +724,10 @@ impl SettingsView {
                 scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
                 scrollbar_hover: false,
                 scrollbar_drag: None,
+                clip_settings_scroll: ScrollHandle::new(),
+                clip_scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
+                clip_scrollbar_hover: false,
+                clip_scrollbar_drag: None,
                 error: None,
                 _subs: subs,
             };
@@ -741,12 +755,12 @@ impl SettingsView {
         self.repaint();
     }
 
-    /// 主题 / 外观变更：仅同步色板与不透明度，不重建启动器索引。
+    /// 主题 / 外观变更：仅同步色板与窗口透明度，不重建启动器索引。
     fn apply_appearance(&mut self, cx: &mut Context<Self>) {
         self.persist(cx);
         let _ = self.tx.send(HostEvent::UpdateAppearance {
             palette: self.palette,
-            opacity: self.ls.opacity,
+            transparency: self.ls.transparency,
         });
         // HUD 配色跟随主题：同步最新深色/强调色到鼠标叠加层。
         let _ = self.tx.send(HostEvent::SyncMouse {
@@ -780,17 +794,17 @@ impl SettingsView {
         if self.ls == ls {
             return;
         }
-        let mut only_opacity = self.ls.clone();
-        only_opacity.opacity = ls.opacity;
-        let opacity_only = only_opacity == ls;
+        let mut only_transparency = self.ls.clone();
+        only_transparency.transparency = ls.transparency;
+        let transparency_only = only_transparency == ls;
         let reindex = self.ls.index_signature() != ls.index_signature();
         self.ls = ls.clone();
         let mut tool = self.config.tool(wanx_launcher::TOOL_ID);
         tool.settings = ls.to_value();
         self.config.set_tool(wanx_launcher::TOOL_ID, tool);
         self.persist(cx);
-        if opacity_only {
-            let _ = self.tx.send(HostEvent::SetOpacity(ls.opacity));
+        if transparency_only {
+            let _ = self.tx.send(HostEvent::SetTransparency(ls.transparency));
         } else {
             let _ = self.tx.send(HostEvent::SyncLauncher {
                 settings: ls,
@@ -1397,14 +1411,14 @@ impl SettingsView {
             return None;
         }
         let ratio = ((x - x0 - 9.0) / (w - 18.0)).clamp(0.0, 1.0);
-        Some(OPACITY_MIN + ratio * (OPACITY_MAX - OPACITY_MIN))
+        Some(TRANSPARENCY_MIN + ratio * (TRANSPARENCY_MAX - TRANSPARENCY_MIN))
     }
 
     fn apply_opacity_preview(&mut self, value: f32, cx: &mut Context<Self>) {
-        let next = (value.clamp(OPACITY_MIN, OPACITY_MAX) * 100.0).round() / 100.0;
-        if (self.ls.opacity - next).abs() > 0.001 {
-            self.ls.opacity = next;
-            let _ = self.tx.send(HostEvent::SetOpacity(next));
+        let next = (value.clamp(TRANSPARENCY_MIN, TRANSPARENCY_MAX) * 100.0).round() / 100.0;
+        if (self.ls.transparency - next).abs() > 0.001 {
+            self.ls.transparency = next;
+            let _ = self.tx.send(HostEvent::SetTransparency(next));
             cx.notify();
         }
     }
@@ -1416,7 +1430,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         if event.button == MouseButton::Left {
-            self.opacity_drag = Some(self.ls.opacity);
+            self.opacity_drag = Some(self.ls.transparency);
             if let Some(value) = self.opacity_from_x(event.position.x.into()) {
                 self.apply_opacity_preview(value, cx);
             }
@@ -1443,15 +1457,15 @@ impl SettingsView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(start_opacity) = self.opacity_drag.take() {
-            if (self.ls.opacity - start_opacity).abs() > 0.001 {
+        if let Some(start_transparency) = self.opacity_drag.take() {
+            if (self.ls.transparency - start_transparency).abs() > 0.001 {
                 // 拖动期间已就地更新 self.ls 作为预览，松手时直接落盘并同步宿主。
-                let opacity = self.ls.opacity;
+                let transparency = self.ls.transparency;
                 let mut tool = self.config.tool(wanx_launcher::TOOL_ID);
                 tool.settings = self.ls.to_value();
                 self.config.set_tool(wanx_launcher::TOOL_ID, tool);
                 self.persist(cx);
-                let _ = self.tx.send(HostEvent::SetOpacity(opacity));
+                let _ = self.tx.send(HostEvent::SetTransparency(transparency));
             } else {
                 cx.notify();
             }
@@ -1520,6 +1534,77 @@ impl SettingsView {
             self.shot_mask_drag = false;
             let ss = shot_settings(&self.config);
             self.commit_shot(ss, cx);
+        }
+    }
+
+    // ── 按键回显透明度滑块 ──
+
+    fn echo_trans_from_x(&self, x: f32) -> Option<u32> {
+        let (x0, w) = self.key_echo_trans_geom.get();
+        if w <= 18.0 {
+            return None;
+        }
+        let ratio = ((x - x0 - 9.0) / (w - 18.0)).clamp(0.0, 1.0);
+        let step = wanx_keymap::KEY_ECHO_TRANSPARENCY_STEP as f32;
+        let raw = ratio * wanx_keymap::KEY_ECHO_TRANSPARENCY_MAX as f32;
+        Some(
+            ((raw / step).round() * step)
+                .clamp(
+                    wanx_keymap::KEY_ECHO_TRANSPARENCY_MIN as f32,
+                    wanx_keymap::KEY_ECHO_TRANSPARENCY_MAX as f32,
+                ) as u32,
+        )
+    }
+
+    fn set_echo_trans_preview(&mut self, value: u32, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        if ks.key_echo_transparency != value {
+            ks.key_echo_transparency = value;
+            let mut tool = self.config.tool(wanx_keymap::TOOL_ID);
+            tool.settings = ks.to_value();
+            self.config.set_tool(wanx_keymap::TOOL_ID, tool);
+            cx.notify();
+        }
+    }
+
+    fn on_echo_trans_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button == MouseButton::Left {
+            self.key_echo_trans_drag = true;
+            if let Some(v) = self.echo_trans_from_x(event.position.x.into()) {
+                self.set_echo_trans_preview(v, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_echo_trans_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_echo_trans_drag {
+            if let Some(v) = self.echo_trans_from_x(event.position.x.into()) {
+                self.set_echo_trans_preview(v, cx);
+            }
+        }
+    }
+
+    fn on_echo_trans_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_echo_trans_drag {
+            self.key_echo_trans_drag = false;
+            let ks = keymap_settings(&self.config);
+            self.commit_keymap(ks, cx);
         }
     }
 
@@ -1996,6 +2081,30 @@ impl SettingsView {
         let _ = self.tx.send(HostEvent::SyncClipboard { settings: cs });
     }
 
+    /// 剪贴板面板拖动缩放后记录窗口尺寸：写入配置、持久化并同步回剪贴板服务。
+    pub fn persist_clipboard_panel_size(
+        &mut self,
+        width: i32,
+        height: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cs = clipboard_settings(&self.config);
+        let width = width.clamp(
+            wanx_clipboard::PANEL_W_MIN,
+            wanx_clipboard::PANEL_W_MAX,
+        );
+        let height = height.clamp(
+            wanx_clipboard::PANEL_H_MIN,
+            wanx_clipboard::PANEL_H_MAX,
+        );
+        if cs.panel_width == width && cs.panel_height == height {
+            return;
+        }
+        cs.panel_width = width;
+        cs.panel_height = height;
+        self.commit_clipboard(cs, cx);
+    }
+
     fn toggle_clipboard_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
         let mut cs = clipboard_settings(&self.config);
         match field {
@@ -2150,6 +2259,9 @@ impl SettingsView {
         self.clipboard_phrase_edit = None;
         self.scrollbar_drag = None;
         set_scroll_offset_y(&self.scroll, 0.0);
+        self.clip_scrollbar_drag = None;
+        self.clip_scrollbar_hover = false;
+        set_scroll_offset_y(&self.clip_settings_scroll, 0.0);
         let _ = window;
         self.persist(cx);
     }
@@ -2162,6 +2274,8 @@ impl SettingsView {
         self.clipboard_phrase_edit = None;
         self.clipboard_settings_error = None;
         self.clipboard_settings_notice = None;
+        self.clip_scrollbar_drag = None;
+        self.clip_scrollbar_hover = false;
         cx.notify();
     }
 
@@ -2173,6 +2287,8 @@ impl SettingsView {
         self.clipboard_phrase_edit = None;
         self.clipboard_settings_notice = None;
         self.clipboard_settings_error = None;
+        self.clip_scrollbar_drag = None;
+        set_scroll_offset_y(&self.clip_settings_scroll, 0.0);
         cx.notify();
     }
 
@@ -3339,6 +3455,17 @@ impl SettingsView {
         self.commit_launcher_settings(ls, cx);
     }
 
+    /// 移除单条启动历史：更新配置、持久化并同步回启动器。
+    pub fn remove_launch_history(&mut self, target: String, cx: &mut Context<Self>) {
+        let mut ls = self.ls.clone();
+        let before = ls.history.len();
+        ls.remove_history(&target);
+        if ls.history.len() == before {
+            return;
+        }
+        self.commit_launcher_settings(ls, cx);
+    }
+
     /// 清空启动历史：更新配置、持久化并同步回启动器。
     pub fn clear_launch_history(&mut self, cx: &mut Context<Self>) {
         if self.ls.history.is_empty() {
@@ -3382,7 +3509,7 @@ impl SettingsView {
     ) {
         let _ = self.tx.send(HostEvent::UpdateAppearance {
             palette: self.palette,
-            opacity: self.ls.opacity,
+            transparency: self.ls.transparency,
         });
         cx.notify();
     }
@@ -3787,6 +3914,164 @@ impl SettingsView {
 
     fn on_scrollbar_up(&mut self, cx: &mut Context<Self>) {
         if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+
+    /// 剪贴板设置弹窗右侧列表的纵向滚动条：位于内容框与卡片边框之间的空白区，
+    /// 仅内容高度超出视口时绘制，支持悬停高亮、拖动与点击轨道跳转。
+    fn render_clip_settings_scrollbar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = self.palette;
+        let handle = self.clip_settings_scroll.clone();
+        let bounds_cell = self.clip_scrollbar_bounds.clone();
+        let app = cx.entity();
+        let hovered = self.clip_scrollbar_hover;
+        let dragging = self.clip_scrollbar_drag.is_some();
+        let track_color = mix_color(p.bg, p.border_hi, 0.36);
+        let thumb_color = if dragging {
+            p.accent
+        } else if hovered {
+            mix_color(p.bg, p.muted, 0.72)
+        } else {
+            mix_color(p.bg, p.muted, 0.46)
+        };
+        let thumb_w = if hovered || dragging {
+            SCROLLBAR_THUMB_W_ACTIVE
+        } else {
+            SCROLLBAR_THUMB_W
+        };
+        let show_track = hovered || dragging;
+
+        div()
+            .id("clip-settings-scrollbar")
+            .absolute()
+            .top(px(4.))
+            .bottom(px(4.))
+            // 右侧卡片 padding 为 8px：滚动条正好放在边框内、内容框外的 8px 空白带中。
+            .right(px(0.))
+            .w(px(8.))
+            .cursor_pointer()
+            .on_hover(cx.listener(|this: &mut Self, hovered: &bool, _w, cx| {
+                if this.clip_scrollbar_hover != *hovered {
+                    this.clip_scrollbar_hover = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_clip_scrollbar_down))
+            .child(
+                canvas(
+                    move |b, _w, _cx| {
+                        bounds_cell.set(b);
+                    },
+                    move |b, _state: (), window, _cx| {
+                        window.on_mouse_event({
+                            let app = app.clone();
+                            move |ev: &MouseMoveEvent, phase, _w, cx| {
+                                if phase != DispatchPhase::Bubble
+                                    || app.read(cx).clip_scrollbar_drag.is_none()
+                                {
+                                    return;
+                                }
+                                let _ = app.update(cx, |this, cx| {
+                                    this.on_clip_scrollbar_move(ev, cx);
+                                });
+                            }
+                        });
+                        window.on_mouse_event({
+                            let app = app.clone();
+                            move |_ev: &MouseUpEvent, phase, _w, cx| {
+                                if phase != DispatchPhase::Bubble
+                                    || app.read(cx).clip_scrollbar_drag.is_none()
+                                {
+                                    return;
+                                }
+                                let _ = app.update(cx, |this, cx| this.on_clip_scrollbar_up(cx));
+                            }
+                        });
+                        let Some(geo) = scrollbar_geometry(&handle) else {
+                            return;
+                        };
+                        let center_x = b.origin.x + b.size.width * 0.5;
+                        if show_track {
+                            let track_w = px(SCROLLBAR_THUMB_W);
+                            let track = Bounds::new(
+                                point(center_x - track_w * 0.5, b.origin.y + px(geo.pad)),
+                                size(track_w, px(geo.track_h)),
+                            );
+                            window.paint_quad(
+                                fill(track, rgb(track_color))
+                                    .corner_radii(Corners::all(px(SCROLLBAR_THUMB_W * 0.5))),
+                            );
+                        }
+                        let thumb = Bounds::new(
+                            point(center_x - px(thumb_w) * 0.5, b.origin.y + px(geo.thumb_top)),
+                            size(px(thumb_w), px(geo.thumb_h)),
+                        );
+                        window.paint_quad(
+                            fill(thumb, rgb(thumb_color))
+                                .corner_radii(Corners::all(px(thumb_w * 0.5))),
+                        );
+                    },
+                )
+                .w_full()
+                .h_full(),
+            )
+    }
+
+    fn on_clip_scrollbar_down(
+        &mut self,
+        ev: &MouseDownEvent,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(geo) = scrollbar_geometry(&self.clip_settings_scroll) else {
+            return;
+        };
+        let bar_top = f32::from(self.clip_scrollbar_bounds.get().origin.y);
+        let local_y = f32::from(ev.position.y) - bar_top;
+        // 点击滑块以外的轨道：先将滑块中心移至点击处，再进入拖拽。
+        if local_y < geo.thumb_top || local_y > geo.thumb_top + geo.thumb_h {
+            let target_top = (local_y - geo.thumb_h * 0.5 - geo.pad).clamp(0.0, geo.travel);
+            let ratio = if geo.travel > 0.0 {
+                target_top / geo.travel
+            } else {
+                0.0
+            };
+            set_scroll_offset_y(&self.clip_settings_scroll, -(ratio * geo.max_scroll));
+        }
+        let start_scroll =
+            (-f32::from(self.clip_settings_scroll.offset().y)).clamp(0.0, geo.max_scroll);
+        self.clip_scrollbar_drag = Some(ScrollbarDrag {
+            start_y: f32::from(ev.position.y),
+            start_scroll,
+            travel: geo.travel,
+            max_scroll: geo.max_scroll,
+        });
+        cx.notify();
+    }
+
+    fn on_clip_scrollbar_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.clip_scrollbar_drag else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.clip_scrollbar_drag = None;
+            cx.notify();
+            return;
+        }
+        let dy = f32::from(ev.position.y) - drag.start_y;
+        let scrolled = if drag.travel > 0.0 {
+            (drag.start_scroll + dy / drag.travel * drag.max_scroll).clamp(0.0, drag.max_scroll)
+        } else {
+            drag.start_scroll
+        };
+        set_scroll_offset_y(&self.clip_settings_scroll, -scrolled);
+        cx.notify();
+    }
+
+    fn on_clip_scrollbar_up(&mut self, cx: &mut Context<Self>) {
+        if self.clip_scrollbar_drag.take().is_some() {
             cx.notify();
         }
     }
@@ -4734,6 +5019,7 @@ impl SettingsView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
+            .track_scroll(&self.clip_settings_scroll)
             .flex()
             .flex_col()
             .gap(px(4.));
@@ -4971,6 +5257,7 @@ impl SettingsView {
                     )
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w(px(0.))
                             .min_h(px(0.))
@@ -5011,7 +5298,8 @@ impl SettingsView {
                                         ))
                                     }),
                             )
-                            .child(right_list),
+                            .child(right_list)
+                            .child(self.render_clip_settings_scrollbar(cx)),
                     ),
             )
             .child(
@@ -5221,8 +5509,11 @@ impl SettingsView {
 
     fn render_opacity_slider(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        let opacity = self.ls.opacity.clamp(OPACITY_MIN, OPACITY_MAX);
-        let ratio = (opacity - OPACITY_MIN) / (OPACITY_MAX - OPACITY_MIN);
+        let transparency = self
+            .ls
+            .transparency
+            .clamp(TRANSPARENCY_MIN, TRANSPARENCY_MAX);
+        let ratio = (transparency - TRANSPARENCY_MIN) / (TRANSPARENCY_MAX - TRANSPARENCY_MIN);
         let geom = self.opacity_geom.clone();
         div()
             .w_full()
@@ -5238,7 +5529,7 @@ impl SettingsView {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(p.text_dim))
-                            .child("窗口透明度"),
+                            .child("窗口透明度（0% 完全不透明，越大越透明）"),
                     )
                     .child(
                         div()
@@ -5250,7 +5541,7 @@ impl SettingsView {
                             .py(px(2.))
                             .text_size(px(11.))
                             .text_color(rgb(p.accent))
-                            .child(format!("{}%", (opacity * 100.0).round() as i32)),
+                            .child(format!("{}%", (transparency * 100.0).round() as i32)),
                     ),
             )
             .child(
@@ -5368,6 +5659,113 @@ impl SettingsView {
                     .on_mouse_move(cx.listener(Self::on_shot_mask_move))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_shot_mask_up))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_shot_mask_up))
+                    .child(
+                        canvas(
+                            move |b, _w, _cx| {
+                                let x: f32 = b.origin.x.into();
+                                let w: f32 = b.size.width.into();
+                                geom.set((x, w));
+                            },
+                            move |b, _state: (), window, _cx| {
+                                let x: f32 = b.origin.x.into();
+                                let w: f32 = b.size.width.into();
+                                let h: f32 = b.size.height.into();
+                                if w <= 1.0 {
+                                    return;
+                                }
+                                let y: f32 = b.origin.y.into();
+                                let cy = y + h * 0.5;
+                                let bar = 6.0_f32;
+                                let track = Bounds::new(
+                                    gpui::point(b.origin.x, px(cy - bar * 0.5)),
+                                    gpui::size(px(w), px(bar)),
+                                );
+                                window.paint_quad(
+                                    fill(track, rgb(p.panel_3))
+                                        .corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let fill_w = 9.0 + ratio * (w - 18.0);
+                                let filled = Bounds::new(
+                                    gpui::point(b.origin.x, px(cy - bar * 0.5)),
+                                    gpui::size(px(fill_w), px(bar)),
+                                );
+                                window.paint_quad(
+                                    fill(filled, rgb(p.accent))
+                                        .corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let hx = x + ratio * (w - 18.0);
+                                let hy = cy - 9.0;
+                                let outer = Bounds::new(
+                                    gpui::point(px(hx), px(hy)),
+                                    gpui::size(px(18.), px(18.)),
+                                );
+                                window.paint_quad(
+                                    fill(outer, rgb(p.bg)).corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let inner = Bounds::new(
+                                    gpui::point(px(hx + 2.0), px(hy + 2.0)),
+                                    gpui::size(px(14.), px(14.)),
+                                );
+                                window.paint_quad(
+                                    fill(inner, rgb(p.accent))
+                                        .corner_radii(Corners::all(px((RADIUS - 2.0).max(2.0)))),
+                                );
+                            },
+                        )
+                        .w_full()
+                        .h_full(),
+                    ),
+            )
+    }
+
+    fn render_key_echo_transparency_slider(&self, val: u32, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let val = val.clamp(
+            wanx_keymap::KEY_ECHO_TRANSPARENCY_MIN,
+            wanx_keymap::KEY_ECHO_TRANSPARENCY_MAX,
+        );
+        let ratio = val as f32 / wanx_keymap::KEY_ECHO_TRANSPARENCY_MAX as f32;
+        let geom = self.key_echo_trans_geom.clone();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.text_dim))
+                            .child("按键透明度（左右拖动调节，0% 完全不透明）"),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(11.))
+                            .text_color(rgb(p.accent))
+                            .child(format!("{val}%")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("key-echo-trans-track")
+                    .relative()
+                    .w_full()
+                    .h(px(20.))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_echo_trans_down))
+                    .on_mouse_move(cx.listener(Self::on_echo_trans_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_echo_trans_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_echo_trans_up))
                     .child(
                         canvas(
                             move |b, _w, _cx| {
@@ -6842,6 +7240,7 @@ impl SettingsView {
                         )
                     },
                 ))
+                .child(self.render_key_echo_transparency_slider(ks.key_echo_transparency, cx))
                 .child(section_label_small("显示位置（屏幕八方向）", &p))
                 .child(echo_screen),
         );

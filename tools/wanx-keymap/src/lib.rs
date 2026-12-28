@@ -15,7 +15,9 @@ pub use settings::{
     ComboMapping, DEVICE_ALL, DEVICE_EXTERNAL, DEVICE_INTERNAL, KeymapSettings,
     KEY_ECHO_DURATION_DEFAULT_MS, KEY_ECHO_DURATION_MAX_MS, KEY_ECHO_DURATION_MIN_MS,
     KEY_ECHO_DURATION_STEP_MS, KEY_ECHO_POSITIONS, KEY_ECHO_SIZE_DEFAULT, KEY_ECHO_SIZE_MAX,
-    KEY_ECHO_SIZE_MIN, KEY_ECHO_SIZE_STEP, SingleMapping, build_combo, build_single, key_to_vk,
+    KEY_ECHO_SIZE_MIN, KEY_ECHO_SIZE_STEP, KEY_ECHO_TRANSPARENCY_DEFAULT,
+    KEY_ECHO_TRANSPARENCY_MAX, KEY_ECHO_TRANSPARENCY_MIN, KEY_ECHO_TRANSPARENCY_STEP,
+    SingleMapping, build_combo, build_single, key_to_vk,
     normalize_device, normalize_key, parse_combo, vk_to_key,
 };
 

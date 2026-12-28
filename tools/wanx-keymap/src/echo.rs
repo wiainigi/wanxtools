@@ -62,6 +62,8 @@ mod platform {
     static SIZE_PX: AtomicU32 = AtomicU32::new(56);
     static THEME_DARK: AtomicBool = AtomicBool::new(true);
     static THEME_ACCENT: AtomicU32 = AtomicU32::new(0x60a5fa);
+    /// 回显透明度百分比（0=完全不透明，90=最透明）。
+    static TRANSPARENCY_PCT: AtomicU32 = AtomicU32::new(20);
     static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
     static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
@@ -179,6 +181,7 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
         pos: &str,
         duration_ms: u32,
         size_px: u32,
+        transparency_pct: u32,
         theme_dark: bool,
         theme_accent: u32,
     ) {
@@ -190,8 +193,16 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
         POS_IX.store(ix as u8, Ordering::Relaxed);
         DURATION_MS.store(duration_ms.clamp(1000, 5000), Ordering::Relaxed);
         SIZE_PX.store(size_px.clamp(32, 96), Ordering::Relaxed);
+        TRANSPARENCY_PCT.store(transparency_pct.min(90), Ordering::Relaxed);
         THEME_DARK.store(theme_dark, Ordering::Relaxed);
         THEME_ACCENT.store(theme_accent, Ordering::Relaxed);
+    }
+
+    /// 按透明度百分比换算实际窗口 alpha：0% 完全不透明，90% 仅保留 10% 不透明度。
+    fn echo_alpha(base: u8) -> u8 {
+        let pct = TRANSPARENCY_PCT.load(Ordering::Relaxed).min(90) as f32;
+        let factor = 1.0 - pct / 100.0;
+        ((base as f32) * factor).round().clamp(0.0, 255.0) as u8
     }
 
     /// 启动回显窗口线程（幂等）。
@@ -354,6 +365,8 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
         evict: bool,
         evict_start: Option<Instant>,
         alpha: u8,
+        /// 最近一次写入窗口的实际 alpha（含透明度换算），用于配置变更后强制刷新。
+        applied_alpha: u8,
     }
 
     struct EchoState {
@@ -550,6 +563,7 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
             evict: false,
             evict_start: None,
             alpha: 0,
+            applied_alpha: 0,
         });
         let new_ix = st.items.len() - 1;
         st.order.insert(0, new_ix);
@@ -601,7 +615,7 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
                 h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+            SetLayeredWindowAttributes(hwnd, 0, echo_alpha(1).max(1), LWA_ALPHA);
             ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
             InvalidateRect(hwnd, ptr::null(), 1);
             windows_sys::Win32::Graphics::Gdi::UpdateWindow(hwnd);
@@ -638,9 +652,11 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
             let alpha = (alpha_f * 255.0).clamp(0.0, 255.0).round() as u8;
             let y = item.y_anim.current(now);
             let moved = (y - item.cur_y).abs() >= 0.5;
-            let alpha_changed = alpha != item.alpha;
+            let eff_alpha = echo_alpha(alpha);
+            let alpha_changed = eff_alpha != item.applied_alpha;
             item.cur_y = y;
             item.alpha = alpha;
+            item.applied_alpha = eff_alpha;
             let hwnd = state.hwnds.get(item.slot).copied().unwrap_or(ptr::null_mut());
             if !hwnd.is_null() {
                 if moved {
@@ -658,7 +674,7 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
                 }
                 if alpha_changed {
                     unsafe {
-                        SetLayeredWindowAttributes(hwnd, 0, alpha.max(1), LWA_ALPHA);
+                        SetLayeredWindowAttributes(hwnd, 0, eff_alpha.max(1), LWA_ALPHA);
                     }
                 }
             }

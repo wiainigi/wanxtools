@@ -1,9 +1,13 @@
 //! 剪贴板服务：剪贴板监听、数据采集、自实现面板窗口（GDI）与 Win+V 拦截。
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use crate::settings::ClipboardSettings;
+
+/// 面板右下角拖动调整后的新尺寸，由主循环轮询并写回配置持久化。
+static PANEL_SIZE_PENDING: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
 static MAX_ITEMS: AtomicUsize = AtomicUsize::new(crate::settings::MAX_ITEMS_DEFAULT);
 static REPLACE_WIN_V: AtomicBool = AtomicBool::new(false);
@@ -29,20 +33,20 @@ mod platform {
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::atomic::{AtomicIsize, AtomicU64};
+    use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU64};
     use std::sync::mpsc;
 
     use windows_sys::Win32::Foundation::{
         GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CLEARTYPE_QUALITY, ClientToScreen, CreateFontW, CreateRoundRectRgn,
+        BeginPaint, CLEARTYPE_QUALITY, ClientToScreen, CreateFontW, CreatePen, CreateRoundRectRgn,
         CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
         DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK,
         DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FillRgn, GetDC, GetMonitorInfoW,
-        GetTextExtentPoint32W, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromPoint, PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-        SetTextColor, SetWindowRgn, TRANSPARENT,
+        GetTextExtentPoint32W, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromPoint, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, ScreenToClient, SelectObject,
+        SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -74,16 +78,16 @@ mod platform {
         GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
         GetMessageW, GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO, HC_ACTION,
         HWND_TOPMOST,
-        IDC_ARROW, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG, PostMessageW,
-        PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
-        SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
-        TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WM_ACTIVATE,
-        WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ERASEBKGND, WM_IME_COMPOSITION,
-        WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        IDC_ARROW, IDC_SIZENWSE, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG,
+        PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA,
+        SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+        WH_KEYBOARD_LL, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ERASEBKGND,
+        WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+        WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -114,9 +118,13 @@ mod platform {
     const VK_RWIN: i32 = 0x5C;
     const VK_V: u32 = 0x56;
 
-    // 窗口尺寸与紧凑布局。
-    const PANEL_W: i32 = 540;
-    const PANEL_H: i32 = 530;
+    // 窗口尺寸与紧凑布局（默认尺寸；实际窗口尺寸支持右下角拖动调整并记忆）。
+    const PANEL_W: i32 = crate::settings::PANEL_W_DEFAULT;
+    const PANEL_H: i32 = crate::settings::PANEL_H_DEFAULT;
+    /// 右下角缩放手柄命中区域边长（像素）。
+    const GRIP_SIZE: i32 = 18;
+    /// 列表区域下方为底部提示栏预留的高度（像素）。
+    const LIST_FOOTER_H: i32 = 34;
     const TAB_X0: i32 = 12;
     const TAB_Y: i32 = 10;
     const TAB_H: i32 = 30;
@@ -128,7 +136,7 @@ mod platform {
     const LIST_TOP: i32 = 88;
     const ROW_H: i32 = 40;
     const ROW_GAP: i32 = 4;
-    const LIST_ROWS: usize = 10;
+    // 列表行数根据窗口高度动态计算（见 list_rows_for_height）。
     const MAX_QUERY_CHARS: usize = 60;
     const RADIUS: i32 = 8;
     const MENU_W: i32 = 220;
@@ -162,6 +170,74 @@ mod platform {
     const COL_CHIP_BG: u32 = 0x0038_3030;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    /// 当前面板尺寸（物理像素，运行时随拖动调整）。
+    static PANEL_W_NOW: AtomicI32 = AtomicI32::new(PANEL_W);
+    static PANEL_H_NOW: AtomicI32 = AtomicI32::new(PANEL_H);
+
+    fn panel_size() -> (i32, i32) {
+        let w = PANEL_W_NOW
+            .load(Ordering::Relaxed)
+            .clamp(crate::settings::PANEL_W_MIN, crate::settings::PANEL_W_MAX);
+        let h = PANEL_H_NOW
+            .load(Ordering::Relaxed)
+            .clamp(crate::settings::PANEL_H_MIN, crate::settings::PANEL_H_MAX);
+        (w, h)
+    }
+
+    fn panel_w() -> i32 {
+        panel_size().0
+    }
+
+    fn panel_h() -> i32 {
+        panel_size().1
+    }
+
+    fn set_panel_size(w: i32, h: i32) -> (i32, i32) {
+        let w = w.clamp(crate::settings::PANEL_W_MIN, crate::settings::PANEL_W_MAX);
+        let h = h.clamp(crate::settings::PANEL_H_MIN, crate::settings::PANEL_H_MAX);
+        PANEL_W_NOW.store(w, Ordering::Relaxed);
+        PANEL_H_NOW.store(h, Ordering::Relaxed);
+        (w, h)
+    }
+
+    fn list_rows_for_height(h: i32) -> usize {
+        let avail = (h - LIST_TOP - LIST_FOOTER_H).max(ROW_H);
+        ((avail / ROW_H) as usize).max(1)
+    }
+
+    fn list_rows() -> usize {
+        list_rows_for_height(panel_h())
+    }
+
+    /// 坐标是否位于面板右下角缩放手柄区域。
+    fn in_resize_grip(x: i32, y: i32, w: i32, h: i32) -> bool {
+        x >= w - GRIP_SIZE && x < w && y >= h - GRIP_SIZE && y < h
+    }
+
+    /// 同步窗口圆角裁剪区域与客户区尺寸。
+    fn set_panel_surface(hwnd: HWND, w: i32, h: i32) {
+        unsafe {
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            let size_differs = GetClientRect(hwnd, &mut rc) == 0
+                || (rc.right - rc.left) != w
+                || (rc.bottom - rc.top) != h;
+            if size_differs {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
 
     fn now_ms() -> u64 {
         std::time::SystemTime::now()
@@ -229,6 +305,10 @@ mod platform {
         prev_fg: HWND,
         /// 拖动中：起点光标坐标 + 窗口左上角坐标。
         drag: Option<(POINT, i32, i32)>,
+        /// 右下角缩放中：起点光标坐标 + 起始宽高。
+        resize: Option<(POINT, i32, i32)>,
+        /// 鼠标当前是否悬停在右下角缩放手柄上。
+        resize_hover: bool,
         /// 右键菜单/目录对话框打开期间抑制失焦自动隐藏。
         modal_open: bool,
         /// 操作结果提示（显示在底部提示栏）。
@@ -263,6 +343,8 @@ mod platform {
                 skip_seq: None,
                 prev_fg: ptr::null_mut(),
                 drag: None,
+                resize: None,
+                resize_hover: false,
                 modal_open: false,
                 notice: None,
                 context_menu: None,
@@ -317,7 +399,7 @@ mod platform {
             if st.selected >= st.view.len() {
                 st.selected = st.view.len() - 1;
             }
-            let max_scroll = st.view.len().saturating_sub(LIST_ROWS);
+            let max_scroll = st.view.len().saturating_sub(list_rows());
             if st.scroll > max_scroll {
                 st.scroll = max_scroll;
             }
@@ -393,20 +475,21 @@ mod platform {
     }
 
     fn ensure_selected_visible(st: &mut PanelState) {
+        let rows = list_rows();
         if st.selected < st.scroll {
             st.scroll = st.selected;
         }
-        if st.selected >= st.scroll + LIST_ROWS {
-            st.scroll = st.selected + 1 - LIST_ROWS;
+        if st.selected >= st.scroll + rows {
+            st.scroll = st.selected + 1 - rows;
         }
-        let max_scroll = st.view.len().saturating_sub(LIST_ROWS);
+        let max_scroll = st.view.len().saturating_sub(rows);
         if st.scroll > max_scroll {
             st.scroll = max_scroll;
         }
     }
 
     fn settings_button_x() -> i32 {
-        PANEL_W - TAB_X0 - SET_W
+        panel_w() - TAB_X0 - SET_W
     }
 
     /// 测量分组标签文本宽度（与标签绘制使用同一字号 / 字体）。
@@ -488,13 +571,10 @@ mod platform {
             }
             return None;
         }
-        if y >= LIST_TOP
-            && y < LIST_TOP + LIST_ROWS as i32 * ROW_H
-            && x >= 12
-            && x <= PANEL_W - 12
-        {
+        let rows = list_rows();
+        if y >= LIST_TOP && y < LIST_TOP + rows as i32 * ROW_H && x >= 12 && x <= panel_w() - 12 {
             let row = ((y - LIST_TOP) / ROW_H) as usize;
-            if row < LIST_ROWS {
+            if row < rows {
                 let pos = st.scroll + row;
                 if pos < st.view.len() {
                     return Some(HoverTarget::Row(pos));
@@ -572,7 +652,7 @@ mod platform {
             HoverTarget::Row(pos) => {
                 let row = pos.saturating_sub(st.scroll);
                 let y = LIST_TOP + row as i32 * ROW_H;
-                (12, y, PANEL_W - 24, ROW_H - ROW_GAP)
+                (12, y, panel_w() - 24, ROW_H - ROW_GAP)
             }
         }
     }
@@ -761,6 +841,21 @@ mod platform {
         }
     }
 
+    /// 绘制线段（用于右下角缩放手柄斜线）。
+    fn draw_line(hdc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: u32) {
+        unsafe {
+            let pen = CreatePen(PS_SOLID, width, color);
+            if pen.is_null() {
+                return;
+            }
+            let old = SelectObject(hdc, pen);
+            MoveToEx(hdc, x0, y0, ptr::null_mut());
+            LineTo(hdc, x1, y1);
+            SelectObject(hdc, old);
+            DeleteObject(pen);
+        }
+    }
+
     fn fill_rect(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, color: u32) {
         unsafe {
             let brush = CreateSolidBrush(color);
@@ -896,7 +991,9 @@ mod platform {
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            fill_rect(hdc, 0, 0, PANEL_W, PANEL_H, COL_BG);
+            let (w, h) = panel_size();
+            let rows = list_rows_for_height(h);
+            fill_rect(hdc, 0, 0, w, h, COL_BG);
             let face = wide("Microsoft YaHei UI");
             let symbol_face = wide("Segoe UI Symbol");
             let font_item = make_font(-17, 400, &face);
@@ -961,7 +1058,7 @@ mod platform {
                     hdc,
                     12,
                     SEARCH_Y,
-                    PANEL_W - 24,
+                    w - 24,
                     SEARCH_H,
                     RADIUS,
                     COL_PANEL_2,
@@ -970,7 +1067,7 @@ mod platform {
                     let mut rc = RECT {
                         left: 24,
                         top: SEARCH_Y,
-                        right: PANEL_W - 24,
+                        right: w - 24,
                         bottom: SEARCH_Y + SEARCH_H,
                     };
                     draw_text(
@@ -986,7 +1083,7 @@ mod platform {
                     let mut rc = RECT {
                         left: 24,
                         top: SEARCH_Y,
-                        right: PANEL_W - 24,
+                        right: w - 24,
                         bottom: SEARCH_Y + SEARCH_H,
                     };
                     draw_text(
@@ -999,13 +1096,13 @@ mod platform {
                     );
                 }
                 // 分隔线
-                fill_rect(hdc, 0, DIVIDER_Y, PANEL_W, 1, COL_BORDER);
+                fill_rect(hdc, 0, DIVIDER_Y, w, 1, COL_BORDER);
 
                 if st.view.is_empty() {
                     let mut rc = RECT {
                         left: 22,
                         top: LIST_TOP + 24,
-                        right: PANEL_W - 22,
+                        right: w - 22,
                         bottom: LIST_TOP + 60,
                     };
                     draw_text(
@@ -1026,7 +1123,7 @@ mod platform {
                         .get(st.active)
                         .map(|g| g.id == DEFAULT_GROUP_ID)
                         .unwrap_or(false);
-                    for r in 0..LIST_ROWS {
+                    for r in 0..rows {
                         let vi = st.scroll + r;
                         if vi >= st.view.len() {
                             break;
@@ -1044,7 +1141,7 @@ mod platform {
                                 hdc,
                                 12,
                                 y,
-                                PANEL_W - 24,
+                                w - 24,
                                 ROW_H - ROW_GAP,
                                 RADIUS,
                                 COL_ACCENT,
@@ -1053,7 +1150,7 @@ mod platform {
                                 hdc,
                                 13,
                                 y + 1,
-                                PANEL_W - 26,
+                                w - 26,
                                 ROW_H - ROW_GAP - 2,
                                 (RADIUS - 1).max(1),
                                 COL_SELECTED,
@@ -1063,7 +1160,7 @@ mod platform {
                                 hdc,
                                 12,
                                 y,
-                                PANEL_W - 24,
+                                w - 24,
                                 ROW_H - ROW_GAP,
                                 RADIUS,
                                 if selected { COL_SELECTED } else { COL_ROW },
@@ -1133,7 +1230,7 @@ mod platform {
                         let mut t_rc = RECT {
                             left: 90,
                             top: y,
-                            right: if checked { PANEL_W - 48 } else { PANEL_W - 28 },
+                            right: if checked { w - 48 } else { w - 28 },
                             bottom: y + ROW_H - ROW_GAP,
                         };
                         draw_text(
@@ -1146,9 +1243,9 @@ mod platform {
                         );
                         if checked {
                             let mut ck_rc = RECT {
-                                left: PANEL_W - 46,
+                                left: w - 46,
                                 top: y,
-                                right: PANEL_W - 26,
+                                right: w - 26,
                                 bottom: y + ROW_H - ROW_GAP,
                             };
                             draw_text(
@@ -1161,14 +1258,14 @@ mod platform {
                             );
                         }
                     }
-                    if st.view.len() > LIST_ROWS {
-                        let track_x = PANEL_W - 10;
+                    if st.view.len() > rows {
+                        let track_x = w - 10;
                         let track_y = LIST_TOP;
-                        let track_h = LIST_ROWS as i32 * ROW_H - 8;
+                        let track_h = rows as i32 * ROW_H - 8;
                         fill_round_rect(hdc, track_x, track_y, 4, track_h, 2, COL_PANEL_2);
                         let thumb_h =
-                            (track_h as usize * LIST_ROWS / st.view.len()).max(24) as i32;
-                        let max_scroll = st.view.len() - LIST_ROWS;
+                            (track_h as usize * rows / st.view.len()).max(24) as i32;
+                        let max_scroll = st.view.len() - rows;
                         let thumb_y = track_y
                             + (track_h - thumb_h) * st.scroll as i32 / max_scroll.max(1) as i32;
                         fill_round_rect(hdc, track_x, thumb_y, 4, thumb_h, 2, COL_ACCENT);
@@ -1196,9 +1293,9 @@ mod platform {
                 };
                 let mut hint_rc = RECT {
                     left: 16,
-                    top: PANEL_H - 24,
-                    right: PANEL_W - 16,
-                    bottom: PANEL_H - 6,
+                    top: h - 24,
+                    right: w - 16,
+                    bottom: h - 6,
                 };
                 draw_text(
                     hdc,
@@ -1265,6 +1362,18 @@ mod platform {
                         }
                     }
                 }
+
+                // 右下角缩放手柄：三条斜线，悬停或拖动时高亮。
+                let grip_color = if st.resize.is_some() || st.resize_hover {
+                    COL_ACCENT
+                } else {
+                    COL_MUTED
+                };
+                let gx = w - 4;
+                let gy = h - 4;
+                draw_line(hdc, gx - 12, gy, gx, gy - 12, 2, grip_color);
+                draw_line(hdc, gx - 7, gy, gx, gy - 7, 2, grip_color);
+                draw_line(hdc, gx - 2, gy, gx, gy - 2, 2, grip_color);
             });
 
             DeleteObject(font_item);
@@ -1653,6 +1762,8 @@ mod platform {
             st.selected = 0;
             st.scroll = 0;
             st.drag = None;
+            st.resize = None;
+            st.resize_hover = false;
             st.modal_open = false;
             st.notice = None;
             st.context_menu = None;
@@ -1687,7 +1798,7 @@ mod platform {
             let area = RECT {
                 left: 12,
                 top: SEARCH_Y,
-                right: PANEL_W - 12,
+                right: panel_w() - 12,
                 bottom: SEARCH_Y + SEARCH_H,
             };
             let pos = POINT {
@@ -1766,38 +1877,46 @@ mod platform {
             // 从输入位置上方弹出时额外多留一段距离（给输入法候选窗 / 多行输入框留出空间），
             // 避免面板下沿盖住正在输入的位置。
             let gap_up = gap + 28;
+            // 使用记忆的面板尺寸；若当前显示器工作区小于记忆尺寸则按工作区收窄显示。
+            let (raw_w, raw_h) = panel_size();
+            let pw = raw_w.min((right - left - margin * 2).max(crate::settings::PANEL_W_MIN));
+            let ph = raw_h.min((bottom - top - margin * 2).max(crate::settings::PANEL_H_MIN));
+            if pw != raw_w || ph != raw_h {
+                set_panel_size(pw, ph);
+            }
             // 根据输入位置到屏幕上下边的距离：下方空间足够则显示在输入位置下方，否则显示在上方。
             let space_below = bottom - anchor.y;
             let space_above = anchor.y - top;
-            let needed_below = PANEL_H + gap + margin;
-            let needed_above = PANEL_H + gap_up + margin;
+            let needed_below = ph + gap + margin;
+            let needed_above = ph + gap_up + margin;
             let y = if space_below >= needed_below {
                 anchor.y + gap
             } else if space_above >= needed_above {
-                anchor.y - PANEL_H - gap_up
+                anchor.y - ph - gap_up
             } else if space_below >= space_above {
                 anchor.y + gap
             } else {
-                anchor.y - PANEL_H - gap_up
+                anchor.y - ph - gap_up
             };
-            let y = y.clamp(top + margin, (bottom - PANEL_H - margin).max(top + margin));
+            let y = y.clamp(top + margin, (bottom - ph - margin).max(top + margin));
             // 水平方向按输入位置到左右边的距离选择展开方向，并夹取在工作区内。
             let dist_right = right - anchor.x;
-            let x = if dist_right >= PANEL_W + margin {
+            let x = if dist_right >= pw + margin {
                 anchor.x
-            } else if anchor.x - left >= PANEL_W + margin {
-                anchor.x - PANEL_W
+            } else if anchor.x - left >= pw + margin {
+                anchor.x - pw
             } else {
-                (right - PANEL_W - margin).max(left + margin)
+                (right - pw - margin).max(left + margin)
             };
-            let x = x.clamp(left + margin, (right - PANEL_W - margin).max(left + margin));
+            let x = x.clamp(left + margin, (right - pw - margin).max(left + margin));
+            set_panel_surface(hwnd, pw, ph);
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
                 x,
                 y,
-                PANEL_W,
-                PANEL_H,
+                pw,
+                ph,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
@@ -1820,6 +1939,8 @@ mod platform {
                 st.scroll = 0;
                 st.notice = None;
                 st.drag = None;
+                st.resize = None;
+                st.resize_hover = false;
                 st.context_menu = None;
                 st.hover = None;
                 st.tracking_leave = false;
@@ -1883,8 +2004,7 @@ mod platform {
         let Some(item) = item else {
             return;
         };
-        let max = MAX_ITEMS.load(Ordering::Relaxed);
-        match push_capture(&root, item, max) {
+        match push_capture(&root, item) {
             Ok(true) => {
                 if visible {
                     STATE.with(|c| {
@@ -2250,12 +2370,13 @@ mod platform {
         if delta == 0 {
             return;
         }
+        let rows = list_rows();
         let changed = STATE.with(|cell| {
             let mut st = cell.borrow_mut();
-            if st.view.len() <= LIST_ROWS {
+            if st.view.len() <= rows {
                 return false;
             }
-            let max_scroll = (st.view.len() - LIST_ROWS) as i32;
+            let max_scroll = (st.view.len() - rows) as i32;
             let step = if delta > 0 { -1 } else { 1 };
             let next = (st.scroll as i32 + step).clamp(0, max_scroll) as usize;
             if next != st.scroll {
@@ -2285,11 +2406,12 @@ mod platform {
                 tabs.iter().any(|&(tx, tw)| x >= tx && x <= tx + tw)
             });
         }
-        if y >= SEARCH_Y && y <= SEARCH_Y + SEARCH_H && x >= 12 && x <= PANEL_W - 12 {
+        let (w, h) = panel_size();
+        let rows = list_rows_for_height(h);
+        if y >= SEARCH_Y && y <= SEARCH_Y + SEARCH_H && x >= 12 && x <= w - 12 {
             return true;
         }
-        if y >= LIST_TOP && y < LIST_TOP + LIST_ROWS as i32 * ROW_H && x >= 12 && x <= PANEL_W - 12
-        {
+        if y >= LIST_TOP && y < LIST_TOP + rows as i32 * ROW_H && x >= 12 && x <= w - 12 {
             return true;
         }
         false
@@ -2337,10 +2459,11 @@ mod platform {
             return;
         }
         // 列表行点击：默认分组下 Ctrl / Shift + 左键进入选择模式；普通点击确认复制并隐藏面板。
-        if y >= LIST_TOP && y < LIST_TOP + LIST_ROWS as i32 * ROW_H && x >= 12 && x <= PANEL_W - 12
-        {
+        let (w, h) = panel_size();
+        let rows = list_rows_for_height(h);
+        if y >= LIST_TOP && y < LIST_TOP + rows as i32 * ROW_H && x >= 12 && x <= w - 12 {
             let row = ((y - LIST_TOP) / ROW_H) as usize;
-            if row < LIST_ROWS {
+            if row < rows {
                 let (ctrl, shift) = unsafe {
                     (
                         GetAsyncKeyState(VK_CONTROL) < 0,
@@ -2421,11 +2544,9 @@ mod platform {
             if !is_default_active(&st) {
                 return None;
             }
-            if y < LIST_TOP
-                || y >= LIST_TOP + LIST_ROWS as i32 * ROW_H
-                || x < 12
-                || x > PANEL_W - 12
-            {
+            let (w, h) = panel_size();
+            let rows = list_rows_for_height(h);
+            if y < LIST_TOP || y >= LIST_TOP + rows as i32 * ROW_H || x < 12 || x > w - 12 {
                 return None;
             }
             let row = ((y - LIST_TOP) / ROW_H) as usize;
@@ -2500,8 +2621,9 @@ mod platform {
         });
         let w = MENU_W;
         let h = menu_height(&entries);
-        let mx = x.clamp(6, (PANEL_W - w - 6).max(6));
-        let my = y.clamp(6, (PANEL_H - h - 6).max(6));
+        let (pw, ph) = panel_size();
+        let mx = x.clamp(6, (pw - w - 6).max(6));
+        let my = y.clamp(6, (ph - h - 6).max(6));
         STATE.with(|c| {
             let mut st = c.borrow_mut();
             st.selected = pos;
@@ -2593,7 +2715,10 @@ mod platform {
                     if inactive {
                         let should_hide = STATE.with(|c| {
                             let st = c.borrow();
-                            st.visible && !st.modal_open && st.drag.is_none()
+                            st.visible
+                                && !st.modal_open
+                                && st.drag.is_none()
+                                && st.resize.is_none()
                         });
                         if should_hide {
                             hide_panel(hwnd);
@@ -2630,6 +2755,8 @@ mod platform {
                 }
                 WM_APP_RELOAD => {
                     hide_tooltip();
+                    let (w, h) = panel_size();
+                    set_panel_surface(hwnd, w, h);
                     let visible = STATE.with(|c| c.borrow().visible);
                     if visible {
                         let root = STATE.with(|c| c.borrow().root.clone());
@@ -2688,6 +2815,25 @@ mod platform {
                         InvalidateRect(hwnd, ptr::null(), 1);
                         if let Some(action) = action {
                             run_menu_action(hwnd, action, &item_id);
+                        }
+                        return 0;
+                    }
+                    // 右下角缩放手柄：开始拖动调整面板大小。
+                    let (pw, ph) = panel_size();
+                    if in_resize_grip(x, y, pw, ph) {
+                        let mut pt: POINT = std::mem::zeroed();
+                        GetCursorPos(&mut pt);
+                        STATE.with(|c| {
+                            let mut st = c.borrow_mut();
+                            st.resize = Some((pt, pw, ph));
+                            st.drag = None;
+                            st.hover = None;
+                            st.resize_hover = true;
+                        });
+                        SetCapture(hwnd);
+                        let cur = LoadCursorW(ptr::null_mut(), IDC_SIZENWSE);
+                        if !cur.is_null() {
+                            SetCursor(cur);
                         }
                         return 0;
                     }
@@ -2754,6 +2900,78 @@ mod platform {
                         hide_tooltip();
                         return 0;
                     }
+                    // 右下角拖动缩放：以窗口左上角为锚点实时改变宽高，限制在当前显示器工作区内。
+                    let resize = STATE.with(|c| c.borrow().resize);
+                    if let Some((origin, start_w, start_h)) = resize {
+                        let mut pt: POINT = std::mem::zeroed();
+                        GetCursorPos(&mut pt);
+                        let dx = pt.x - origin.x;
+                        let dy = pt.y - origin.y;
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetWindowRect(hwnd, &mut rc);
+                        let probe = POINT {
+                            x: rc.left + 8,
+                            y: rc.top + 8,
+                        };
+                        let monitor = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
+                        let mut mi: MONITORINFO = std::mem::zeroed();
+                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                        let (work_right, work_bottom) =
+                            if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mi) != 0 {
+                                (mi.rcWork.right, mi.rcWork.bottom)
+                            } else {
+                                (rc.right, rc.bottom)
+                            };
+                        let max_w = (work_right - rc.left - 8).max(crate::settings::PANEL_W_MIN);
+                        let max_h = (work_bottom - rc.top - 8).max(crate::settings::PANEL_H_MIN);
+                        let nw = (start_w + dx).clamp(
+                            crate::settings::PANEL_W_MIN,
+                            max_w.min(crate::settings::PANEL_W_MAX),
+                        );
+                        let nh = (start_h + dy).clamp(
+                            crate::settings::PANEL_H_MIN,
+                            max_h.min(crate::settings::PANEL_H_MAX),
+                        );
+                        let (cur_w, cur_h) = panel_size();
+                        if nw != cur_w || nh != cur_h {
+                            set_panel_size(nw, nh);
+                            set_panel_surface(hwnd, nw, nh);
+                            STATE.with(|c| {
+                                let mut st = c.borrow_mut();
+                                rebuild_view(&mut st);
+                            });
+                            InvalidateRect(hwnd, ptr::null(), 1);
+                        }
+                        let cur = LoadCursorW(ptr::null_mut(), IDC_SIZENWSE);
+                        if !cur.is_null() {
+                            SetCursor(cur);
+                        }
+                        hide_tooltip();
+                        return 0;
+                    }
+                    // 右下角缩放手柄悬停高亮与光标形态。
+                    let (cur_w, cur_h) = panel_size();
+                    let on_grip = in_resize_grip(x, y, cur_w, cur_h);
+                    let grip_changed = STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        let next = on_grip && st.visible && st.context_menu.is_none();
+                        if st.resize_hover != next {
+                            st.resize_hover = next;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if grip_changed {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    let cur = LoadCursorW(
+                        ptr::null_mut(),
+                        if on_grip { IDC_SIZENWSE } else { IDC_ARROW },
+                    );
+                    if !cur.is_null() {
+                        SetCursor(cur);
+                    }
                     // 悬停跟踪：停留 500ms 后在条目上 / 下方显示详情浮窗。
                     let tracking = STATE.with(|c| c.borrow().tracking_leave);
                     if !tracking {
@@ -2793,11 +3011,17 @@ mod platform {
                     0
                 }
                 WM_MOUSELEAVE => {
-                    STATE.with(|c| {
+                    let grip_reset = STATE.with(|c| {
                         let mut st = c.borrow_mut();
                         st.tracking_leave = false;
                         st.hover = None;
+                        let was_grip = st.resize_hover;
+                        st.resize_hover = false;
+                        was_grip
                     });
+                    if grip_reset {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                     KillTimer(hwnd, TIMER_HOVER);
                     hide_tooltip();
                     0
@@ -2810,7 +3034,11 @@ mod platform {
                         ScreenToClient(hwnd, &mut pt);
                         let target = STATE.with(|c| {
                             let mut st = c.borrow_mut();
-                            if !st.visible || st.context_menu.is_some() || st.drag.is_some() {
+                            if !st.visible
+                                || st.context_menu.is_some()
+                                || st.drag.is_some()
+                                || st.resize.is_some()
+                            {
                                 st.hover = None;
                                 return None;
                             }
@@ -2826,9 +3054,23 @@ mod platform {
                     0
                 }
                 WM_LBUTTONUP => {
-                    let dragging = STATE.with(|c| c.borrow_mut().drag.take().is_some());
-                    if dragging {
+                    let (dragging, resized) = STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        (st.drag.take().is_some(), st.resize.take().is_some())
+                    });
+                    if dragging || resized {
                         ReleaseCapture();
+                    }
+                    if resized {
+                        let (w, h) = panel_size();
+                        if let Ok(mut pending) = PANEL_SIZE_PENDING.lock() {
+                            *pending = Some((w as u32, h as u32));
+                        }
+                        let cur = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+                        if !cur.is_null() {
+                            SetCursor(cur);
+                        }
+                        InvalidateRect(hwnd, ptr::null(), 0);
                     }
                     0
                 }
@@ -2837,6 +3079,21 @@ mod platform {
                     let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                     on_right_click(hwnd, x, y);
                     0
+                }
+                WM_SETCURSOR => {
+                    let mut pt: POINT = std::mem::zeroed();
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                    let (w, h) = panel_size();
+                    let on_grip = in_resize_grip(pt.x, pt.y, w, h);
+                    let cur = LoadCursorW(
+                        ptr::null_mut(),
+                        if on_grip { IDC_SIZENWSE } else { IDC_ARROW },
+                    );
+                    if !cur.is_null() {
+                        SetCursor(cur);
+                    }
+                    1
                 }
                 WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_NOTIFY => {
                     place_ime_window(hwnd);
@@ -2975,6 +3232,7 @@ mod platform {
             };
             let _ = RegisterClassW(&wc);
             let title = wide("WanxClipboardPanel");
+            let (init_w, init_h) = panel_size();
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name.as_ptr(),
@@ -2982,8 +3240,8 @@ mod platform {
                 WS_POPUP,
                 0,
                 0,
-                PANEL_W,
-                PANEL_H,
+                init_w,
+                init_h,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 hmod,
@@ -2995,7 +3253,7 @@ mod platform {
                 return;
             }
             // 窗口本身 8px 圆角（CreateRoundRectRgn 的椭圆宽高为圆角直径 2×8=16）。
-            let rgn = CreateRoundRectRgn(0, 0, PANEL_W + 1, PANEL_H + 1, 16, 16);
+            let rgn = CreateRoundRectRgn(0, 0, init_w + 1, init_h + 1, 16, 16);
             if !rgn.is_null() {
                 SetWindowRgn(hwnd, rgn, 1);
             }
@@ -3054,6 +3312,13 @@ mod platform {
         OPEN_SETTINGS.swap(false, Ordering::AcqRel)
     }
 
+    pub fn take_panel_size_request() -> Option<(u32, u32)> {
+        PANEL_SIZE_PENDING
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.take())
+    }
+
     fn post_panel(msg: u32) {
         let raw = PANEL_HWND.load(Ordering::Acquire);
         if raw != 0 {
@@ -3073,6 +3338,10 @@ mod platform {
         pub fn start(settings: ClipboardSettings) -> Result<Self, String> {
             MAX_ITEMS.store(settings.max_items, Ordering::Relaxed);
             REPLACE_WIN_V.store(settings.replace_win_v, Ordering::Relaxed);
+            set_panel_size(settings.panel_width, settings.panel_height);
+            if let Ok(mut pending) = PANEL_SIZE_PENDING.lock() {
+                *pending = None;
+            }
             WIN_V_DOWN.store(false, Ordering::Relaxed);
             WIN_V_SWALLOW.store(false, Ordering::Relaxed);
             OPEN_SETTINGS.store(false, Ordering::Relaxed);
@@ -3111,6 +3380,7 @@ mod platform {
 
         pub fn update(&self, settings: ClipboardSettings) {
             MAX_ITEMS.store(settings.max_items, Ordering::Relaxed);
+            set_panel_size(settings.panel_width, settings.panel_height);
             let replace = settings.replace_win_v;
             REPLACE_WIN_V.store(replace, Ordering::Relaxed);
             if !replace {
@@ -3158,6 +3428,10 @@ mod platform {
     pub fn take_open_settings_request() -> bool {
         false
     }
+
+    pub fn take_panel_size_request() -> Option<(u32, u32)> {
+        None
+    }
 }
 
-pub use platform::{ClipboardService, take_open_settings_request};
+pub use platform::{ClipboardService, take_open_settings_request, take_panel_size_request};

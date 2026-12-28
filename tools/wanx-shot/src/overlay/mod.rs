@@ -28,7 +28,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, EndPaint,
+    BeginPaint, CombineRgn, CreateRectRgn, DeleteObject, EndPaint,
     GetMonitorInfoW, InvalidateRect, MapWindowPoints, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, PAINTSTRUCT, RGN_DIFF, RGN_OR, ScreenToClient, SetWindowRgn,
 };
@@ -282,6 +282,8 @@ pub(crate) struct LongState {
     pub stitched: ImageBuf,
     /// 是否已用实时画面建立基准帧（进入长截图后的第一帧）。
     pub baselined: bool,
+    /// 上一次成功追加的滚动位移（用于周期内容歧义时选择最接近的候选）。
+    pub last_dy: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -531,6 +533,17 @@ impl Session {
         match &self.mode {
             Mode::Editing(e) => Some(e),
             _ => None,
+        }
+    }
+
+    /// 弹窗所属显示器在覆盖层内的局部矩形：按当前选区中心所在显示器计算，
+    /// 保证多显示器时识别结果 / 提示弹窗显示在内容所在屏幕；无选区时为整个虚拟屏。
+    fn dialog_area(&self) -> Rect {
+        match &self.mode {
+            Mode::Editing(e) => {
+                paint::monitor_area(self.screen, e.origin.0 + e.base.w / 2, e.origin.1 + e.base.h / 2)
+            }
+            _ => self.screen,
         }
     }
 
@@ -955,7 +968,8 @@ impl Session {
         self.cursor = (x, y);
         // 弹窗优先
         if let Some(dialog) = &self.dialog {
-            let hit = paint::dialog_hit(self.screen.w, self.screen.h, dialog, x, y);
+            let area = self.dialog_area();
+            let hit = paint::dialog_hit(area, dialog, x, y);
             if let Some(hit) = hit {
                 return self.apply_dialog_hit(hit);
             }
@@ -978,9 +992,13 @@ impl Session {
         }
         // 长截图 / 更多二级菜单展开时优先处理菜单项
         if matches!(&self.mode, Mode::Editing(e) if e.long.is_none()) {
+            let area = paint::monitor_area(
+                self.screen,
+                self.toolbar.bar.x + self.toolbar.bar.w / 2,
+                self.toolbar.bar.y + self.toolbar.bar.h / 2,
+            );
             if self.long_menu {
-                let (items, _) =
-                    paint::long_menu_geom(&self.toolbar, self.screen.w, self.screen.h);
+                let (items, _) = paint::long_menu_geom(&self.toolbar, area);
                 if items[0].contains(x, y) {
                     self.long_menu = false;
                     self.start_long_shot(false);
@@ -994,8 +1012,7 @@ impl Session {
                 self.long_menu = false;
             }
             if self.more_menu {
-                let (items, _) =
-                    paint::more_menu_geom(&self.toolbar, self.screen.w, self.screen.h);
+                let (items, _) = paint::more_menu_geom(&self.toolbar, area);
                 if items[0].contains(x, y) {
                     self.more_menu = false;
                     return Some(Action::Ocr);
@@ -1895,6 +1912,7 @@ impl Session {
             last_frame: frame.clone(),
             stitched: frame,
             baselined: false,
+            last_dy: 0,
         });
         edit.selected = None;
         edit.tool = Tool::Pointer;
@@ -2129,8 +2147,7 @@ fn update_cursor_shape(session: &Session) {
     let (x, y) = session.cursor;
     let hand = if session.dialog.is_some() {
         paint::dialog_hit(
-            session.screen.w,
-            session.screen.h,
+            session.dialog_area(),
             session.dialog.as_ref().unwrap(),
             x,
             y,
@@ -4036,8 +4053,8 @@ pub(crate) struct Engine {
     shutting_down: bool,
     /// 右键退出进行中：等到右键抬起再关闭，并吞掉本次右键避免传递给下层窗口。
     right_exit: bool,
-    /// 长截图模式窗口透明区域缓存（选区与预览面板几何），变化时重建窗口区域。
-    long_rgn_key: Option<(i32, i32, i32, i32, i32, i32, i32, i32)>,
+    /// 长截图模式窗口透明区域缓存（选区与预览图 / 两个按钮几何），变化时重建窗口区域。
+    long_rgn_key: Option<[i32; 16]>,
     /// 长截图滚动轮询定时器是否已启动。
     long_poll_on: bool,
     /// 长截图低层鼠标滚轮钩子。
@@ -7250,10 +7267,24 @@ impl Engine {
             Some(s) => match &s.mode {
                 Mode::Editing(edit) if edit.long.is_some() => {
                     let sel = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
-                    let (panel, _, _, _) = paint::long_preview_layout(s.screen.w, s.screen.h, sel);
-                    Some((
-                        sel.x, sel.y, sel.w, sel.h, panel.x, panel.y, panel.w, panel.h,
-                    ))
+                    let area =
+                        paint::monitor_area(s.screen, sel.x + sel.w / 2, sel.y + sel.h / 2);
+                    match &edit.long {
+                        Some(long) => {
+                            let (preview, finish, cancel) = paint::long_preview_layout(
+                                area,
+                                sel,
+                                long.stitched.w,
+                                long.stitched.h,
+                            );
+                            Some([
+                                sel.x, sel.y, sel.w, sel.h, preview.x, preview.y, preview.w,
+                                preview.h, finish.x, finish.y, finish.w, finish.h, cancel.x,
+                                cancel.y, cancel.w, cancel.h,
+                            ])
+                        }
+                        None => None,
+                    }
                 }
                 _ => None,
             },
@@ -7263,7 +7294,8 @@ impl Engine {
             return;
         }
         unsafe {
-            if let Some((sx, sy, sw_, sh_, px, py, pw, ph)) = desired {
+            if let Some(k) = desired {
+                let (sx, sy, sw_, sh_) = (k[0], k[1], k[2], k[3]);
                 let bw = self
                     .session
                     .as_ref()
@@ -7275,9 +7307,27 @@ impl Engine {
                 CombineRgn(rgn, outer, inner, RGN_DIFF);
                 DeleteObject(outer);
                 DeleteObject(inner);
-                let panel_rgn = CreateRoundRectRgn(px, py, px + pw + 1, py + ph + 6, 24, 24);
-                CombineRgn(rgn, rgn, panel_rgn, RGN_OR);
-                DeleteObject(panel_rgn);
+                // 预览图（含随截图长度变化的边框外扩）与「取消 / 完成」按钮按各自矩形并入可见区域。
+                for i in 0..3 {
+                    let (mut rx, mut ry, mut rw, mut rh) = (
+                        k[4 + i * 4],
+                        k[5 + i * 4],
+                        k[6 + i * 4],
+                        k[7 + i * 4],
+                    );
+                    if i == 0 && rw > 0 && rh > 0 {
+                        let b = paint::LONG_PREVIEW_BORDER;
+                        rx -= b;
+                        ry -= b;
+                        rw += b * 2;
+                        rh += b * 2;
+                    }
+                    if rw > 0 && rh > 0 {
+                        let sub = CreateRectRgn(rx, ry, rx + rw, ry + rh);
+                        CombineRgn(rgn, rgn, sub, RGN_OR);
+                        DeleteObject(sub);
+                    }
+                }
                 SetWindowRgn(hwnd, rgn, 0);
                 if !self.long_poll_on {
                     SetTimer(self.ctrl, T_LONG_POLL, T_LONG_POLL_MS, None);
@@ -7314,6 +7364,7 @@ impl Engine {
             last_frame,
             stitched,
             baselined,
+            last_dy,
             ..
         } = long;
         let (sx, sy, w, h) = *region;
@@ -7328,17 +7379,19 @@ impl Engine {
             *baselined = true;
             *last_frame = frame.clone();
             *stitched = frame;
+            *last_dy = 0;
             invalidate(overlay);
             return false;
         }
         let res = if horizontal {
-            crate::stitch::stitch_append_h(stitched, last_frame, &frame)
+            crate::stitch::stitch_append_h(stitched, last_frame, &frame, *last_dy)
         } else {
-            crate::stitch::stitch_append(stitched, last_frame, &frame)
+            crate::stitch::stitch_append(stitched, last_frame, &frame, *last_dy)
         };
         let changed = match res {
             Some(d) if d > 0 => {
                 *last_frame = frame;
+                *last_dy = d;
                 true
             }
             _ => false,

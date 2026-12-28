@@ -351,6 +351,7 @@ fn main() {
                     last_theme_check = std::time::Instant::now();
                 }
                 let clipboard_settings_request = wanx_clipboard::take_open_settings_request();
+                let clipboard_panel_resized = wanx_clipboard::take_panel_size_request();
                 // 待办记事全屏避让：前台出现 / 退出全屏程序时切换胶囊显隐。
                 let todo_fullscreen_changed = host::poll_todo_fullscreen(&win_loop);
                 // 子胶囊悬停：按光标位置驱动关闭按钮展开 / 折叠。
@@ -364,6 +365,7 @@ fn main() {
                     || wanx_launcher::icons_dirty_pending()
                     || wanx_stats::changed_pending()
                     || clipboard_settings_request
+                    || clipboard_panel_resized.is_some()
                     // 待办记事：有待处理命令、待刷新数据，或菜单 / 编辑窗口打开时轮询失焦关闭。
                     || wanx_todo::has_commands()
                     || wanx_todo::refresh_pending()
@@ -383,6 +385,9 @@ fn main() {
                         host::show_settings(&win_loop);
                         host::open_clipboard_settings(&win_loop, cx);
                         cx.activate(true);
+                    }
+                    if let Some((w, h)) = clipboard_panel_resized {
+                        host::persist_clipboard_panel_size(&win_loop, cx, w as i32, h as i32);
                     }
                     // 每约 2 秒检测一次系统深浅色切换，供「跟随系统」实时响应用户设置。
                     if theme_tick {
@@ -454,16 +459,22 @@ fn main() {
                                 LauncherCommand::RecordHistory(entry) => {
                                     host::record_launch_history(&win_loop, cx, entry);
                                 }
+                                LauncherCommand::RemoveHistory(target) => {
+                                    host::remove_launch_history(&win_loop, cx, target);
+                                }
                                 LauncherCommand::ClearHistory => {
                                     host::clear_launch_history(&win_loop, cx);
                                 }
                             },
-                            HostEvent::UpdateAppearance { palette, opacity } => {
-                                host::set_opacity(&win_loop, opacity);
+                            HostEvent::UpdateAppearance {
+                                palette,
+                                transparency,
+                            } => {
+                                host::set_transparency(&win_loop, transparency);
                                 host::update_appearance(&win_loop, cx, palette);
                             }
-                            HostEvent::SetOpacity(opacity) => {
-                                host::set_opacity(&win_loop, opacity);
+                            HostEvent::SetTransparency(transparency) => {
+                                host::set_transparency(&win_loop, transparency);
                             }
                             HostEvent::SyncLauncher {
                                 settings,
