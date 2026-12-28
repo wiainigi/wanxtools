@@ -214,8 +214,6 @@ pub struct TodoShared {
     pub hidden_fullscreen: bool,
     /// 主胶囊窗口句柄（0 表示尚未创建）。
     pub main_hwnd: isize,
-    /// 各小胶囊窗口句柄（拖动 / 排序动画期间由宿主统一移动窗口）。
-    pub item_hwnd: HashMap<u64, isize>,
 }
 
 impl TodoShared {
@@ -242,7 +240,6 @@ impl TodoShared {
             reveal_started: Instant::now(),
             hidden_fullscreen: false,
             main_hwnd: 0,
-            item_hwnd: HashMap::new(),
         };
         let entries: Vec<(u64, String)> = shared
             .data
@@ -327,8 +324,7 @@ impl TodoShared {
             + self.item_expand.len()
             + self.item_expand_target.len()
             + self.item_w.len()
-            + self.item_anim_y.len()
-            + self.item_hwnd.len()) as u64
+            + self.item_anim_y.len()) as u64
             * 48;
         bytes
     }
@@ -902,6 +898,101 @@ pub fn item_painted_bounds_logical(
     ))
 }
 
+/// 全部小胶囊共用的单个覆盖层窗口逻辑矩形：覆盖全部可见槽位、顶部滑入余量与
+/// 关闭按钮预留宽度，贴边对齐；未展开 / 全屏隐藏 / 无可见项时返回 None（隐藏覆盖层）。
+pub fn items_overlay_bounds_logical(shared: &TodoShared) -> Option<(f32, f32, f32, f32)> {
+    if !shared.shows_items() || shared.hidden_fullscreen {
+        return None;
+    }
+    let ids: Vec<u64> = shared.data.visible_items().map(|it| it.id).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let layout = PixelLayout::current();
+    let max_w = ids
+        .iter()
+        .map(|&id| shared.item_width(id).max(ITEM_H) + CLOSE_BTN_W)
+        .fold(0.0f32, f32::max);
+    let w_px = ((max_w * layout.scale).round() as i32).max(1);
+    let x_px = match shared.settings.dock_side {
+        DockSide::Left => layout.work_left,
+        DockSide::Right => layout.work_right - w_px,
+    };
+    let first = layout.item_slot_top(shared, 0);
+    let last = layout.item_slot_top(shared, ids.len() - 1) + layout.item_h;
+    let slide_px = ((SHOW_SLIDE * layout.scale).round() as i32).max(0);
+    let mut top = first - slide_px;
+    let mut bottom = last;
+    for (index, id) in ids.iter().enumerate() {
+        if let Some(y) = shared.item_anim_y.get(id) {
+            let y_px = (y * layout.scale).round() as i32;
+            top = top.min(y_px);
+            bottom = bottom.max(y_px + layout.item_h);
+        } else if shared.reveal >= 0.999 || item_reveal_progress(shared, index) > 0.001 {
+            let y_px = layout.item_slot_top(shared, index);
+            top = top.min(y_px);
+            bottom = bottom.max(y_px + layout.item_h);
+        }
+    }
+    let h_px = (bottom - top).max(layout.item_h);
+    Some((
+        layout.to_logical(x_px),
+        layout.to_logical(top),
+        layout.to_logical(w_px),
+        layout.to_logical(h_px),
+    ))
+}
+
+/// 覆盖层窗口命中区域：每个可见子胶囊按实际可交互范围生成矩形（折叠时仅胶囊本体，
+/// 展开 / 动画期间包含关闭按钮预留区）；矩形之间与透明预留区不响应鼠标、点击穿透。
+fn items_overlay_regions(shared: &TodoShared) -> Vec<(i32, i32, i32, i32)> {
+    let Some((_, oy, _, _)) = items_overlay_bounds_logical(shared) else {
+        return Vec::new();
+    };
+    let layout = PixelLayout::current();
+    let oy_px = (oy * layout.scale).round() as i32;
+    let side_left = shared.settings.dock_side == DockSide::Left;
+    let mut rects = Vec::new();
+    for item in shared.data.visible_items() {
+        let id = item.id;
+        let width = shared.item_width(id).max(ITEM_H);
+        let Some((_, iy, _, _)) = item_bounds_logical(shared, id, width) else {
+            continue;
+        };
+        let rel_y_px = (iy * layout.scale).round() as i32 - oy_px;
+        let h_px = (ITEM_H * layout.scale).round() as i32;
+        let capsule_px = (width * layout.scale).round() as i32;
+        let full_px = ((width + CLOSE_BTN_W) * layout.scale).round() as i32;
+        let hit_w = if shared.item_expand_t(id) <= 0.001 {
+            capsule_px
+        } else {
+            full_px
+        };
+        let (x0, x1) = if side_left {
+            (0, hit_w)
+        } else {
+            (-hit_w, 0)
+        };
+        rects.push((x0, rel_y_px, x1, rel_y_px + h_px));
+    }
+    // 相对覆盖层窗口右缘的负坐标需换算为以左缘为原点（窗口宽度 = 最宽项总宽）。
+    if !side_left {
+        let max_full_px = shared
+            .data
+            .visible_items()
+            .map(|it| {
+                let w = shared.item_width(it.id).max(ITEM_H);
+                ((w + CLOSE_BTN_W) * layout.scale).round() as i32
+            })
+            .fold(0i32, i32::max);
+        for r in rects.iter_mut() {
+            r.0 += max_full_px;
+            r.2 += max_full_px;
+        }
+    }
+    rects
+}
+
 /// 编辑窗口动画矩形：以目标矩形左上角为原点，按动画进度从左上方展开到右下方
 /// （折叠时反向收缩回左上角）。`anim` 取值 0..1。
 pub fn editor_anim_bounds(rect: (f32, f32, f32, f32), anim: f32) -> (f32, f32, f32, f32) {
@@ -1143,387 +1234,363 @@ impl Render for TodoCapsuleView {
     }
 }
 
-/// 单个待办 / 记事小胶囊的独立覆盖窗口：统一高度，贴边侧无圆角（直角贴屏幕边缘）、
-/// 内侧半圆；鼠标悬停时胶囊向屏幕内侧滑出关闭按钮「✕」，移开后滑回贴边。
-/// 点击胶囊打开 / 关闭对应对象编辑窗口，按住可上下拖动排序。
-pub struct TodoItemCapsuleView {
+/// 全部待办 / 记事小胶囊共用的单个透明覆盖层窗口：所有小胶囊在同一窗口内按槽位绝对定位，
+/// 统一绘制与命中测试（不再为每个对象创建独立 GPUI 窗口，避免每个窗口一套 D3D11 /
+/// DirectComposition 渲染资源的固定内存开销）。
+/// 统一高度，贴边侧无圆角（直角贴屏幕边缘）、内侧半圆；鼠标悬停时胶囊向屏幕内侧滑出
+/// 关闭按钮「✕」，移开后滑回贴边；点击胶囊打开 / 关闭对应对象编辑窗口，按住可上下拖动排序。
+pub struct TodoItemsView {
     shared: Arc<Mutex<TodoShared>>,
     hwnd: isize,
-    item_id: u64,
-    /// 当前窗口命中区域是否已收缩为「折叠态胶囊本体」（透明预留区点击穿透）。
-    region_collapsed: bool,
     /// 最近一次已同步给 GPUI 视口的窗口逻辑尺寸。
     synced_size: Option<(f32, f32)>,
+    /// 最近一次写入窗口的命中区域（相对客户区物理像素）；未变化时不重复设置。
+    region_sig: Vec<(i32, i32, i32, i32)>,
 }
 
-impl TodoItemCapsuleView {
-    pub fn new(
-        shared: Arc<Mutex<TodoShared>>,
-        hwnd: isize,
-        item_id: u64,
-        _cx: &mut Context<Self>,
-    ) -> Self {
-        if hwnd != 0 {
-            if let Ok(mut guard) = shared.lock() {
-                guard.item_hwnd.insert(item_id, hwnd);
-            }
-        }
+/// 单个小胶囊在覆盖层窗口内绘制所需的状态快照。
+struct ItemVisual {
+    id: u64,
+    kind: TodoKind,
+    title: String,
+    active: bool,
+    expand_t: f32,
+    capsule_w: f32,
+    capsule_hovered: bool,
+    close_hovered: bool,
+    opacity: f32,
+    rel_y: f32,
+}
+
+impl TodoItemsView {
+    pub fn new(shared: Arc<Mutex<TodoShared>>, hwnd: isize, _cx: &mut Context<Self>) -> Self {
         Self {
             shared,
             hwnd,
-            item_id,
-            region_collapsed: false,
             synced_size: None,
+            region_sig: Vec::new(),
         }
     }
 
-    /// 窗口创建完成后首次测量、定位并按需显示（不抢焦点）。
+    /// 窗口创建完成后首次定位、同步窗口尺寸 / 命中区域并按需显示（不抢焦点）。
     pub fn on_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync(window, cx);
     }
 
-    /// 数据 / 设置 / 主胶囊状态变化后重新测量自身宽度、定位并同步显隐。
+    /// 数据 / 设置 / 主胶囊状态变化后重新定位、同步显隐并重绘。
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync(window, cx);
     }
 
-    /// 动画逐帧通知：窗口尺寸不变，仅在窗口内重绘关闭按钮滑动进度。
+    /// 动画逐帧通知：窗口跟随主胶囊移动、重排子胶囊位置、重算命中区域并重绘。
     pub fn on_anim_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let collapsed = self
-            .shared
-            .lock()
-            .map(|g| g.item_expand_t(self.item_id) <= 0.001)
-            .unwrap_or(true);
-        self.update_hit_region(collapsed);
-        window.refresh();
-        win32::request_repaint_async(self.hwnd as *mut core::ffi::c_void);
-        cx.notify();
+        self.sync(window, cx);
     }
 
-    /// 折叠态只让「胶囊本体」区域响应鼠标（预留的关闭区透明部分点击穿透）；
-    /// 展开或动画期间恢复整窗矩形。
-    fn update_hit_region(&mut self, collapsed: bool) {
-        if self.hwnd == 0 || self.region_collapsed == collapsed {
-            return;
-        }
-        self.region_collapsed = collapsed;
-        let hwnd = self.hwnd as *mut core::ffi::c_void;
-        if !collapsed {
-            win32::set_window_region(hwnd, None);
-            return;
-        }
-        let (side_left, capsule_w) = match self.shared.lock() {
-            Ok(g) => (
-                g.settings.dock_side == DockSide::Left,
-                g.item_width(self.item_id).max(ITEM_H),
-            ),
-            Err(_) => return,
-        };
-        let (_, _, _, _, scale) = win32::primary_layout_metrics();
-        let full_w = ((capsule_w + CLOSE_BTN_W) * scale).round() as i32;
-        let painted_w = (capsule_w * scale).round() as i32;
-        let height = (ITEM_H * scale).round() as i32;
-        let rect = if side_left {
-            (0, 0, painted_w.min(full_w), height)
-        } else {
-            ((full_w - painted_w).max(0), 0, full_w, height)
-        };
-        win32::set_window_region(hwnd, Some(rect));
-    }
-
+    /// 同步覆盖层窗口的位置、尺寸、显隐、命中区域与重绘。
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let info = match self.shared.lock() {
-            Ok(guard) => guard.data.item(self.item_id).cloned(),
-            Err(_) => None,
-        };
         if self.hwnd == 0 {
             cx.notify();
             return;
         }
+        // 用 GPUI 文本系统实测每个对象小胶囊宽度（标题 / 主题变化后跟随更新）。
+        let titles: Vec<(u64, String)> = match self.shared.lock() {
+            Ok(guard) => guard
+                .data
+                .items
+                .iter()
+                .map(|it| (it.id, display_title(it)))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if !titles.is_empty() {
+            let measured: Vec<(u64, f32)> = titles
+                .into_iter()
+                .map(|(id, title)| (id, item_capsule_width(Some(window), &title)))
+                .collect();
+            if let Ok(mut guard) = self.shared.lock() {
+                for (id, w) in measured {
+                    guard.set_item_width(id, w);
+                }
+            }
+        }
         let hwnd = self.hwnd as *mut core::ffi::c_void;
-        let Some(item) = info else {
-            if win32::is_visible(hwnd) {
-                win32::hide(hwnd);
-            }
-            return;
+        let (bounds, regions) = match self.shared.lock() {
+            Ok(guard) => (
+                items_overlay_bounds_logical(&guard),
+                items_overlay_regions(&guard),
+            ),
+            Err(_) => (None, Vec::new()),
         };
-        let title = display_title(&item);
-        let width = item_capsule_width(Some(window), &title);
-        let (visible, bounds, expand_t) = match self.shared.lock() {
-            Ok(mut guard) => {
-                guard.set_item_width(self.item_id, width);
-                let show = guard.shows_items() && item.visible && !guard.hidden_fullscreen;
-                let bounds = if show {
-                    item_bounds_logical(&guard, self.item_id, width)
-                } else {
-                    None
-                };
-                let expand = guard.item_expand_t(self.item_id);
-                (show && bounds.is_some(), bounds, expand)
-            }
-            Err(_) => (false, None, 0.0),
-        };
-        if visible {
-            if let Some((x, y, w, h)) = bounds {
+        match bounds {
+            Some((x, y, w, h)) => {
                 win32::position_overlay_window(hwnd, x, y, w, h);
                 if !win32::is_visible(hwnd) {
-                    // 直接显示：窗口在首帧提交前保持全透明，不会出现先闪一下再落位。
                     win32::show_overlay_no_activate(hwnd);
                 }
-                // SetWindowPos 触发的平台 resize 回调在宿主更新闭包内无法重入 App 更新，
-                // 这里按最新逻辑尺寸显式同步 GPUI 视口；否则窗口仍按创建时尺寸布局，画面为空。
                 let resized = self.synced_size != Some((w, h));
                 if resized {
                     self.synced_size = Some((w, h));
                     window.bounds_changed(cx);
                 }
+                if regions.is_empty() {
+                    if !self.region_sig.is_empty() {
+                        win32::set_window_regions(hwnd, &[]);
+                        self.region_sig.clear();
+                    }
+                } else if self.region_sig != regions {
+                    win32::set_window_regions(hwnd, &regions);
+                    self.region_sig = regions;
+                }
                 // 标记该窗口脏并异步失效：首次显示时视图尚未被 GPUI 跟踪，仅 cx.notify()
                 // 不会让窗口产生帧请求；同步 UpdateWindow 又会在 App 借用期间丢失帧请求。
                 window.refresh();
                 win32::request_repaint_async(hwnd);
-                self.update_hit_region(expand_t <= 0.001);
             }
-        } else {
-            if win32::is_visible(hwnd) {
-                win32::hide(hwnd);
-            }
-            // 隐藏状态下也把窗口缩到目标胶囊尺寸：GPUI 隐藏窗口创建后按系统默认大尺寸
-            // （1536×808）分配了交换链与深度缓冲，缩小窗口可立即释放这些显存 / 内存。
-            let (hx, hy) = match self.shared.lock() {
-                Ok(guard) => {
-                    let (cx0, cy0, _, _) = capsule_bounds_logical(&guard);
-                    (cx0, cy0)
+            None => {
+                if win32::is_visible(hwnd) {
+                    win32::hide(hwnd);
                 }
-                Err(_) => (0.0, 0.0),
-            };
-            let (x, y, w, h) = bounds.unwrap_or((
-                hx,
-                hy,
-                width.max(ITEM_H) + CLOSE_BTN_W,
-                ITEM_H,
-            ));
-            win32::position_overlay_window(hwnd, x, y, w, h);
-            if self.synced_size != Some((w, h)) {
-                self.synced_size = Some((w, h));
-                window.bounds_changed(cx);
+                if !self.region_sig.is_empty() {
+                    win32::set_window_regions(hwnd, &[]);
+                    self.region_sig.clear();
+                }
+                // 隐藏状态下缩到小胶囊最小尺寸：避免保留展开后大尺寸的交换链 / 深度缓冲。
+                let (side_left, x, y) = match self.shared.lock() {
+                    Ok(guard) => {
+                        let (cx0, cy0, _, ch) = capsule_bounds_logical(&guard);
+                        (
+                            guard.settings.dock_side == DockSide::Left,
+                            cx0,
+                            cy0 + ch + ITEM_GAP,
+                        )
+                    }
+                    Err(_) => (false, 0.0, 0.0),
+                };
+                let (w, h) = (ITEM_H + CLOSE_BTN_W + PAD_INNER, ITEM_H);
+                let x = if side_left { x } else { x + MAIN_W - w };
+                win32::position_overlay_window(hwnd, x, y, w, h);
+                if self.synced_size != Some((w, h)) {
+                    self.synced_size = Some((w, h));
+                    window.bounds_changed(cx);
+                }
             }
         }
         cx.notify();
     }
 
+    /// 左键按下指定子胶囊本体：记录起点，由宿主主循环区分「点击打开编辑」与「上下拖动排序」。
+    fn on_item_left_down(
+        &mut self,
+        id: u64,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let cursor_y = match win32::window_origin_logical(self.hwnd as *mut core::ffi::c_void) {
+            Some((_, oy)) => oy + event.position.y.as_f32(),
+            None => win32::cursor_logical().1,
+        };
+        // 记录该小胶囊当前的屏幕顶部 y（而非覆盖层窗口顶部），拖动 / 排序按项定位。
+        let start_y = match self.shared.lock() {
+            Ok(guard) => {
+                let width = guard.item_width(id).max(ITEM_H);
+                item_bounds_logical(&guard, id, width).map(|b| b.1)
+            }
+            Err(_) => None,
+        }
+        .unwrap_or(cursor_y);
+        crate::press_item(id, cursor_y, start_y);
+    }
+
     /// 点击关闭按钮：隐藏此子胶囊（其余子胶囊以占位动画移动到新槽位）。
-    fn hide_item(&mut self, cx: &mut Context<Self>) {
+    fn hide_item(&mut self, id: u64, cx: &mut Context<Self>) {
         let visible = self
             .shared
             .lock()
             .ok()
-            .and_then(|g| g.data.item(self.item_id).map(|it| it.visible))
+            .and_then(|g| g.data.item(id).map(|it| it.visible))
             .unwrap_or(false);
         if visible {
             if let Ok(mut guard) = self.shared.lock() {
-                guard.set_visible_animated(self.item_id, false);
-            }
-            // 立即隐藏自身窗口，避免等待下一轮刷新造成闪烁。
-            if self.hwnd != 0 {
-                win32::hide(self.hwnd as *mut core::ffi::c_void);
+                guard.set_visible_animated(id, false);
             }
             crate::request_refresh();
         }
         cx.notify();
     }
-
-    /// 左键按下胶囊本体：记录起点，由宿主主循环区分「点击打开编辑」与「上下拖动排序」。
-    fn on_item_left_down(
-        &mut self,
-        event: &MouseDownEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        let (origin_y, cursor_y) =
-            match win32::window_origin_logical(self.hwnd as *mut core::ffi::c_void) {
-                Some((_, oy)) => (oy, oy + event.position.y.as_f32()),
-                None => {
-                    let cy = win32::cursor_logical().1;
-                    (cy, cy)
-                }
-            };
-        crate::press_item(self.item_id, cursor_y, origin_y);
-    }
 }
 
-impl Render for TodoItemCapsuleView {
+impl Render for TodoItemsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            p,
-            side_left,
-            kind,
-            title,
-            active,
-            expand_t,
-            capsule_w,
-            capsule_hovered,
-            close_hovered,
-            opacity,
-        ) = {
+        let (p, side_left, visuals) = {
             let Ok(guard) = self.shared.lock() else {
                 return div().into_any_element();
             };
-            let Some(item) = guard.data.item(self.item_id) else {
+            let Some((_, oy, _, _)) = items_overlay_bounds_logical(&guard) else {
                 return div().into_any_element();
             };
-            let opacity = guard
-                .visible_index(self.item_id)
-                .map(|index| item_reveal_progress(&guard, index))
-                .unwrap_or(0.0);
-            (
-                guard.palette,
-                guard.settings.dock_side == DockSide::Left,
-                item.kind,
-                display_title(item),
-                guard.is_editing(self.item_id),
-                guard.item_expand_t(self.item_id),
-                guard.item_width(self.item_id).max(ITEM_H),
-                guard.item_capsule_hover.get(&self.item_id).copied().unwrap_or(false),
-                guard.item_close_hover.get(&self.item_id).copied().unwrap_or(false),
-                opacity,
-            )
+            let p = guard.palette;
+            let side_left = guard.settings.dock_side == DockSide::Left;
+            let mut visuals: Vec<ItemVisual> = Vec::new();
+            for (index, item) in guard.data.visible_items().enumerate() {
+                let id = item.id;
+                let opacity = item_reveal_progress(&guard, index);
+                if opacity <= 0.001 {
+                    continue;
+                }
+                let title = display_title(item);
+                let capsule_w = guard.item_width(id).max(ITEM_H);
+                let Some((_, iy, _, _)) = item_bounds_logical(&guard, id, capsule_w) else {
+                    continue;
+                };
+                visuals.push(ItemVisual {
+                    id,
+                    kind: item.kind,
+                    title,
+                    active: guard.is_editing(id),
+                    expand_t: guard.item_expand_t(id),
+                    capsule_w,
+                    capsule_hovered: guard.item_capsule_hover.get(&id).copied().unwrap_or(false),
+                    close_hovered: guard.item_close_hover.get(&id).copied().unwrap_or(false),
+                    opacity,
+                    rel_y: iy - oy,
+                });
+            }
+            (p, side_left, visuals)
         };
-        let (pl, pr) = capsule_padding(side_left);
         let fg = capsule_fg(p);
-        // 悬停整颗子胶囊时描边使用主题色；未悬停时保持中性描边色。
-        let border_color = if capsule_hovered || close_hovered {
-            p.accent
-        } else {
-            p.border_hi
-        };
-        // 悬停内部按钮（胶囊本体 / 关闭区）时，该按钮元素使用主题色（底色 accent_dim + 前景 accent）。
-        let capsule_bg = if capsule_hovered {
-            p.accent_dim
-        } else {
-            p.panel
-        };
-        // 已打开编辑窗口的子胶囊：图标与文字都用类型色标记；关闭按钮文字不参与标记。
-        let capsule_text = if capsule_hovered {
-            p.accent
-        } else if active {
-            kind_color(kind, p)
-        } else {
-            fg
-        };
-        let icon_color = if capsule_hovered {
-            p.accent
-        } else if active {
-            kind_color(kind, p)
-        } else {
-            fg
-        };
-        // 关闭按钮默认底色与胶囊按钮一致，悬停时再切换为主题高亮。
-        let close_bg = if close_hovered { p.accent_dim } else { p.panel };
-        let close_text = if close_hovered { p.accent } else { fg };
+        let (pl, pr) = capsule_padding(side_left);
+        let mut root = div().id("todo-items-overlay").relative().size_full();
+        for v in visuals {
+            let border_color = if v.capsule_hovered || v.close_hovered {
+                p.accent
+            } else {
+                p.border_hi
+            };
+            let capsule_bg = if v.capsule_hovered {
+                p.accent_dim
+            } else {
+                p.panel
+            };
+            let capsule_text = if v.capsule_hovered {
+                p.accent
+            } else if v.active {
+                kind_color(v.kind, p)
+            } else {
+                fg
+            };
+            let icon_color = if v.capsule_hovered {
+                p.accent
+            } else if v.active {
+                kind_color(v.kind, p)
+            } else {
+                fg
+            };
+            let close_bg = if v.close_hovered { p.accent_dim } else { p.panel };
+            let close_text = if v.close_hovered { p.accent } else { fg };
+            let expand = v.expand_t.clamp(0.0, 1.0);
+            let reveal_w = (expand * CLOSE_BTN_W).max(0.0);
+            let id = v.id;
 
-        // 悬停进度：关闭区宽度 0 → CLOSE_BTN_W；胶囊同步向屏幕内侧平移同样距离，
-        // 整体贴边端始终固定在屏幕边缘（窗口几何不变，仅窗口内滑动，逐帧重绘流畅）。
-        let expand = expand_t.clamp(0.0, 1.0);
-        let reveal_w = (expand * CLOSE_BTN_W).max(0.0);
+            let capsule_region = div()
+                .id(SharedString::from(format!("todo-item-capsule-body-{}", id)))
+                .flex_none()
+                .h_full()
+                .w(px((v.capsule_w - BORDER_W).max(1.0)))
+                .when(!side_left, |d| d.rounded_l(px(ITEM_RADIUS - BORDER_W)))
+                .when(side_left, |d| d.rounded_r(px(ITEM_RADIUS - BORDER_W)))
+                .pl(px(pl))
+                .pr(px(pr))
+                .bg(rgb(capsule_bg))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(ICON_GAP))
+                .when(side_left, |d| d.flex_row_reverse())
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(
+                        move |this: &mut Self,
+                              event: &MouseDownEvent,
+                              window: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.on_item_left_down(id, event, window, cx);
+                        },
+                    ),
+                )
+                .child(
+                    svg()
+                        .data(icon_svg(v.kind))
+                        .flex_none()
+                        .w(px(ICON_SIZE))
+                        .h(px(ICON_SIZE))
+                        .text_color(rgb(icon_color)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(CAPSULE_FONT))
+                        .text_color(rgb(capsule_text))
+                        .whitespace_nowrap()
+                        .child(v.title.clone()),
+                );
 
-        // 胶囊本体分区：内部背景随悬停变化，文字 / 图标颜色恒定。
-        let capsule_region = div()
-            .id(SharedString::from(format!(
-                "todo-item-capsule-body-{}",
-                self.item_id
-            )))
-            .flex_none()
-            .h_full()
-            .w(px((capsule_w - BORDER_W).max(1.0)))
-            // 子元素背景会覆盖外层圆角描边的内侧区域（GPUI 内容遮罩仅按矩形裁剪），
-            // 因此内层按钮必须跟随外层绘制同半径的内侧圆角，避免露出矩形直角。
-            .when(!side_left, |d| d.rounded_l(px(ITEM_RADIUS - BORDER_W)))
-            .when(side_left, |d| d.rounded_r(px(ITEM_RADIUS - BORDER_W)))
-            .pl(px(pl))
-            .pr(px(pr))
-            .bg(rgb(capsule_bg))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(px(ICON_GAP))
-            // 左贴边时镜像排布：文字靠近关闭区，图标位于远离屏幕边缘的外侧（与右贴边一致）。
-            .when(side_left, |d| d.flex_row_reverse())
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_item_left_down))
-            .child(
-                svg()
-                    .data(icon_svg(kind))
-                    .flex_none()
-                    .w(px(ICON_SIZE))
-                    .h(px(ICON_SIZE))
-                    .text_color(rgb(icon_color)),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(CAPSULE_FONT))
-                    .text_color(rgb(capsule_text))
-                    .whitespace_nowrap()
-                    .child(title),
-            );
+            let close_region = div()
+                .id(SharedString::from(format!("todo-item-close-{}", id)))
+                .flex_none()
+                .h_full()
+                .w(px(reveal_w))
+                .bg(rgb(close_bg))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _window: &mut Window,
+                          cx: &mut Context<Self>| {
+                        this.hide_item(id, cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(close_text))
+                        .child("✕"),
+                );
 
-        // 关闭按钮分区：紧贴屏幕边缘，宽度随悬停从 0 增长到 CLOSE_BTN_W；
-        // 内部背景随悬停变化，无独立描边（由外层统一的上 / 下边框贯穿）。
-        let close_region = div()
-            .id(SharedString::from(format!("todo-item-close-{}", self.item_id)))
-            .flex_none()
-            .h_full()
-            .w(px(reveal_w))
-            .bg(rgb(close_bg))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.hide_item(cx)))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(close_text))
-                    .child("✕"),
-            );
-
-        // 整体容器：贴边端固定于屏幕边缘，随关闭区展开向屏幕内侧增长；内侧半圆、贴边侧直角；
-        // 仅上方 / 下方 / 内侧描边（贴边侧无边框）。
-        // 展开 / 折叠期间纵向位置始终固定，仅整体透明度按进度渐显 / 渐隐。
-        div()
-            .id(SharedString::from(format!(
-                "todo-item-capsule-{}",
-                self.item_id
-            )))
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .when(!side_left, |d| {
-                d.right_0()
-                    .rounded_l(px(ITEM_RADIUS))
-                    .border_l_1()
-            })
-            .when(side_left, |d| {
-                d.left_0()
-                    .rounded_r(px(ITEM_RADIUS))
-                    .border_r_1()
-            })
-            .w(px(capsule_w + reveal_w))
-            .border_t_1()
-            .border_b_1()
-            .border_color(rgb(border_color))
-            // 外层底色与胶囊本体一致，避免圆角描边内缘出现异色描边缝。
-            .bg(rgb(capsule_bg))
-            .opacity(opacity)
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            // 左贴边时镜像排布：关闭区贴屏幕左缘，胶囊本体位于内侧圆角端。
-            .when(side_left, |d| d.flex_row_reverse())
-            .child(capsule_region)
-            .child(close_region)
-            .into_any_element()
+            let container = div()
+                .id(SharedString::from(format!("todo-item-capsule-{}", id)))
+                .absolute()
+                .top(px(v.rel_y))
+                .h(px(ITEM_H))
+                .when(!side_left, |d| {
+                    d.right_0()
+                        .rounded_l(px(ITEM_RADIUS))
+                        .border_l_1()
+                })
+                .when(side_left, |d| {
+                    d.left_0().rounded_r(px(ITEM_RADIUS)).border_r_1()
+                })
+                .w(px(v.capsule_w + reveal_w))
+                .border_t_1()
+                .border_b_1()
+                .border_color(rgb(border_color))
+                .bg(rgb(capsule_bg))
+                .opacity(v.opacity)
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .when(side_left, |d| d.flex_row_reverse())
+                .child(capsule_region)
+                .child(close_region);
+            root = root.child(container);
+        }
+        root.into_any_element()
     }
 }
 
@@ -3172,7 +3239,6 @@ mod tests {
             reveal_started: Instant::now(),
             hidden_fullscreen: false,
             main_hwnd: 0,
-            item_hwnd: HashMap::new(),
         }
     }
 

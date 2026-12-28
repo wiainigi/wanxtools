@@ -20,9 +20,9 @@ use wanx_shot::{ShotService, ShotSettings};
 use wanx_stats::{StatsService, StatsSettings, StatsSnapshot};
 use wanx_todo::view::{EDITOR_MIN_H, EDITOR_MIN_W, ITEM_H, MENU_H, MENU_W};
 use wanx_todo::{
-    PressTarget, TodoCapsuleView, TodoEditorView, TodoItemCapsuleView, TodoPopupView,
-    TodoSettings, TodoShared, WindowDragKind, capsule_bounds_logical, clamp_main_y,
-    editor_anim_bounds, editor_target_rect_for, item_bounds_logical,
+    PressTarget, TodoCapsuleView, TodoEditorView, TodoItemsView, TodoPopupView, TodoSettings,
+    TodoShared, WindowDragKind, capsule_bounds_logical, clamp_main_y, editor_anim_bounds,
+    editor_target_rect_for,
 };
 use wanx_ui::{Palette, win32};
 
@@ -70,10 +70,9 @@ pub struct HostWindows {
     todo_editor_hwnds: Arc<Mutex<HashMap<u64, isize>>>,
     /// 正在异步创建中的编辑窗口对象 id（避免重复创建）。
     todo_editor_pending: Arc<Mutex<HashSet<u64>>>,
-    /// 每个待办 / 记事对象各自独立的贴边小胶囊窗口。
-    todo_item_views: Arc<Mutex<HashMap<u64, WindowHandle<TodoItemCapsuleView>>>>,
-    /// 正在异步创建中的小胶囊窗口对象 id（避免重复创建）。
-    todo_item_pending: Arc<Mutex<HashSet<u64>>>,
+    /// 全部待办 / 记事小胶囊共用的单个透明覆盖层窗口（统一绘制与命中测试）。
+    todo_items_view: Arc<Mutex<Option<WindowHandle<TodoItemsView>>>>,
+    todo_items_hwnd: Arc<Mutex<Option<isize>>>,
 }
 
 impl HostWindows {
@@ -125,7 +124,7 @@ impl HostWindows {
         self.todo_shared.lock().ok().and_then(|g| g.clone())
     }
 
-    /// 待办记事当前存活的 GPUI 窗口统计：(主胶囊, 管理菜单, 对象小胶囊数, 编辑窗口数)。
+    /// 待办记事当前存活的 GPUI 窗口统计：(主胶囊, 管理菜单, 小胶囊覆盖层窗口数, 编辑窗口数)。
     pub(crate) fn todo_view_counts(&self) -> (bool, bool, usize, usize) {
         let capsule = self
             .todo_capsule_view
@@ -140,10 +139,10 @@ impl HostWindows {
             .map(|g| g.is_some())
             .unwrap_or(false);
         let items = self
-            .todo_item_views
+            .todo_items_view
             .lock()
             .ok()
-            .map(|m| m.len())
+            .map(|g| usize::from(g.is_some()))
             .unwrap_or(0);
         let editors = self
             .todo_editor_views
@@ -160,6 +159,10 @@ impl HostWindows {
 
     fn todo_popup_hwnd(&self) -> Option<isize> {
         self.todo_popup_hwnd.lock().ok().and_then(|g| *g)
+    }
+
+    fn todo_items_hwnd(&self) -> Option<isize> {
+        self.todo_items_hwnd.lock().ok().and_then(|g| *g)
     }
 
     fn todo_editor_hwnd_for(&self, id: u64) -> Option<isize> {
@@ -1045,138 +1048,25 @@ pub fn mount_todo(windows: &HostWindows, cx: &mut App, settings: TodoSettings, p
         },
     );
 
-    let win_init = windows.clone();
-    cx.spawn(async move |cx| {
-        let capsule_handle = capsule_open.await.ok();
-        let popup_handle = popup_open.await.ok();
-        let _ = cx.update(|cx| {
-            // 窗口创建期间工具可能已被卸载：直接销毁窗口，不登记句柄。
-            if win_init.todo_shared().is_none() {
-                if let Some(handle) = capsule_handle {
-                    let _ = handle.update(cx, |_, window, _cx| window.remove_window());
-                }
-                if let Some(handle) = popup_handle {
-                    let _ = handle.update(cx, |_, window, _cx| window.remove_window());
-                }
-                return;
-            }
-            if let Ok(mut g) = win_init.todo_capsule_view.lock() {
-                *g = capsule_handle;
-            }
-            if let Ok(mut g) = win_init.todo_popup_view.lock() {
-                *g = popup_handle;
-            }
-            if let Ok(guard) = win_init.todo_capsule_view.lock() {
-                if let Some(handle) = guard.as_ref() {
-                    let _ = handle.update(cx, |view, window, cx| view.on_ready(window, cx));
-                }
-            }
-            // 弹出菜单创建后立即按实际菜单尺寸定位 / 缩放（即便处于隐藏状态）：
-            // 否则隐藏窗口会一直保留系统默认大尺寸的交换链与深度缓冲。
-            if let Ok(guard) = win_init.todo_popup_view.lock() {
-                if let Some(handle) = guard.as_ref() {
-                    let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
-                }
-            }
-            // 为已有待办 / 记事对象各创建一个独立小胶囊窗口（初始隐藏）。
-            sync_todo_item_windows(&win_init, cx);
-        });
-    })
-    .detach();
-}
-
-/// 同步待办 / 记事小胶囊的独立窗口：移除已删除对象的窗口、刷新现有窗口、为新增对象创建窗口。
-///
-/// 每个小胶囊是独立覆盖窗口，宽高只贴合自身；位置与显隐由视图按主胶囊当前状态计算，
-/// 因此主胶囊伸缩、移动贴边或标题变化时都会跟随。
-fn sync_todo_item_windows(windows: &HostWindows, cx: &mut App) {
-    let Some(shared) = windows.todo_shared() else {
-        return;
+    // 3. 全部小胶囊共用的透明覆盖层窗口：初始隐藏并保持紧凑尺寸，展开时才按槽位扩展。
+    let win_items = windows.clone();
+    let shared_items = shared.clone();
+    let items_side_left = shared
+        .lock()
+        .map(|g| g.settings.dock_side == wanx_todo::DockSide::Left)
+        .unwrap_or(false);
+    let items_init_w = ITEM_H + 22.0;
+    let items_init_x = if items_side_left {
+        cap_x
+    } else {
+        cap_x + cap_w - items_init_w
     };
-    let ids: Vec<u64> = match shared.lock() {
-        Ok(g) => g.data.items.iter().map(|it| it.id).collect(),
-        Err(_) => return,
-    };
-
-    // 1. 移除已删除对象对应的窗口。
-    let stale: Vec<WindowHandle<TodoItemCapsuleView>> = {
-        let Ok(mut map) = windows.todo_item_views.lock() else {
-            return;
-        };
-        let stale_ids: Vec<u64> = map
-            .keys()
-            .copied()
-            .filter(|id| !ids.contains(id))
-            .collect();
-        if !stale_ids.is_empty() {
-            if let Ok(mut guard) = shared.lock() {
-                for id in &stale_ids {
-                    guard.item_hwnd.remove(id);
-                    guard.item_anim_y.remove(id);
-                }
-            }
-        }
-        stale_ids
-            .into_iter()
-            .filter_map(|id| map.remove(&id))
-            .collect()
-    };
-    for handle in stale {
-        let _ = handle.update(cx, |_, window, _cx| window.remove_window());
-    }
-
-    // 2. 刷新现有窗口（重新测量宽度、跟随主胶囊定位、同步显隐）。
-    let existing: Vec<WindowHandle<TodoItemCapsuleView>> = match windows.todo_item_views.lock() {
-        Ok(map) => map.values().copied().collect(),
-        Err(_) => Vec::new(),
-    };
-    for handle in existing {
-        let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
-    }
-
-    // 3. 为新增对象创建独立小胶囊窗口（初始隐藏）。
-    for id in ids {
-        let exists = windows
-            .todo_item_views
-            .lock()
-            .map(|m| m.contains_key(&id))
-            .unwrap_or(false);
-        let pending = windows
-            .todo_item_pending
-            .lock()
-            .map(|s| s.contains(&id))
-            .unwrap_or(false);
-        if !exists && !pending {
-            if let Ok(mut set) = windows.todo_item_pending.lock() {
-                set.insert(id);
-            }
-            spawn_todo_item_window(windows, cx, id);
-        }
-    }
-}
-
-/// 为单个待办 / 记事对象创建独立的贴边小胶囊窗口（置顶、不激活、无边框无阴影、不占任务栏）。
-fn spawn_todo_item_window(windows: &HostWindows, cx: &mut App, id: u64) {
-    let Some(shared) = windows.todo_shared() else {
-        if let Ok(mut set) = windows.todo_item_pending.lock() {
-            set.remove(&id);
-        }
-        return;
-    };
-    let (x, y, w0, h0) = match shared.lock() {
-        Ok(guard) => {
-            let w = guard.item_width(id).max(ITEM_H);
-            item_bounds_logical(&guard, id, w).unwrap_or((0.0, 0.0, w, ITEM_H))
-        }
-        Err(_) => (0.0, 0.0, 80.0, ITEM_H),
-    };
-    let win_ret = windows.clone();
-    let shared_item = shared.clone();
-    let open = cx.open_window(
+    let items_init_y = cap_y + cap_h + 15.0;
+    let items_open = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: gpui::point(px(x), px(y)),
-                size: gpui::size(px(w0), px(h0)),
+                origin: gpui::point(px(items_init_x), px(items_init_y)),
+                size: gpui::size(px(items_init_w), px(ITEM_H)),
             })),
             kind: WindowKind::PopUp,
             titlebar: None,
@@ -1197,39 +1087,74 @@ fn spawn_todo_item_window(windows: &HostWindows, cx: &mut App, id: u64) {
                 win32::make_borderless_popup(hwnd);
                 win32::apply_flat_overlay(hwnd);
                 win32::set_overlay_tool_window(hwnd, true);
+                if let Ok(mut g) = win_items.todo_items_hwnd.lock() {
+                    *g = Some(hwnd as isize);
+                }
             }
             let hwnd_isize = hwnd as isize;
-            cx.new(|cx| TodoItemCapsuleView::new(shared_item.clone(), hwnd_isize, id, cx))
+            cx.new(|cx| TodoItemsView::new(shared_items.clone(), hwnd_isize, cx))
         },
     );
+
+    let win_init = windows.clone();
     cx.spawn(async move |cx| {
-        let handle = open.await.ok();
+        let capsule_handle = capsule_open.await.ok();
+        let popup_handle = popup_open.await.ok();
+        let items_handle = items_open.await.ok();
         let _ = cx.update(|cx| {
-            if let Ok(mut set) = win_ret.todo_item_pending.lock() {
-                set.remove(&id);
-            }
-            let Some(handle) = handle else {
+            // 窗口创建期间工具可能已被卸载：直接销毁窗口，不登记句柄。
+            if win_init.todo_shared().is_none() {
+                if let Some(handle) = capsule_handle {
+                    let _ = handle.update(cx, |_, window, _cx| window.remove_window());
+                }
+                if let Some(handle) = popup_handle {
+                    let _ = handle.update(cx, |_, window, _cx| window.remove_window());
+                }
+                if let Some(handle) = items_handle {
+                    let _ = handle.update(cx, |_, window, _cx| window.remove_window());
+                }
+                if let Ok(mut g) = win_init.todo_items_hwnd.lock() {
+                    *g = None;
+                }
                 return;
-            };
-            // 窗口创建期间工具可能已被卸载或对象已被删除：直接销毁，不登记句柄。
-            let still_needed = win_ret
-                .todo_shared()
-                .and_then(|s| s.lock().ok().map(|g| g.data.item(id).is_some()))
-                .unwrap_or(false);
-            if !still_needed {
-                let _ = handle.update(cx, |_, window, _cx| window.remove_window());
-                return;
             }
-            if let Ok(mut map) = win_ret.todo_item_views.lock() {
-                map.insert(id, handle);
+            if let Ok(mut g) = win_init.todo_capsule_view.lock() {
+                *g = capsule_handle;
             }
-            let _ = handle.update(cx, |view, window, cx| view.on_ready(window, cx));
+            if let Ok(mut g) = win_init.todo_popup_view.lock() {
+                *g = popup_handle;
+            }
+            if let Ok(mut g) = win_init.todo_items_view.lock() {
+                *g = items_handle;
+            }
+            if let Ok(guard) = win_init.todo_capsule_view.lock() {
+                if let Some(handle) = guard.as_ref() {
+                    let _ = handle.update(cx, |view, window, cx| view.on_ready(window, cx));
+                }
+            }
+            // 弹出菜单创建后立即按实际菜单尺寸定位 / 缩放（即便处于隐藏状态）：
+            // 否则隐藏窗口会一直保留系统默认大尺寸的交换链与深度缓冲。
+            if let Ok(guard) = win_init.todo_popup_view.lock() {
+                if let Some(handle) = guard.as_ref() {
+                    let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
+                }
+            }
+            // 覆盖层窗口创建后按当前状态同步（默认收起时隐藏并保持紧凑尺寸）。
+            sync_todo_items_overlay(&win_init, cx);
         });
     })
     .detach();
 }
 
-/// 卸载待办记事：关闭菜单与编辑窗口、移除三个覆盖窗口并清空共享状态。
+/// 同步全部待办 / 记事小胶囊共用的覆盖层窗口（按当前数据与展开状态重新定位、更新命中区域并重绘）。
+fn sync_todo_items_overlay(windows: &HostWindows, cx: &mut App) {
+    let handle = windows.todo_items_view.lock().ok().and_then(|g| *g);
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
+    }
+}
+
+/// 卸载待办记事：关闭菜单与编辑窗口、移除覆盖窗口并清空共享状态。
 pub fn unmount_todo(windows: &HostWindows, cx: &mut App) {
     close_todo_popup(windows);
     force_close_all_todo_editors(windows);
@@ -1251,6 +1176,16 @@ pub fn unmount_todo(windows: &HostWindows, cx: &mut App) {
         let _ = handle.update(cx, |_, window, _cx| {
             window.remove_window();
         });
+    }
+    // 移除全部小胶囊共用的覆盖层窗口。
+    let items = windows.todo_items_view.lock().ok().and_then(|mut g| g.take());
+    if let Some(handle) = items {
+        let _ = handle.update(cx, |_, window, _cx| {
+            window.remove_window();
+        });
+    }
+    if let Ok(mut g) = windows.todo_items_hwnd.lock() {
+        *g = None;
     }
     // 移除全部对象编辑窗口。
     let editors: Vec<WindowHandle<TodoEditorView>> = windows
@@ -1279,19 +1214,6 @@ pub fn unmount_todo(windows: &HostWindows, cx: &mut App) {
     if let Ok(mut g) = windows.todo_shared.lock() {
         *g = None;
     }
-    // 移除全部待办 / 记事小胶囊独立窗口并清空创建中标记。
-    let items: Vec<WindowHandle<TodoItemCapsuleView>> = windows
-        .todo_item_views
-        .lock()
-        .ok()
-        .map(|mut map| map.drain().map(|(_, handle)| handle).collect())
-        .unwrap_or_default();
-    for handle in items {
-        let _ = handle.update(cx, |_, window, _cx| window.remove_window());
-    }
-    if let Ok(mut set) = windows.todo_item_pending.lock() {
-        set.clear();
-    }
     wanx_todo::clear_commands();
 }
 
@@ -1315,32 +1237,9 @@ fn apply_todo_geometry(windows: &HostWindows, shared: &Arc<Mutex<TodoShared>>, c
         let Ok(guard) = shared.lock() else {
             return;
         };
-        let animating = wanx_todo::anim_active();
         let (x, y, w, h) = capsule_bounds_logical(&guard);
         if let Some(hwnd) = windows.todo_capsule_hwnd() {
             win32::position_overlay_window(hwnd as *mut core::ffi::c_void, x, y, w, h);
-        }
-        if guard.shows_items() && !guard.hidden_fullscreen {
-            for (&id, &hwnd) in &guard.item_hwnd {
-                if hwnd == 0 {
-                    continue;
-                }
-                let width = guard.item_width(id);
-                let ptr = hwnd as *mut core::ffi::c_void;
-                match item_bounds_logical(&guard, id, width) {
-                    Some((ix, iy, iw, ih)) => {
-                        if win32::position_overlay_window(ptr, ix, iy, iw, ih) || animating {
-                            win32::request_repaint_async(ptr);
-                        }
-                    }
-                    // 尚未开始渐显或已完全渐隐的子胶囊：隐藏窗口。
-                    None => {
-                        if win32::is_visible(ptr) {
-                            win32::hide(ptr);
-                        }
-                    }
-                }
-            }
         }
         // 全部对象编辑窗口：动画期间按左上角原点缩放，拖动 / 缩放期间按各自最新矩形定位；
         // 几何变化的窗口同步通知其视图按新客户区重新布局重绘。
@@ -1365,6 +1264,8 @@ fn apply_todo_geometry(windows: &HostWindows, shared: &Arc<Mutex<TodoShared>>, c
     if !editor_dirty.is_empty() {
         notify_todo_editor_views(windows, cx, &editor_dirty);
     }
+    // 小胶囊覆盖层窗口：跟随主胶囊 / 排序动画移动、更新命中区域与重绘。
+    sync_todo_items_overlay(windows, cx);
 }
 
 /// 通知指定编辑窗口视图按当前窗口尺寸重新布局并重绘。
@@ -1390,35 +1291,6 @@ fn notify_todo_editor_views(windows: &HostWindows, cx: &mut App, ids: &[u64]) {
 const TODO_DRAG_THRESHOLD: f32 = 4.0;
 /// 弹出窗口拖动 / 缩放越过该位移（逻辑像素）后才真正移动，避免误触。
 const WINDOW_DRAG_THRESHOLD: f32 = 3.0;
-
-/// 同步全部子胶囊视图（展开 / 折叠队列动画逐帧调用）：按最新展开进度更新窗口显隐与位置。
-fn sync_todo_item_views_now(windows: &HostWindows, cx: &mut App) {
-    let handles: Vec<WindowHandle<TodoItemCapsuleView>> = windows
-        .todo_item_views
-        .lock()
-        .map(|map| map.values().copied().collect())
-        .unwrap_or_default();
-    for handle in handles {
-        let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
-    }
-}
-
-/// 通知指定子胶囊视图重新渲染（悬停展开 / 折叠关闭按钮动画逐帧刷新窗口内滑动）。
-fn notify_todo_item_views(windows: &HostWindows, cx: &mut App, ids: &[u64]) {
-    if ids.is_empty() {
-        return;
-    }
-    for &id in ids {
-        let handle = windows
-            .todo_item_views
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&id).copied());
-        if let Some(handle) = handle {
-            let _ = handle.update(cx, |view, window, cx| view.on_anim_frame(window, cx));
-        }
-    }
-}
 
 /// 交互帧：处理胶囊按压 / 拖动（主胶囊上下拖动、子胶囊上下拖动排序）、
 /// 弹出窗口拖动 / 缩放（右键菜单、编辑窗口）与全部动画（展开 / 折叠渐显、
@@ -1625,25 +1497,14 @@ pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
         && wanx_todo::press_info().is_none()
         && !wanx_todo::window_drag_active()
     {
-        let (still, expand_ids, finished_editors, reveal_moved) = shared
+        let (still, finished_editors) = shared
             .lock()
             .map(|mut g| {
-                let ids = g.expand_active_ids();
-                let before = g.reveal;
                 let still = g.step_animations();
                 let finished = g.take_finished_editors();
-                (still, ids, finished, g.reveal != before)
+                (still, finished)
             })
-            .unwrap_or((false, Vec::new(), Vec::new(), false));
-        if !expand_ids.is_empty() {
-            // 悬停展开 / 折叠关闭按钮动画：逐帧刷新对应子胶囊窗口内滑动位置。
-            notify_todo_item_views(windows, cx, &expand_ids);
-        }
-        if reveal_moved {
-            // 展开 / 折叠渐显动画逐帧同步各子胶囊视图：按最新渐显进度刷新透明度，
-            // 尚未开始渐显或已完全渐隐的窗口保持隐藏，各条目纵向位置始终固定。
-            sync_todo_item_views_now(windows, cx);
-        }
+            .unwrap_or((false, Vec::new()));
         if !finished_editors.is_empty() {
             // 折叠动画完成的编辑窗口：销毁窗口并释放视图 / 输入控件 / 渲染资源，
             // 避免保留隐藏窗口长期占用内存；再次打开时按需重新创建。
@@ -1791,17 +1652,13 @@ pub fn notify_todo_hover_views(windows: &HostWindows, cx: &mut App) {
             let _ = handle.update(cx, |_view, _window, cx| cx.notify());
         }
     }
-    let handles: Vec<WindowHandle<TodoItemCapsuleView>> = windows
-        .todo_item_views
-        .lock()
-        .map(|map| map.values().copied().collect())
-        .unwrap_or_default();
-    for handle in handles {
-        let _ = handle.update(cx, |_view, _window, cx| cx.notify());
+    let handle = windows.todo_items_view.lock().ok().and_then(|g| *g);
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |view, window, cx| view.on_anim_frame(window, cx));
     }
 }
 
-/// 数据或显示状态变化后刷新胶囊（含重新定位）、全部小胶囊独立窗口、菜单与编辑窗口。
+/// 数据或显示状态变化后刷新胶囊（含重新定位）、小胶囊覆盖层窗口、菜单与编辑窗口。
 pub fn refresh_todo(windows: &HostWindows, cx: &mut App) {
     // 空闲刷新（无拖动 / 排序动画）时清理可能残留的动画位置，确保数据增删改后按槽位重新定位。
     if !wanx_todo::gesture_active() && !wanx_todo::anim_active() {
@@ -1816,8 +1673,8 @@ pub fn refresh_todo(windows: &HostWindows, cx: &mut App) {
             let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
         }
     }
-    // 小胶囊窗口跟随主胶囊（宽度、贴边侧、展开状态、标题均可能变化）。
-    sync_todo_item_windows(windows, cx);
+    // 小胶囊覆盖层窗口跟随主胶囊（宽度、贴边侧、展开状态、标题均可能变化）。
+    sync_todo_items_overlay(windows, cx);
     if let Ok(guard) = windows.todo_popup_view.lock() {
         if let Some(handle) = guard.as_ref() {
             let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
@@ -1914,11 +1771,7 @@ pub fn apply_todo_fullscreen(windows: &HostWindows, _cx: &mut App) {
         if let Some(hwnd) = windows.todo_capsule_hwnd() {
             win32::hide(hwnd as *mut core::ffi::c_void);
         }
-        let hwnds: Vec<isize> = shared
-            .lock()
-            .map(|g| g.item_hwnd.values().copied().collect())
-            .unwrap_or_default();
-        for hwnd in hwnds {
+        if let Some(hwnd) = windows.todo_items_hwnd() {
             if hwnd != 0 {
                 win32::hide(hwnd as *mut core::ffi::c_void);
             }
@@ -2229,11 +2082,7 @@ pub fn poll_todo_editor_blur(windows: &HostWindows, cx: &mut App) {
     if windows.todo_capsule_hwnd() == Some(fg) {
         return;
     }
-    if shared
-        .lock()
-        .map(|g| g.item_hwnd.values().any(|&h| h == fg))
-        .unwrap_or(false)
-    {
+    if windows.todo_items_hwnd() == Some(fg) {
         return;
     }
     for id in open_unpinned {

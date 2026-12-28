@@ -20,9 +20,9 @@ mod imp {
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateRectRgn,
-        DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, InvalidateRect,
-        SetWindowRgn,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CombineRgn,
+        CreateRectRgn, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW,
+        InvalidateRect, SetWindowRgn, RGN_OR,
         MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
         MonitorFromWindow, ReleaseDC, UpdateWindow,
     };
@@ -424,6 +424,37 @@ mod imp {
                 None => {
                     SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
                 }
+            }
+        }
+    }
+
+    /// 叠加层窗口（`set_window_regions` 支持多个不重叠矩形，未覆盖的透明间隙点击穿透）。
+    pub fn set_window_regions(hwnd: HWND, rects: &[(i32, i32, i32, i32)]) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if rects.is_empty() {
+                SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                return;
+            }
+            let total = CreateRectRgn(0, 0, 0, 0);
+            if total.is_null() {
+                return;
+            }
+            for &(l, t, r, b) in rects {
+                if r <= l || b <= t {
+                    continue;
+                }
+                let part = CreateRectRgn(l, t, r, b);
+                if part.is_null() {
+                    continue;
+                }
+                CombineRgn(total, total, part, RGN_OR);
+                DeleteObject(part);
+            }
+            if SetWindowRgn(hwnd, total, 1) == 0 {
+                DeleteObject(total);
             }
         }
     }
@@ -1834,7 +1865,8 @@ pub use imp::{
     pick_folder, place_hidden, place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
     set_overlay_tool_window, set_window_icon,
-    set_window_opacity, set_window_region, show_centered, show_overlay_no_activate, show_ready,
+    set_window_opacity, set_window_region, set_window_regions, show_centered,
+    show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
     window_rect_logical,
 };
@@ -1911,6 +1943,7 @@ mod stub {
         false
     }
     pub fn set_window_region(_hwnd: *mut core::ffi::c_void, _rect: Option<(i32, i32, i32, i32)>) {}
+    pub fn set_window_regions(_hwnd: *mut core::ffi::c_void, _rects: &[(i32, i32, i32, i32)]) {}
     pub fn set_overlay_tool_window(_hwnd: *mut core::ffi::c_void, _no_activate: bool) {}
     pub fn show_overlay_no_activate(_hwnd: *mut core::ffi::c_void) {}
     pub fn foreground_is(_hwnd: *mut core::ffi::c_void) -> bool {
@@ -1970,7 +2003,8 @@ pub use stub::{
     pick_folder, place_hidden, place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
     set_overlay_tool_window, set_window_icon,
-    set_window_opacity, set_window_region, show_centered, show_overlay_no_activate, show_ready,
+    set_window_opacity, set_window_region, set_window_regions, show_centered,
+    show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
     window_rect_logical,
 };

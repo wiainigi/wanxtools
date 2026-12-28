@@ -20,9 +20,9 @@ pub use interaction::{
 pub use settings::{DockSide, TodoSettings};
 pub use store::{TodoData, TodoEntry, TodoItem, TodoKind, data_root, state_file};
 pub use view::{
-    EditorWindow, TodoCapsuleView, TodoEditorView, TodoItemCapsuleView, TodoPopupView, TodoShared,
+    EditorWindow, TodoCapsuleView, TodoEditorView, TodoItemsView, TodoPopupView, TodoShared,
     capsule_bounds_logical, clamp_main_y, editor_anim_bounds, editor_target_rect_for,
-    item_bounds_logical, item_painted_bounds_logical,
+    item_bounds_logical, item_painted_bounds_logical, items_overlay_bounds_logical,
 };
 
 use std::collections::VecDeque;
