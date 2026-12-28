@@ -12,6 +12,10 @@ pub const CONTINUOUS_DEFAULT_MINUTES: u32 = 3;
 pub const EYE_MIN_MINUTES: u32 = 5;
 pub const EYE_MAX_MINUTES: u32 = 180;
 pub const EYE_DEFAULT_MINUTES: u32 = 20;
+/// 三类提醒的默认提示文案（用户可在设置中自定义）。
+pub const DEFAULT_SEDENTARY_MESSAGE: &str = "起身活动一下，给身体松松绑吧～";
+pub const DEFAULT_CONTINUOUS_MESSAGE: &str = "已经忙碌一阵子啦，休息片刻再继续吧～";
+pub const DEFAULT_EYE_MESSAGE: &str = "看看远处，眨眨眼，让眼睛歇一歇～";
 
 /// 连续使用判定的空闲中断阈值（秒）：无输入超过该时长视为一次休息。
 pub const CONTINUOUS_IDLE_RESET_SECS: u64 = 120;
@@ -31,6 +35,15 @@ fn default_continuous() -> u32 {
 }
 fn default_eye() -> u32 {
     EYE_DEFAULT_MINUTES
+}
+fn default_sedentary_message() -> String {
+    DEFAULT_SEDENTARY_MESSAGE.to_string()
+}
+fn default_continuous_message() -> String {
+    DEFAULT_CONTINUOUS_MESSAGE.to_string()
+}
+fn default_eye_message() -> String {
+    DEFAULT_EYE_MESSAGE.to_string()
 }
 fn default_theme_dark() -> bool {
     true
@@ -53,6 +66,15 @@ pub struct HealthSettings {
     pub eye_enabled: bool,
     #[serde(default = "default_eye")]
     pub eye_minutes: u32,
+    /// 久坐提醒自定义提示内容（留空回退默认文案）。
+    #[serde(default = "default_sedentary_message")]
+    pub sedentary_message: String,
+    /// 连续使用提醒自定义提示内容（留空回退默认文案）。
+    #[serde(default = "default_continuous_message")]
+    pub continuous_message: String,
+    /// 护眼提醒自定义提示内容（留空回退默认文案）。
+    #[serde(default = "default_eye_message")]
+    pub eye_message: String,
     /// 全屏程序运行期间不弹出提醒（默认开启）。
     #[serde(default = "default_true")]
     pub suppress_in_fullscreen: bool,
@@ -73,6 +95,9 @@ impl Default for HealthSettings {
             continuous_minutes: CONTINUOUS_DEFAULT_MINUTES,
             eye_enabled: true,
             eye_minutes: EYE_DEFAULT_MINUTES,
+            sedentary_message: default_sedentary_message(),
+            continuous_message: default_continuous_message(),
+            eye_message: default_eye_message(),
             suppress_in_fullscreen: true,
             theme_dark: default_theme_dark(),
             theme_accent: default_theme_accent(),

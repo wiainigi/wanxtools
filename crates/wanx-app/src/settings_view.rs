@@ -3,8 +3,9 @@
 
 use crate::host::{
     HostEvent, HostWindows, hide_settings, mount_clipboard, mount_health, mount_keymap,
-    mount_launcher, mount_mouse, mount_shot, mount_stats, unmount_clipboard, unmount_health,
-    unmount_keymap, unmount_launcher, unmount_mouse, unmount_shot, unmount_stats,
+    mount_launcher, mount_mouse, mount_shot, mount_stats, mount_todo, unmount_clipboard,
+    unmount_health, unmount_keymap, unmount_launcher, unmount_mouse, unmount_shot, unmount_stats,
+    unmount_todo,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners,
@@ -465,6 +466,10 @@ pub struct SettingsView {
     capture_tool_id: String,
     max_results_input: Entity<TextInput>,
     placeholder_input: Entity<TextInput>,
+    /// 健康工作：三类提醒的自定义提示内容输入框。
+    health_sedentary_msg: Entity<TextInput>,
+    health_continuous_msg: Entity<TextInput>,
+    health_eye_msg: Entity<TextInput>,
     cache_dir_input: Entity<TextInput>,
     cache_migrating: bool,
     cache_notice: Option<String>,
@@ -550,6 +555,24 @@ impl SettingsView {
             let capture_focus = cx.focus_handle();
             let max_results_input = cx.new(|cx| TextInput::new(cx, &ls.max_results.to_string()));
             let placeholder_input = cx.new(|cx| TextInput::new(cx, &ls.placeholder));
+            let hs_init = health_settings(&config);
+            let health_sedentary_msg = cx.new(|cx| {
+                TextInput::new_with_text(
+                    cx,
+                    &hs_init.sedentary_message,
+                    wanx_health::DEFAULT_SEDENTARY_MESSAGE,
+                )
+            });
+            let health_continuous_msg = cx.new(|cx| {
+                TextInput::new_with_text(
+                    cx,
+                    &hs_init.continuous_message,
+                    wanx_health::DEFAULT_CONTINUOUS_MESSAGE,
+                )
+            });
+            let health_eye_msg = cx.new(|cx| {
+                TextInput::new_with_text(cx, &hs_init.eye_message, wanx_health::DEFAULT_EYE_MESSAGE)
+            });
             let cache_dir_input =
                 cx.new(|cx| TextInput::new(cx, "自定义缓存根目录路径（留空使用默认位置）"));
             let cmd_name = cx.new(|cx| TextInput::new(cx, "命令名称"));
@@ -584,6 +607,30 @@ impl SettingsView {
                     this.commit_launcher_settings(ls, cx);
                 }
             }));
+            subs.push(cx.observe(&health_sedentary_msg, |this, input, cx| {
+                let text = input.read(cx).text();
+                let mut hs = health_settings(&this.config);
+                if hs.sedentary_message != text {
+                    hs.sedentary_message = text;
+                    this.commit_health(hs, cx);
+                }
+            }));
+            subs.push(cx.observe(&health_continuous_msg, |this, input, cx| {
+                let text = input.read(cx).text();
+                let mut hs = health_settings(&this.config);
+                if hs.continuous_message != text {
+                    hs.continuous_message = text;
+                    this.commit_health(hs, cx);
+                }
+            }));
+            subs.push(cx.observe(&health_eye_msg, |this, input, cx| {
+                let text = input.read(cx).text();
+                let mut hs = health_settings(&this.config);
+                if hs.eye_message != text {
+                    hs.eye_message = text;
+                    this.commit_health(hs, cx);
+                }
+            }));
             subs.push(cx.observe(&start_menu_filter, |this, _input, cx| {
                 if this.start_menu_open {
                     cx.notify();
@@ -611,6 +658,9 @@ impl SettingsView {
                 capture_tool_id: wanx_launcher::TOOL_ID.to_string(),
                 max_results_input,
                 placeholder_input,
+                health_sedentary_msg,
+                health_continuous_msg,
+                health_eye_msg,
                 cache_dir_input,
                 cache_migrating: false,
                 cache_notice: None,
@@ -717,6 +767,11 @@ impl SettingsView {
         let _ = self.tx.send(HostEvent::SyncShot {
             settings: shot_settings(&self.config),
             accent: Some(self.palette.accent),
+        });
+        // 待办记事胶囊与面板配色跟随主题。
+        let _ = self.tx.send(HostEvent::SyncTodo {
+            settings: todo_settings(&self.config),
+            palette: self.palette,
         });
     }
 
@@ -1539,6 +1594,13 @@ impl SettingsView {
                 unmount_clipboard(&self.host);
             }
         }
+        if id == wanx_todo::TOOL_ID {
+            if enabled {
+                mount_todo(&self.host, cx, todo_settings(&self.config), self.palette);
+            } else {
+                unmount_todo(&self.host, cx);
+            }
+        }
         self.persist(cx);
         // 卡片在「已开启 / 未开启」分组间迁移，登记位移补位动画。
         self.schedule_tool_group_move(cx);
@@ -1889,6 +1951,38 @@ impl SettingsView {
             item.enabled = !item.enabled;
             self.commit_keymap(ks, cx);
         }
+    }
+
+    /// 提交待办记事配置：写盘并同步到已挂载的胶囊与面板。
+    fn commit_todo(&mut self, ts: wanx_todo::TodoSettings, cx: &mut Context<Self>) {
+        let mut tool = self.config.tool(wanx_todo::TOOL_ID);
+        tool.settings = ts.to_value();
+        self.config.set_tool(wanx_todo::TOOL_ID, tool);
+        self.persist(cx);
+        let _ = self.tx.send(HostEvent::SyncTodo {
+            settings: ts,
+            palette: self.palette,
+        });
+    }
+
+    /// 切换待办记事贴边位置（屏幕左侧 / 右侧）。
+    fn set_todo_dock_side(&mut self, side: wanx_todo::DockSide, cx: &mut Context<Self>) {
+        let mut ts = todo_settings(&self.config);
+        if ts.dock_side == side {
+            return;
+        }
+        ts.dock_side = side;
+        self.commit_todo(ts, cx);
+    }
+
+    /// 切换待办记事布尔开关（全屏避让）。
+    fn toggle_todo_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        let mut ts = todo_settings(&self.config);
+        match field {
+            "hide_fullscreen" => ts.hide_in_fullscreen = !ts.hide_in_fullscreen,
+            _ => return,
+        }
+        self.commit_todo(ts, cx);
     }
 
     /// 提交剪贴板配置：写盘并同步到已挂载的服务（运行时立即生效）。
@@ -3513,6 +3607,8 @@ impl SettingsView {
                 self.render_keymap(cx)
             } else if tool_id == wanx_clipboard::TOOL_ID {
                 self.render_clipboard(cx)
+            } else if tool_id == wanx_todo::TOOL_ID {
+                self.render_todo(cx)
             } else {
                 div().child("未知工具")
             }
@@ -6226,6 +6322,11 @@ impl SettingsView {
                 |this, _w, cx| this.bump_health_number("sedentary", -5, cx),
                 |this, _w, cx| this.bump_health_number("sedentary", 5, cx),
             ))
+            .child(field(
+                "提醒内容（留空使用默认文案）",
+                self.health_sedentary_msg.clone(),
+                &p,
+            ))
             .child(note("离开电脑超过 10 分钟视为一次起身活动，久坐计时自动清零重算。"));
 
         let continuous = div()
@@ -6250,6 +6351,11 @@ impl SettingsView {
                 |this, _w, cx| this.bump_health_number("continuous", -1, cx),
                 |this, _w, cx| this.bump_health_number("continuous", 1, cx),
             ))
+            .child(field(
+                "提醒内容（留空使用默认文案）",
+                self.health_continuous_msg.clone(),
+                &p,
+            ))
             .child(note("无键盘与鼠标输入超过 2 分钟视为一次休息，连续使用计时自动清零重算。"));
 
         let eye = div()
@@ -6273,6 +6379,11 @@ impl SettingsView {
                 cx,
                 |this, _w, cx| this.bump_health_number("eye", -5, cx),
                 |this, _w, cx| this.bump_health_number("eye", 5, cx),
+            ))
+            .child(field(
+                "提醒内容（留空使用默认文案）",
+                self.health_eye_msg.clone(),
+                &p,
             ))
             .child(note("按固定时间间隔提醒，到点后在屏幕右下角弹出护眼提示。"));
 
@@ -6957,6 +7068,101 @@ impl SettingsView {
     }
 
     /// 截图页隐藏快捷键项（截图翻译 / 快速贴图 / 文件贴图 / 上一个贴图）的快捷键操作条。
+    fn render_todo(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let ts = todo_settings(&self.config);
+        let note = |text: &str| {
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(p.muted))
+                .child(text.to_string())
+        };
+        let dock = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(pill(
+                        "todo-dock-left",
+                        "屏幕左侧",
+                        ts.dock_side == wanx_todo::DockSide::Left,
+                        &p,
+                        cx,
+                        |this, _w, cx| this.set_todo_dock_side(wanx_todo::DockSide::Left, cx),
+                    ))
+                    .child(pill(
+                        "todo-dock-right",
+                        "屏幕右侧",
+                        ts.dock_side == wanx_todo::DockSide::Right,
+                        &p,
+                        cx,
+                        |this, _w, cx| this.set_todo_dock_side(wanx_todo::DockSide::Right, cx),
+                    )),
+            )
+            .child(note("切换贴边位置后，胶囊、菜单与编辑窗口立即移动到对应一侧。"));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("待办记事"),
+            )
+            .child(note(
+                "单击贴边胶囊展开 / 收起小胶囊；右键胶囊打开管理菜单（失去焦点自动关闭）；点击小胶囊打开对象编辑窗口。",
+            ))
+            .child(card(
+                &p,
+                "贴边位置",
+                "选择小胶囊贴靠屏幕的左侧或右侧边缘",
+                dock,
+            ))
+            .child(card(
+                &p,
+                "全屏避让",
+                "检测到全屏程序（如游戏、全屏视频）运行时自动隐藏贴边胶囊，退出全屏后恢复显示",
+                toggle_row(
+                    "todo-hide-fullscreen",
+                    "全屏程序运行时隐藏胶囊",
+                    "默认开启；隐藏期间待办内容与数据保持不变",
+                    ts.hide_in_fullscreen,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_todo_bool("hide_fullscreen", cx),
+                ),
+            ))
+            .child(card(
+                &p,
+                "使用说明",
+                "",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(note(
+                        "· 左键点击主胶囊：展开或收起所有勾选显示的小胶囊（固定宽高、间隔 15px），再次点击收起。",
+                    ))
+                    .child(note(
+                        "· 右键点击主胶囊：打开管理菜单，可新建待办 / 记事、切换显示选框或删除（删除需二次确认）；点击列表项打开编辑窗口，底部「关闭」收起菜单。",
+                    ))
+                    .child(note(
+                        "· 每个待办是一个待办列表，每个记事是一份记事文件；点击小胶囊打开对应编辑窗口，置顶后不随失焦关闭。",
+                    ))
+                    .child(note(
+                        "· 编辑窗口可拖动标题栏移动、从右下角拖动调整大小，位置与大小按对象记住；鼠标悬停小胶囊向左展开「✕」可快速隐藏该项。",
+                    ))
+                    .child(note(
+                        "· 胶囊、菜单与编辑窗口始终置顶且不占任务栏；数据保存在运行目录 data/todo/state.json。",
+                    )),
+            ))
+    }
+
     fn shot_shortcut_bar(
         &self,
         tool_id: &'static str,
@@ -8403,6 +8609,10 @@ fn keymap_settings(config: &Config) -> wanx_keymap::KeymapSettings {
 
 fn clipboard_settings(config: &Config) -> wanx_clipboard::ClipboardSettings {
     wanx_clipboard::ClipboardSettings::from_value(&config.tool(wanx_clipboard::TOOL_ID).settings)
+}
+
+fn todo_settings(config: &Config) -> wanx_todo::TodoSettings {
+    wanx_todo::TodoSettings::from_value(&config.tool(wanx_todo::TOOL_ID).settings)
 }
 
 fn section_label(text: &str) -> Div {

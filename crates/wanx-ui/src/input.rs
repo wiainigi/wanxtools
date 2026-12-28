@@ -2,10 +2,11 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WrappedLine, actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -65,6 +66,8 @@ pub struct TextInput {
     is_selecting: bool,
     // ── 多行支持 ──
     multiline: bool,
+    /// 多行输入框是否填满父容器高度（普通文本框模式，高度随窗口大小变化）。
+    fill: bool,
     max_lines: usize,
     /// 多行输入框最小显示行数（无内容时也保持该高度）。
     min_rows: usize,
@@ -194,6 +197,22 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx)
     }
 
+    /// 键盘事件：多行输入框普通 Enter 直接换行（输入法组合中除外）。
+    fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.multiline
+            && self.marked_range.is_none()
+            && event.keystroke.key.eq_ignore_ascii_case("enter")
+        {
+            self.replace_text_in_range(None, "\n", window, cx);
+            cx.stop_propagation();
+        }
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -201,6 +220,7 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.is_selecting = true;
+        window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
 
         if event.modifiers.shift {
@@ -353,7 +373,9 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
+        // 空内容时 last_layout 为占位文案的排版结果，索引可能超出内容长度，必须钳制。
         line.closest_index_for_x(position.x - bounds.left())
+            .min(self.content.len())
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -509,16 +531,25 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sanitized;
+        let new_text = if self.multiline {
+            new_text
+        } else {
+            sanitized = new_text.replace(['\r', '\n'], "");
+            sanitized.as_str()
+        };
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        let len = self.content.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
         self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+            (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
+        self.selected_range = start + new_text.len()..start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
         window.notify_text_input_changed(&self.focus_handle);
@@ -535,21 +566,30 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sanitized;
+        let new_text = if self.multiline {
+            new_text
+        } else {
+            sanitized = new_text.replace(['\r', '\n'], "");
+            sanitized.as_str()
+        };
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        let len = self.content.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
         self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
+            (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
         if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
+            self.marked_range = Some(start..start + new_text.len());
         } else {
             self.marked_range = None;
         }
-        let insertion_start_utf16 = self.offset_to_utf16(range.start);
+        let insertion_start_utf16 = self.offset_to_utf16(start);
         let inserted_length_utf16 = new_text.encode_utf16().count();
         self.selected_range = new_selected_range_utf16
             .map(|selected| {
@@ -558,7 +598,7 @@ impl EntityInputHandler for TextInput {
                         ..insertion_start_utf16 + selected.end.min(inserted_length_utf16)),
                 )
             })
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+            .unwrap_or_else(|| start + new_text.len()..start + new_text.len());
         self.selection_reversed = false;
 
         window.notify_text_input_changed(&self.focus_handle);
@@ -755,11 +795,16 @@ impl Element for TextElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         if input.multiline {
-            let rows = input
-                .measured_rows
-                .clamp(1, input.max_lines.max(1))
-                .max(input.min_rows);
-            style.size.height = (line_height * rows as f32).into();
+            if input.fill {
+                // 普通多行文本框：填满父容器高度，高度随窗口大小变化。
+                style.size.height = relative(1.).into();
+            } else {
+                let rows = input
+                    .measured_rows
+                    .clamp(1, input.max_lines.max(1))
+                    .max(input.min_rows);
+                style.size.height = (line_height * rows as f32).into();
+            }
         } else {
             style.size.height = line_height.into();
         }
@@ -964,8 +1009,16 @@ impl Element for TextElement {
         }
         let _ = cursor_line;
 
-        let visible_rows = total_rows.min(max_lines).max(1);
-        let visible_height = line_height * visible_rows as f32;
+        let visible_rows = if input.fill {
+            ((bounds.size.height / line_height).floor() as usize).max(1)
+        } else {
+            total_rows.min(max_lines).max(1)
+        };
+        let visible_height = if input.fill {
+            bounds.size.height.max(line_height)
+        } else {
+            line_height * visible_rows as f32
+        };
         let max_scroll = (total_height - visible_height).max(px(0.));
         let mut scroll_y = input.scroll_y.clamp(px(0.), max_scroll);
         if let Some(pos) = cursor_xy {
@@ -1141,12 +1194,14 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let multiline = self.multiline;
+        let fill = self.fill;
         let line_height = self.line_height;
         let root = div()
             .flex()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
@@ -1173,7 +1228,9 @@ impl Render for TextInput {
             .text_color(rgb(0xe6e8ee));
 
         if multiline {
-            root.w_full().child(TextElement { input: cx.entity() })
+            root.w_full()
+                .when(fill, |d| d.h_full())
+                .child(TextElement { input: cx.entity() })
         } else {
             root.child(
                 div()
@@ -1206,6 +1263,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             multiline: false,
+            fill: false,
             max_lines: 1,
             min_rows: 1,
             line_height: px(24.),
@@ -1216,7 +1274,16 @@ impl TextInput {
         }
     }
 
-    /// 创建多行输入框：Enter 发送、Shift/Ctrl+Enter 换行；高度自适应，最多显示 `max_lines` 行，超出可滚动。
+    /// 创建带初始内容的单行输入框（无需窗口即可预填文本，用于设置页回显已保存内容）。
+    pub fn new_with_text(cx: &mut Context<Self>, text: &str, placeholder: &str) -> Self {
+        let mut this = Self::new(cx, placeholder);
+        this.content = text.replace(['\r', '\n'], " ").into();
+        let end = this.content.len();
+        this.selected_range = end..end;
+        this
+    }
+
+    /// 创建多行输入框：Enter 换行、高度自适应，最多显示 `max_lines` 行，超出可滚动。
     pub fn new_multiline(cx: &mut Context<Self>, placeholder: &str, max_lines: usize) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
@@ -1229,6 +1296,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             multiline: true,
+            fill: false,
             max_lines: max_lines.max(1),
             min_rows: max_lines.max(1),
             line_height: px(22.),
@@ -1237,6 +1305,14 @@ impl TextInput {
             scroll_y: px(0.),
             max_scroll: px(0.),
         }
+    }
+
+    /// 创建填满父容器高度的多行文本框（普通文本框行为：Enter 换行、超出高度内部滚动）。
+    pub fn new_multiline_fill(cx: &mut Context<Self>, placeholder: &str) -> Self {
+        let mut this = Self::new_multiline(cx, placeholder, 1);
+        this.fill = true;
+        this.min_rows = 1;
+        this
     }
 
     pub fn text(&self) -> String {

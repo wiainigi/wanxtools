@@ -195,6 +195,16 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         hidden: false,
     },
     ToolMeta {
+        id: "todo_tool",
+        name: "待办记事",
+        group: "工具设置",
+        description: "屏幕左/右侧贴边半胶囊，左键展开收起待办与记事；右键管理并点击打开对象编辑窗口",
+        default_shortcut: None,
+        default_enabled: true,
+        cache_dir: "wanx-todo",
+        hidden: false,
+    },
+    ToolMeta {
         id: "screenshot_tool",
         name: "屏幕工具",
         group: "工具设置",

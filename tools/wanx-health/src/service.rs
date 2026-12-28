@@ -3,9 +3,10 @@
 //! 提醒卡片为屏幕右下角置顶小窗，支持手动点击「×」关闭，30 秒倒计时自动关闭。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::thread::JoinHandle;
 
-use crate::settings::HealthSettings;
+use crate::settings::{self, HealthSettings};
 
 static SEDENTARY_ENABLED: AtomicBool = AtomicBool::new(true);
 static SEDENTARY_MINUTES: AtomicU32 = AtomicU32::new(crate::settings::SEDENTARY_DEFAULT_MINUTES);
@@ -18,6 +19,29 @@ static SUPPRESS_FULLSCREEN: AtomicBool = AtomicBool::new(true);
 /// 提醒弹窗运行时主题：深色 / 浅色与强调色（`RRGGBB`）。
 static THEME_DARK: AtomicBool = AtomicBool::new(true);
 static THEME_ACCENT: AtomicU32 = AtomicU32::new(0x60a5fa);
+/// 三类提醒的自定义提示文案（空串表示使用默认文案）。
+static SEDENTARY_MESSAGE: Mutex<String> = Mutex::new(String::new());
+static CONTINUOUS_MESSAGE: Mutex<String> = Mutex::new(String::new());
+static EYE_MESSAGE: Mutex<String> = Mutex::new(String::new());
+
+fn set_message(slot: &Mutex<String>, text: &str) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = text.to_string();
+    }
+}
+
+/// 读取自定义提示文案；为空时回退到默认文案。
+fn custom_message(slot: &Mutex<String>, default: &str) -> String {
+    let text = slot
+        .lock()
+        .map(|g| g.trim().to_string())
+        .unwrap_or_default();
+    if text.is_empty() {
+        default.to_string()
+    } else {
+        text
+    }
+}
 
 fn store_settings(settings: &HealthSettings) {
     SEDENTARY_ENABLED.store(settings.sedentary_enabled, Ordering::Relaxed);
@@ -26,6 +50,9 @@ fn store_settings(settings: &HealthSettings) {
     CONTINUOUS_MINUTES.store(settings.continuous_minutes, Ordering::Relaxed);
     EYE_ENABLED.store(settings.eye_enabled, Ordering::Relaxed);
     EYE_MINUTES.store(settings.eye_minutes, Ordering::Relaxed);
+    set_message(&SEDENTARY_MESSAGE, &settings.sedentary_message);
+    set_message(&CONTINUOUS_MESSAGE, &settings.continuous_message);
+    set_message(&EYE_MESSAGE, &settings.eye_message);
     SUPPRESS_FULLSCREEN.store(settings.suppress_in_fullscreen, Ordering::Relaxed);
     THEME_DARK.store(settings.theme_dark, Ordering::Relaxed);
     THEME_ACCENT.store(settings.theme_accent & 0x00ff_ffff, Ordering::Relaxed);
@@ -197,7 +224,7 @@ mod platform {
         }
     }
 
-    fn reminder_copy(kind: ReminderKind, minutes: u32, seq: u32) -> (String, String) {
+    fn reminder_copy(kind: ReminderKind, _minutes: u32, seq: u32) -> (String, String) {
         match kind {
             ReminderKind::Sedentary => {
                 let title = if seq % 2 == 0 {
@@ -205,11 +232,7 @@ mod platform {
                 } else {
                     "久坐小提醒"
                 };
-                let body = match seq % 3 {
-                    0 => format!("已经坐了 {minutes} 分钟啦，站起来伸个懒腰、喝口水，让身体放松一下吧。"),
-                    1 => format!("连续坐了 {minutes} 分钟，起身走两步，看看窗外，给腰背减减压～"),
-                    _ => format!("不知不觉坐了 {minutes} 分钟，先放下手头的事，活动活动肩颈吧。"),
-                };
+                let body = custom_message(&SEDENTARY_MESSAGE, settings::DEFAULT_SEDENTARY_MESSAGE);
                 (title.to_string(), body)
             }
             ReminderKind::Continuous => {
@@ -218,20 +241,13 @@ mod platform {
                 } else {
                     "连续使用提醒"
                 };
-                let body = match seq % 3 {
-                    0 => format!("已经连续使用电脑 {minutes} 分钟了，休息几分钟，效率会更高哦。"),
-                    1 => format!("专注了 {minutes} 分钟啦，闭上眼睛深呼吸几次，给大脑放个小假吧～"),
-                    _ => format!("连续忙碌 {minutes} 分钟，起来倒杯水、看看远处，别太累着自己。"),
-                };
+                let body =
+                    custom_message(&CONTINUOUS_MESSAGE, settings::DEFAULT_CONTINUOUS_MESSAGE);
                 (title.to_string(), body)
             }
             ReminderKind::Eye => {
                 let title = "护眼小提醒";
-                let body = match seq % 3 {
-                    0 => format!("忙碌了 {minutes} 分钟，记得看看 6 米外的地方 20 秒，让眼睛放松一下～"),
-                    1 => format!("给眼睛 {minutes} 分钟的小休息：多眨眨眼，眺望一下远处吧。"),
-                    _ => format!("已经用眼 {minutes} 分钟啦，闭上眼歇一会儿，眼睛会感谢你的。"),
-                };
+                let body = custom_message(&EYE_MESSAGE, settings::DEFAULT_EYE_MESSAGE);
                 (title.to_string(), body)
             }
         }

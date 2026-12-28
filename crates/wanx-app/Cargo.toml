@@ -26,6 +26,7 @@ wanx-shot.workspace = true
 wanx-keymap.workspace = true
 wanx-health.workspace = true
 wanx-clipboard.workspace = true
+wanx-todo.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [

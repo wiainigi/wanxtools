@@ -273,6 +273,13 @@ fn main() {
             );
             host::mount_clipboard(&windows, clipboard_settings);
         }
+        if config.is_enabled(wanx_todo::TOOL_ID) {
+            let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+            let todo_settings = wanx_todo::TodoSettings::from_value(
+                &config.tool(wanx_todo::TOOL_ID).settings,
+            );
+            host::mount_todo(&windows, cx, todo_settings, palette);
+        }
         if config.is_enabled(wanx_shot::TOOL_ID) {
             let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
             let shot_settings =
@@ -302,15 +309,24 @@ fn main() {
         let win_loop = windows.clone();
         cx.spawn(async move |cx| {
             let _hook_guard = hook;
-            let mut ticks: u32 = 0;
+            let mut fast_timer = false;
+            let mut last_theme_check = std::time::Instant::now();
             let mut system_light = win32::system_uses_light_theme();
             // 复用事件批次缓冲，避免每 50ms 轮询都分配新 Vec。
             let mut batch: Vec<HostEvent> = Vec::new();
             loop {
+                // 胶囊拖动、窗口拖动或动画期间提升到高帧率（10ms 轮询并开启 1ms 定时器
+                // 分辨率，约 60fps 以上不丢帧），空闲时恢复 50ms 轮询。
+                let fast = wanx_todo::tick_fast();
+                if fast != fast_timer {
+                    fast_timer = fast;
+                    win32::set_high_res_timer(fast);
+                }
+                // 空闲时也以约 16ms 轮询原子标志，保证按压 / 悬停能立即进入高帧率响应。
+                let wait_ms = if fast { 10 } else { 16 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(Duration::from_millis(wait_ms))
                     .await;
-                ticks = ticks.wrapping_add(1);
                 batch.clear();
                 while let Some(ev) = _hook_guard.try_recv() {
                     match ev {
@@ -328,19 +344,40 @@ fn main() {
                 }
                 // 空闲时跳过 GPUI 更新调度：仅在有事件、主题检查周期、待处理重绘、
                 // 后台文件搜索或图标更新时进入主线程更新，避免每 50ms 空转。
-                let theme_tick = ticks % 40 == 0;
+                // 每约 2 秒检测一次系统深浅色切换。
+                let theme_tick =
+                    last_theme_check.elapsed() >= Duration::from_millis(2000);
+                if theme_tick {
+                    last_theme_check = std::time::Instant::now();
+                }
                 let clipboard_settings_request = wanx_clipboard::take_open_settings_request();
+                // 待办记事全屏避让：前台出现 / 退出全屏程序时切换胶囊显隐。
+                let todo_fullscreen_changed = host::poll_todo_fullscreen(&win_loop);
+                // 子胶囊悬停：按光标位置驱动关闭按钮展开 / 折叠。
+                let todo_item_hover_changed = host::poll_todo_item_hover(&win_loop);
                 let need_update = theme_tick
+                    || todo_fullscreen_changed
+                    || todo_item_hover_changed
                     || !batch.is_empty()
                     || win_loop.repaint_pending()
                     || wanx_launcher::file_work_pending()
                     || wanx_launcher::icons_dirty_pending()
                     || wanx_stats::changed_pending()
-                    || clipboard_settings_request;
+                    || clipboard_settings_request
+                    // 待办记事：有待处理命令、待刷新数据，或菜单 / 编辑窗口打开时轮询失焦关闭。
+                    || wanx_todo::has_commands()
+                    || wanx_todo::refresh_pending()
+                    || win_loop.todo_popup_is_open()
+                    || win_loop.todo_editor_is_open()
+                    // 胶囊按压 / 拖动 / 排序动画与悬停状态轮询。
+                    || wanx_todo::tick_fast();
                 if !need_update {
                     continue;
                 }
                 let _ = cx.update(|cx| {
+                    // 记录处理本批事件前菜单是否已经打开：刚在本批打开的跳过本次失焦判断。
+                    let todo_popup_was_open = win_loop.todo_popup_is_open();
+                    let mut todo_popup_just_opened = false;
                     if clipboard_settings_request {
                         host::hide_launcher(&win_loop);
                         host::show_settings(&win_loop);
@@ -386,6 +423,7 @@ fn main() {
                                     saver.flush();
                                     host::flush_stats(&win_loop);
                                     host::unmount_shot(&win_loop);
+                                    host::unmount_todo(&win_loop, cx);
                                     tray::shutdown();
                                     std::process::exit(0);
                                 }
@@ -445,6 +483,7 @@ fn main() {
                                 saver.flush();
                                 host::flush_stats(&win_loop);
                                 host::unmount_shot(&win_loop);
+                                host::unmount_todo(&win_loop, cx);
                                 tray::shutdown();
                                 std::process::exit(0);
                             }
@@ -470,9 +509,55 @@ fn main() {
                             HostEvent::SyncClipboard { settings } => {
                                 host::sync_clipboard(&win_loop, settings);
                             }
+                            HostEvent::SyncTodo { settings, palette } => {
+                                host::sync_todo(&win_loop, cx, settings, palette);
+                            }
                         }
                     }
                     host::poll_launcher_files(&win_loop, cx);
+                    if todo_fullscreen_changed {
+                        host::apply_todo_fullscreen(&win_loop, cx);
+                    }
+                    // 待办记事：先推进胶囊按压 / 拖动 / 动画（可能投递命令或请求刷新）。
+                    host::tick_todo_interaction(&win_loop, cx);
+                    // 待办记事：处理胶囊 / 菜单 / 编辑窗口投递的命令与数据刷新，并在打开时检测失焦关闭。
+                    while let Some(cmd) = wanx_todo::next_command() {
+                        match cmd {
+                            wanx_todo::TodoCommand::OpenPopup => {
+                                host::open_todo_popup(&win_loop, cx);
+                                todo_popup_just_opened = true;
+                            }
+                            wanx_todo::TodoCommand::ClosePopup => {
+                                host::close_todo_popup(&win_loop);
+                            }
+                            wanx_todo::TodoCommand::OpenEditor(id) => {
+                                host::close_todo_popup(&win_loop);
+                                host::open_todo_editor(&win_loop, cx, id);
+                            }
+                            wanx_todo::TodoCommand::ToggleEditor(id) => {
+                                host::toggle_todo_editor(&win_loop, cx, id);
+                            }
+                            wanx_todo::TodoCommand::CloseEditor(id) => {
+                                host::close_todo_editor(&win_loop, id);
+                            }
+                        }
+                    }
+                    if wanx_todo::take_refresh() {
+                        host::refresh_todo(&win_loop, cx);
+                    }
+                    // 悬停状态（主胶囊 / 子胶囊按钮 / 关闭区展开）变化后重绘对应窗口。
+                    if todo_item_hover_changed {
+                        host::notify_todo_hover_views(&win_loop, cx);
+                    }
+                    if todo_popup_was_open
+                        && !todo_popup_just_opened
+                        && win_loop.todo_popup_is_open()
+                        && !host::todo_popup_focused(&win_loop)
+                    {
+                        host::close_todo_popup(&win_loop);
+                    }
+                    // 编辑窗口失焦自动关闭（置顶窗口保留；本工具窗口之间切换不触发）。
+                    host::poll_todo_editor_blur(&win_loop);
                     // 后台图标提取有新结果时通知可见窗口重绘，使已就绪图标及时显示。
                     if wanx_launcher::take_icons_dirty() {
                         host::notify_icons_updated(&win_loop, cx);

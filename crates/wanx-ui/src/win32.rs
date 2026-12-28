@@ -15,12 +15,15 @@ mod imp {
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT, RECT,
     };
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+        DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
-        GetDIBits, GetMonitorInfoW, GetObjectW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromPoint, ReleaseDC, UpdateWindow,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateRectRgn,
+        DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, InvalidateRect,
+        SetWindowRgn,
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow, ReleaseDC, UpdateWindow,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -34,8 +37,12 @@ mod imp {
         CC_ENABLEHOOK, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW,
         OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
-    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+    use windows_sys::Win32::UI::HiDpi::{
+        GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SetActiveWindow, SetFocus, VK_LBUTTON,
+    };
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows_sys::Win32::UI::Shell::{
         BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, FOLDERID_AppsFolder, ILFree,
@@ -46,14 +53,17 @@ mod imp {
         SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, DestroyIcon, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetIconInfo,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON,
+        BringWindowToTop, DestroyIcon, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
+        GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics, GetWindowLongPtrW,
+        GetWindowRect, GetWindowThreadProcessId, HICON,
         HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible,
         LR_DEFAULTCOLOR, LWA_ALPHA, LoadImageW, PostMessageW, PrivateExtractIconsW, SM_CXICON,
-        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
-        WM_ACTIVATE, WM_CLOSE, WM_INITDIALOG, WM_SETICON, WS_EX_LAYERED,
+        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_INITDIALOG, WM_SETICON,
+        WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows_sys::core::GUID;
 
@@ -156,6 +166,60 @@ mod imp {
         }
     }
 
+    /// 贴边小胶囊等平整覆盖窗：禁用 DWM 非客户区渲染（阴影）、去除窗口边框与系统圆角裁剪。
+    pub fn apply_flat_overlay(hwnd: HWND) {
+        unsafe {
+            let policy: i32 = DWMNCRP_DISABLED as i32;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                &policy as *const _ as *const core::ffi::c_void,
+                4,
+            );
+            let corner: i32 = DWMWCP_DONOTROUND as i32;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &corner as *const _ as *const core::ffi::c_void,
+                4,
+            );
+            let none: u32 = DWMWA_COLOR_NONE;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                &none as *const _ as *const core::ffi::c_void,
+                4,
+            );
+        }
+    }
+
+    /// 将 GPUI 弹窗转换为真正的无边框 `WS_POPUP` 窗口。
+    ///
+    /// GPUI 的 `WindowKind::PopUp` 实际创建为带系统边框的普通窗口，存在不可见非客户区
+    /// （阴影边距）与系统最小跟踪高度限制，会导致客户区小于请求尺寸、贴边留缝。
+    /// 去掉边框 / 标题栏样式并加上 `WS_POPUP` 后，客户区与窗口矩形完全一致，
+    /// 可精确贴合胶囊尺寸并紧贴屏幕边缘。
+    pub fn make_borderless_popup(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let mut style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            style &= !(WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU);
+            style |= WS_POPUP;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
     /// 设置窗口整体不透明度（0.35 - 1.00），用于启动器半透明配置。
     pub fn set_window_opacity(hwnd: HWND, opacity: f32) {
         unsafe {
@@ -206,6 +270,368 @@ mod imp {
                 monitor: monitor_rect,
                 work,
                 dpi,
+            }
+        }
+    }
+
+    /// 主显示器（或指定显示器）的整屏矩形、工作区矩形与有效 DPI。
+    fn primary_monitor_metrics() -> MonitorMetrics {
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let (monitor_rect, work) = if GetMonitorInfoW(monitor, &mut info) != 0 {
+                (info.rcMonitor, info.rcWork)
+            } else {
+                (
+                    RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+                    RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+                )
+            };
+            let mut dx: u32 = 0;
+            let mut dy: u32 = 0;
+            let dpi =
+                if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+                    dx
+                } else {
+                    GetDpiForSystem().max(96)
+                };
+            MonitorMetrics {
+                monitor: monitor_rect,
+                work,
+                dpi,
+            }
+        }
+    }
+
+    /// 主显示器工作区的物理像素矩形与缩放比例：`(left, top, right, bottom, scale)`。
+    pub fn primary_layout_metrics() -> (i32, i32, i32, i32, f32) {
+        let m = primary_monitor_metrics();
+        let scale = (m.dpi as f32 / 96.0).max(1.0);
+        (m.work.left, m.work.top, m.work.right, m.work.bottom, scale)
+    }
+
+    /// 主显示器工作区矩形换算为逻辑像素：`(x, y, width, height)`。
+    pub fn primary_work_area_logical() -> (f32, f32, f32, f32) {
+        let m = primary_monitor_metrics();
+        let scale = (m.dpi as f32 / 96.0).max(1.0);
+        (
+            m.work.left as f32 / scale,
+            m.work.top as f32 / scale,
+            (m.work.right - m.work.left) as f32 / scale,
+            (m.work.bottom - m.work.top) as f32 / scale,
+        )
+    }
+
+    /// 按逻辑坐标将无边框浮窗定位到主显示器（置顶、不激活）。
+    ///
+    /// 传入的 `(x, y, w, h)` 描述目标**客户区**（GPUI 的布局与绘制区域）：
+    /// 浮窗带系统不可见非客户边框（左右 / 底部阴影边距），需按窗口实测边框补偿，
+    /// 否则客户区会小于请求尺寸且贴边处留下间隙。
+    /// 跨 DPI 移动会触发 `WM_DPICHANGED` 覆盖首次 `SetWindowPos`，因此写入两遍。
+    /// 把浮窗客户区定位到给定逻辑矩形；返回是否实际移动 / 改变了窗口几何
+    /// （目标几何与当前完全一致时跳过 `SetWindowPos`，避免动画逐帧无效重设）。
+    pub fn position_overlay_window(hwnd: HWND, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            let dpi = match GetDpiForWindow(hwnd) {
+                0 => primary_monitor_metrics().dpi,
+                d => d,
+            };
+            let scale = (dpi as f32 / 96.0).max(1.0);
+            // 以左右 / 上下边界分别取整，保证贴边侧（如右缘）精确落在屏幕边缘。
+            let target_left = (x * scale).round() as i32;
+            let target_top = (y * scale).round() as i32;
+            let target_right = ((x + w) * scale).round() as i32;
+            let target_bottom = ((y + h) * scale).round() as i32;
+            let target_w = (target_right - target_left).max(1);
+            let target_h = (target_bottom - target_top).max(1);
+
+            let flags = SWP_NOACTIVATE;
+            let mut changed = false;
+            for _ in 0..2 {
+                let mut wr = RECT::default();
+                let mut cr = RECT::default();
+                let mut origin = POINT { x: 0, y: 0 };
+                if GetWindowRect(hwnd, &mut wr) == 0
+                    || GetClientRect(hwnd, &mut cr) == 0
+                    || ClientToScreen(hwnd, &mut origin) == 0
+                {
+                    return changed;
+                }
+                // 客户区相对窗口外框的偏移，以及外框比客户区多出的总尺寸。
+                let inset_l = origin.x - wr.left;
+                let inset_t = origin.y - wr.top;
+                let frame_w = (wr.right - wr.left) - cr.right;
+                let frame_h = (wr.bottom - wr.top) - cr.bottom;
+                let outer_x = target_left - inset_l;
+                let outer_y = target_top - inset_t;
+                let outer_w = target_w + frame_w;
+                let outer_h = target_h + frame_h;
+                if wr.left == outer_x
+                    && wr.top == outer_y
+                    && (wr.right - wr.left) == outer_w
+                    && (wr.bottom - wr.top) == outer_h
+                {
+                    break;
+                }
+                SetWindowPos(hwnd, HWND_TOPMOST, outer_x, outer_y, outer_w, outer_h, flags);
+                changed = true;
+            }
+            changed
+        }
+    }
+
+    /// 设置窗口命中 / 裁剪区域（物理像素，相对客户区左上角）；`None` 恢复整窗矩形。
+    /// 贴边胶囊折叠时用它将预留的透明关闭区裁掉，使该区域点击穿透。
+    pub fn set_window_region(hwnd: HWND, rect: Option<(i32, i32, i32, i32)>) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            match rect {
+                Some((l, t, r, b)) => {
+                    let rgn = CreateRectRgn(l, t, r, b);
+                    if !rgn.is_null() {
+                        SetWindowRgn(hwnd, rgn, 1);
+                    }
+                }
+                None => {
+                    SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                }
+            }
+        }
+    }
+
+    /// 设置无边框浮窗扩展样式：不进入任务栏 / Alt+Tab；`no_activate` 为真时点击不抢焦点。
+    pub fn set_overlay_tool_window(hwnd: HWND, no_activate: bool) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            ex |= WS_EX_TOOLWINDOW as isize | WS_EX_TOPMOST as isize;
+            if no_activate {
+                ex |= WS_EX_NOACTIVATE as isize;
+            } else {
+                ex &= !(WS_EX_NOACTIVATE as isize);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        }
+    }
+
+    /// 不激活地显示置顶浮窗（贴边胶囊）。
+    pub fn show_overlay_no_activate(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// 触发无边框弹出窗口重新提交画面：先隐藏再以不激活方式显示。
+    ///
+    /// 去边框的弹出窗口在首次显示时 GPUI 可能尚未提交首帧（画面保留为空白），
+    /// 在显示后稍作延迟调用本函数可触发一次完整的 `WM_SHOWWINDOW` 重绘。
+    pub fn nudge_overlay(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return;
+            }
+            ShowWindow(hwnd, SW_HIDE);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// 当前前台窗口句柄（无前台窗口时为 0）。
+    pub fn foreground_hwnd() -> isize {
+        unsafe { GetForegroundWindow() as isize }
+    }
+
+    /// 当前前台窗口是否是指定句柄。
+    pub fn foreground_is(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+
+    /// 主显示器逻辑坐标系下的当前光标位置。
+    pub fn cursor_logical() -> (f32, f32) {
+        unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut p) == 0 {
+                return (0.0, 0.0);
+            }
+            let scale = (primary_monitor_metrics().dpi as f32 / 96.0).max(1.0);
+            (p.x as f32 / scale, p.y as f32 / scale)
+        }
+    }
+
+    /// 鼠标左键当前是否按下（全局按键状态，不依赖窗口焦点）。
+    pub fn left_button_down() -> bool {
+        unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+    }
+
+    /// 光标是否位于指定可见窗口的屏幕矩形内。
+    pub fn cursor_in_window(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return false;
+            }
+            let mut p = POINT { x: 0, y: 0 };
+            let mut wr = RECT::default();
+            if GetCursorPos(&mut p) == 0 || GetWindowRect(hwnd, &mut wr) == 0 {
+                return false;
+            }
+            p.x >= wr.left && p.x < wr.right && p.y >= wr.top && p.y < wr.bottom
+        }
+    }
+
+    /// 指定窗口左上角在主显示器逻辑坐标系下的位置。
+    pub fn window_origin_logical(hwnd: HWND) -> Option<(f32, f32)> {
+        if hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr) == 0 {
+                return None;
+            }
+            let dpi = match GetDpiForWindow(hwnd) {
+                0 => primary_monitor_metrics().dpi,
+                d => d,
+            };
+            let scale = (dpi as f32 / 96.0).max(1.0);
+            Some((wr.left as f32 / scale, wr.top as f32 / scale))
+        }
+    }
+
+    /// 当前前台窗口是否覆盖其所在显示器（全屏程序 / 全屏视频 / 游戏）。
+    /// 排除桌面、任务栏、锁屏界面以及本进程自身窗口。
+    pub fn fullscreen_foreground_active() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() || IsWindowVisible(fg) == 0 {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == std::process::id() {
+                return false;
+            }
+            let mut cls = [0u16; 64];
+            let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
+            if n > 0 {
+                let name = String::from_utf16_lossy(&cls[..n as usize]);
+                if matches!(
+                    name.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "LockScreenBackstopFrame"
+                ) {
+                    return false;
+                }
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(fg, &mut rc) == 0 {
+                return false;
+            }
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if mon.is_null() {
+                return false;
+            }
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return false;
+            }
+            let m = mi.rcMonitor;
+            rc.left <= m.left + 1
+                && rc.top <= m.top + 1
+                && rc.right >= m.right - 1
+                && rc.bottom >= m.bottom - 1
+        }
+    }
+
+    /// 指定窗口的逻辑坐标矩形 `(x, y, w, h)`（按窗口 DPI 换算）。
+    pub fn window_rect_logical(hwnd: HWND) -> Option<(f32, f32, f32, f32)> {
+        if hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr) == 0 {
+                return None;
+            }
+            let dpi = match GetDpiForWindow(hwnd) {
+                0 => primary_monitor_metrics().dpi,
+                d => d,
+            };
+            let scale = (dpi as f32 / 96.0).max(1.0);
+            Some((
+                wr.left as f32 / scale,
+                wr.top as f32 / scale,
+                (wr.right - wr.left) as f32 / scale,
+                (wr.bottom - wr.top) as f32 / scale,
+            ))
+        }
+    }
+
+    /// 指定窗口客户区在主显示器逻辑坐标系下的矩形 (x, y, w, h)。
+    pub fn window_client_rect_logical(hwnd: HWND) -> Option<(f32, f32, f32, f32)> {
+        if hwnd.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut cr = RECT::default();
+            let mut origin = POINT { x: 0, y: 0 };
+            if GetClientRect(hwnd, &mut cr) == 0 || ClientToScreen(hwnd, &mut origin) == 0 {
+                return None;
+            }
+            let dpi = match GetDpiForWindow(hwnd) {
+                0 => primary_monitor_metrics().dpi,
+                d => d,
+            };
+            let scale = (dpi as f32 / 96.0).max(1.0);
+            Some((
+                origin.x as f32 / scale,
+                origin.y as f32 / scale,
+                (cr.right - cr.left) as f32 / scale,
+                (cr.bottom - cr.top) as f32 / scale,
+            ))
+        }
+    }
+
+    /// 设置或恢复系统计时器最小分辨率（1ms）。
+    /// 胶囊拖动与动画期间开启，可让主循环定时器以更小步长触发，提升交互帧率。
+    pub fn set_high_res_timer(on: bool) {
+        unsafe {
+            use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+            if on {
+                timeBeginPeriod(1);
+            } else {
+                timeEndPeriod(1);
             }
         }
     }
@@ -1350,11 +1776,17 @@ mod imp {
 #[cfg(target_os = "windows")]
 pub use imp::{
     acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
-    app_icon_png, apply_round_borderless, apps_folder_entries, clear_app_icon_memo, hide,
-    is_visible, launch_target, launcher_logical_size, launcher_target_rect, open_containing_folder,
-    pick_color, pick_file, pick_folder, place_hidden, request_repaint, request_repaint_async,
-    set_window_icon, set_window_opacity, show_centered, show_ready, system_uses_light_theme,
-    window_hwnd,
+    app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
+    clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
+    fullscreen_foreground_active, hide, is_visible,
+    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
+    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
+    pick_folder, place_hidden, position_overlay_window, primary_layout_metrics,
+    primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
+    set_overlay_tool_window, set_window_icon,
+    set_window_opacity, set_window_region, show_centered, show_overlay_no_activate, show_ready,
+    system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
+    window_rect_logical,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -1377,6 +1809,9 @@ mod stub {
     }
     pub fn set_window_icon(_hwnd: *mut core::ffi::c_void) {}
     pub fn apply_round_borderless(_hwnd: *mut core::ffi::c_void) {}
+    pub fn apply_flat_overlay(_hwnd: *mut core::ffi::c_void) {}
+    pub fn make_borderless_popup(_hwnd: *mut core::ffi::c_void) {}
+    pub fn nudge_overlay(_hwnd: *mut core::ffi::c_void) {}
     pub fn set_window_opacity(_hwnd: *mut core::ffi::c_void, _opacity: f32) {}
     pub fn is_visible(_hwnd: *mut core::ffi::c_void) -> bool {
         false
@@ -1409,6 +1844,52 @@ mod stub {
     pub fn pick_folder(_owner: *mut core::ffi::c_void) -> Option<String> {
         None
     }
+    pub fn primary_layout_metrics() -> (i32, i32, i32, i32, f32) {
+        (0, 0, 1920, 1040, 1.0)
+    }
+    pub fn primary_work_area_logical() -> (f32, f32, f32, f32) {
+        (0.0, 0.0, 1920.0, 1040.0)
+    }
+    pub fn position_overlay_window(
+        _hwnd: *mut core::ffi::c_void,
+        _x: f32,
+        _y: f32,
+        _w: f32,
+        _h: f32,
+    ) -> bool {
+        false
+    }
+    pub fn set_window_region(_hwnd: *mut core::ffi::c_void, _rect: Option<(i32, i32, i32, i32)>) {}
+    pub fn set_overlay_tool_window(_hwnd: *mut core::ffi::c_void, _no_activate: bool) {}
+    pub fn show_overlay_no_activate(_hwnd: *mut core::ffi::c_void) {}
+    pub fn foreground_is(_hwnd: *mut core::ffi::c_void) -> bool {
+        false
+    }
+    pub fn foreground_hwnd() -> isize {
+        0
+    }
+    pub fn cursor_logical() -> (f32, f32) {
+        (0.0, 0.0)
+    }
+    pub fn left_button_down() -> bool {
+        false
+    }
+    pub fn cursor_in_window(_hwnd: *mut core::ffi::c_void) -> bool {
+        false
+    }
+    pub fn window_origin_logical(_hwnd: *mut core::ffi::c_void) -> Option<(f32, f32)> {
+        None
+    }
+    pub fn fullscreen_foreground_active() -> bool {
+        false
+    }
+    pub fn window_rect_logical(_hwnd: *mut core::ffi::c_void) -> Option<(f32, f32, f32, f32)> {
+        None
+    }
+    pub fn window_client_rect_logical(_hwnd: *mut core::ffi::c_void) -> Option<(f32, f32, f32, f32)> {
+        None
+    }
+    pub fn set_high_res_timer(_on: bool) {}
     pub fn launch_target(_target: &str) -> Result<(), String> {
         Err("仅 Windows 支持启动目标".into())
     }
@@ -1430,9 +1911,15 @@ mod stub {
 #[cfg(not(target_os = "windows"))]
 pub use stub::{
     acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
-    app_icon_png, apply_round_borderless, apps_folder_entries, clear_app_icon_memo, hide,
-    is_visible, launch_target, launcher_logical_size, launcher_target_rect, open_containing_folder,
-    pick_color, pick_file, pick_folder, place_hidden, request_repaint, request_repaint_async,
-    set_window_icon, set_window_opacity, show_centered, show_ready, system_uses_light_theme,
-    window_hwnd,
+    app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
+    clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
+    fullscreen_foreground_active, hide, is_visible,
+    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
+    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
+    pick_folder, place_hidden, position_overlay_window, primary_layout_metrics,
+    primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
+    set_overlay_tool_window, set_window_icon,
+    set_window_opacity, set_window_region, show_centered, show_overlay_no_activate, show_ready,
+    system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
+    window_rect_logical,
 };
