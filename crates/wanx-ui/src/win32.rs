@@ -10,7 +10,8 @@ mod imp {
     use std::ffi::OsStr;
     use std::hash::{Hash, Hasher};
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::{OnceLock, RwLock};
+    use std::sync::{Mutex, OnceLock, RwLock};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, POINT, RECT,
     };
@@ -68,6 +69,7 @@ mod imp {
     use windows_sys::core::GUID;
 
     /// 光标所在显示器的物理尺寸（monitor：整屏，work：工作区）与有效 DPI。
+    #[derive(Clone, Copy)]
     pub struct MonitorMetrics {
         pub monitor: RECT,
         pub work: RECT,
@@ -274,8 +276,11 @@ mod imp {
         }
     }
 
-    /// 主显示器（或指定显示器）的整屏矩形、工作区矩形与有效 DPI。
-    fn primary_monitor_metrics() -> MonitorMetrics {
+    /// 主显示器度量缓存有效期：避免高频轮询（光标换算 / 悬停判定）每次都执行
+    /// 多次显示器枚举系统调用；显示器布局或 DPI 变化最迟在缓存过期后生效。
+    const PRIMARY_METRICS_TTL: Duration = Duration::from_millis(250);
+
+    fn query_primary_monitor_metrics() -> MonitorMetrics {
         unsafe {
             let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
             let mut info: MONITORINFO = std::mem::zeroed();
@@ -302,6 +307,24 @@ mod imp {
                 dpi,
             }
         }
+    }
+
+    /// 主显示器整屏矩形、工作区矩形与有效 DPI（带短时缓存）。
+    fn primary_monitor_metrics() -> MonitorMetrics {
+        static CACHE: OnceLock<Mutex<Option<(Instant, MonitorMetrics)>>> = OnceLock::new();
+        let now = Instant::now();
+        if let Ok(g) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
+            if let Some((at, metrics)) = *g {
+                if now.duration_since(at) < PRIMARY_METRICS_TTL {
+                    return metrics;
+                }
+            }
+        }
+        let fresh = query_primary_monitor_metrics();
+        if let Ok(mut g) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
+            *g = Some((Instant::now(), fresh));
+        }
+        fresh
     }
 
     /// 主显示器工作区的物理像素矩形与缩放比例：`(left, top, right, bottom, scale)`。
@@ -541,15 +564,24 @@ mod imp {
             let mut cls = [0u16; 64];
             let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
             if n > 0 {
-                let name = String::from_utf16_lossy(&cls[..n as usize]);
-                if matches!(
-                    name.as_str(),
-                    "Progman"
-                        | "WorkerW"
-                        | "Shell_TrayWnd"
-                        | "Shell_SecondaryTrayWnd"
-                        | "LockScreenBackstopFrame"
-                ) {
+                let name = &cls[..n as usize];
+                let is_desktop_or_shell = [
+                    "Progman",
+                    "WorkerW",
+                    "Shell_TrayWnd",
+                    "Shell_SecondaryTrayWnd",
+                    "LockScreenBackstopFrame",
+                ]
+                .iter()
+                .any(|target| {
+                    let bytes = target.as_bytes();
+                    name.len() == bytes.len()
+                        && name
+                            .iter()
+                            .zip(bytes.iter())
+                            .all(|(&ch, &b)| ch == b as u16)
+                });
+                if is_desktop_or_shell {
                     return false;
                 }
             }
@@ -675,6 +707,24 @@ mod imp {
             SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, flags);
             SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, flags);
         }
+    }
+
+    /// 窗口保持隐藏时按逻辑尺寸居中定位（用于最小化启动时把主窗口约束到实际尺寸，
+    /// 避免隐藏窗口保留系统默认大尺寸的 GPU 交换链缓冲）。
+    pub fn place_hidden_centered(hwnd: HWND, logical_w: f32, logical_h: f32) {
+        if hwnd.is_null() {
+            return;
+        }
+        let m = cursor_monitor_metrics();
+        let work = m.work;
+        let scale = (m.dpi as f32 / 96.0).max(1.0);
+        let w = (logical_w * scale).round() as i32;
+        let h = (logical_h * scale).round() as i32;
+        let work_w = (work.right - work.left).max(1);
+        let work_h = (work.bottom - work.top).max(1);
+        let x = work.left + (work_w - w) / 2;
+        let y = work.top + ((work_h - h) / 2 - (20.0 * scale) as i32).max(0);
+        place_hidden(hwnd, x, y, w.max(1), h.max(1));
     }
 
     /// 显示已定位、已绘制的启动器窗口并置顶激活。
@@ -1781,7 +1831,7 @@ pub use imp::{
     fullscreen_foreground_active, hide, is_visible,
     launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
     make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
-    pick_folder, place_hidden, position_overlay_window, primary_layout_metrics,
+    pick_folder, place_hidden, place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
     set_overlay_tool_window, set_window_icon,
     set_window_opacity, set_window_region, show_centered, show_overlay_no_activate, show_ready,
@@ -1824,6 +1874,7 @@ mod stub {
         (960.0, 648.0)
     }
     pub fn place_hidden(_hwnd: *mut core::ffi::c_void, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    pub fn place_hidden_centered(_hwnd: *mut core::ffi::c_void, _w: f32, _h: f32) {}
     pub fn show_ready(_hwnd: *mut core::ffi::c_void, _topmost: bool) {}
     pub fn system_uses_light_theme() -> bool {
         false
@@ -1916,7 +1967,7 @@ pub use stub::{
     fullscreen_foreground_active, hide, is_visible,
     launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
     make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
-    pick_folder, place_hidden, position_overlay_window, primary_layout_metrics,
+    pick_folder, place_hidden, place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
     set_overlay_tool_window, set_window_icon,
     set_window_opacity, set_window_region, show_centered, show_overlay_no_activate, show_ready,

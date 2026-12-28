@@ -287,6 +287,12 @@ pub fn mount_launcher(
             if win_init.pending_show.swap(false, Ordering::AcqRel) {
                 show_launcher(&win_init, cx);
             } else {
+                // 隐藏期间即写入启动器实际尺寸，释放隐藏窗口默认大尺寸的交换链缓冲。
+                if let Some(h) = hwnd {
+                    let (lx, ly, lw, lh) =
+                        win32::launcher_target_rect(LAUNCHER_WIDTH_RATIO, LAUNCHER_HEIGHT_RATIO);
+                    win32::place_hidden(h as *mut core::ffi::c_void, lx, ly, lw, lh);
+                }
                 hide_launcher(&win_init);
             }
         });
@@ -1036,6 +1042,13 @@ pub fn mount_todo(windows: &HostWindows, cx: &mut App, settings: TodoSettings, p
                     let _ = handle.update(cx, |view, window, cx| view.on_ready(window, cx));
                 }
             }
+            // 弹出菜单创建后立即按实际菜单尺寸定位 / 缩放（即便处于隐藏状态）：
+            // 否则隐藏窗口会一直保留系统默认大尺寸的交换链与深度缓冲。
+            if let Ok(guard) = win_init.todo_popup_view.lock() {
+                if let Some(handle) = guard.as_ref() {
+                    let _ = handle.update(cx, |view, window, cx| view.refresh(window, cx));
+                }
+            }
             // 为已有待办 / 记事对象各创建一个独立小胶囊窗口（初始隐藏）。
             sync_todo_item_windows(&win_init, cx);
         });
@@ -1603,14 +1616,10 @@ pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
             sync_todo_item_views_now(windows, cx);
         }
         if !finished_editors.is_empty() {
-            // 折叠动画完成的编辑窗口：隐藏窗口并从共享状态移除。
-            let hwnds = windows.todo_editor_hwnd_snapshot();
+            // 折叠动画完成的编辑窗口：销毁窗口并释放视图 / 输入控件 / 渲染资源，
+            // 避免保留隐藏窗口长期占用内存；再次打开时按需重新创建。
             for id in &finished_editors {
-                if let Some(&hwnd) = hwnds.get(id) {
-                    if hwnd != 0 {
-                        win32::hide(hwnd as *mut core::ffi::c_void);
-                    }
-                }
+                destroy_todo_editor_window(windows, cx, *id);
             }
             wanx_todo::request_refresh();
             windows.mark_repaint();
@@ -1637,7 +1646,7 @@ pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
 /// 统一驱动主胶囊样式、子胶囊按钮 hover 高亮与关闭按钮向屏幕内侧滑出 / 滑回。
 /// 不依赖 GPUI 窗口内 hover 事件，避免窗口滑动或光标移出后 hover 残留。
 /// 返回 true 表示悬停状态或展开目标发生变化，需要刷新视图。
-pub fn poll_todo_item_hover(windows: &HostWindows) -> bool {
+pub fn poll_todo_item_hover(windows: &HostWindows, ids: &mut Vec<u64>) -> bool {
     let Some(shared) = windows.todo_shared() else {
         return false;
     };
@@ -1690,8 +1699,9 @@ pub fn poll_todo_item_hover(windows: &HostWindows) -> bool {
     let work_left = wx;
     let work_right = wx + ww;
     let side_left = guard.settings.dock_side == wanx_todo::DockSide::Left;
-    let ids: Vec<u64> = guard.data.visible_items().map(|it| it.id).collect();
-    for id in &ids {
+    ids.clear();
+    ids.extend(guard.data.visible_items().map(|it| it.id));
+    for id in ids.iter() {
         let width = guard.item_width(*id).max(ITEM_H);
         let expand_t = guard.item_expand_t(*id);
         let reveal = wanx_todo::view::CLOSE_BTN_W * expand_t;
@@ -1841,11 +1851,19 @@ pub fn poll_todo_fullscreen(windows: &HostWindows) -> bool {
     let Some(shared) = windows.todo_shared() else {
         return false;
     };
-    let active = win32::fullscreen_foreground_active();
     let Ok(mut guard) = shared.lock() else {
         return false;
     };
-    let want_hide = guard.settings.hide_in_fullscreen && active;
+    // 未开启全屏避让且当前未处于隐藏状态：无需查询前台窗口，直接跳过系统调用。
+    if !guard.settings.hide_in_fullscreen {
+        if guard.hidden_fullscreen {
+            guard.hidden_fullscreen = false;
+            return true;
+        }
+        return false;
+    }
+    let active = win32::fullscreen_foreground_active();
+    let want_hide = active;
     if guard.hidden_fullscreen == want_hide {
         return false;
     }
@@ -2071,16 +2089,16 @@ pub fn toggle_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
         .and_then(|s| s.lock().ok().map(|g| g.is_editing(id)))
         .unwrap_or(false);
     if is_open {
-        close_todo_editor(windows, id);
+        close_todo_editor(windows, cx, id);
     } else {
         open_todo_editor(windows, cx, id);
     }
 }
 
 /// 关闭指定对象的编辑窗口（收起按钮 / 失焦 / 对象被删除）：播放向左上缩小并渐隐的
-/// 消失动画，动画结束后由主循环隐藏窗口并移除状态（再次点击可重新展开）。
-/// 窗口状态已不存在（或尚未登记）时直接隐藏兜底。
-pub fn close_todo_editor(windows: &HostWindows, id: u64) {
+/// 消失动画，动画结束后由主循环销毁窗口并移除状态（再次点击可重新展开）。
+/// 窗口状态已不存在（或尚未登记）时直接销毁兜底。
+pub fn close_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
     let Some(shared) = windows.todo_shared() else {
         return;
     };
@@ -2097,16 +2115,27 @@ pub fn close_todo_editor(windows: &HostWindows, id: u64) {
     if started || closing {
         return;
     }
-    force_close_todo_editor(windows, id);
+    force_close_todo_editor(windows, cx, id);
 }
 
-/// 立即隐藏并关闭指定对象的编辑窗口（不播放折叠动画，工具卸载 / 强制清理时使用）。
-pub fn force_close_todo_editor(windows: &HostWindows, id: u64) {
-    if let Some(hwnd) = windows.todo_editor_hwnd_for(id) {
-        if hwnd != 0 {
-            win32::hide(hwnd as *mut core::ffi::c_void);
-        }
+/// 彻底销毁指定对象的编辑窗口并释放其视图、输入控件与渲染资源（不播放动画）。
+fn destroy_todo_editor_window(windows: &HostWindows, cx: &mut App, id: u64) {
+    if let Ok(mut g) = windows.todo_editor_hwnds.lock() {
+        g.remove(&id);
     }
+    let handle = windows
+        .todo_editor_views
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&id));
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |_, window, _cx| window.remove_window());
+    }
+}
+
+/// 立即销毁并关闭指定对象的编辑窗口（不播放折叠动画，工具卸载 / 强制清理时使用）。
+pub fn force_close_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
+    destroy_todo_editor_window(windows, cx, id);
     if let Some(shared) = windows.todo_shared() {
         if let Ok(mut guard) = shared.lock() {
             guard.editors.remove(&id);
@@ -2137,7 +2166,7 @@ pub fn force_close_all_todo_editors(windows: &HostWindows) {
 /// 编辑窗口失焦关闭轮询（主循环每轮调用）：
 /// - 前台为任意本工具编辑窗口 / 管理菜单：视为内部切换，不关闭任何窗口（支持多窗口同时打开）；
 /// - 前台为其他程序：关闭全部「未置顶」且已完成展开的编辑窗口，置顶窗口保留。
-pub fn poll_todo_editor_blur(windows: &HostWindows) {
+pub fn poll_todo_editor_blur(windows: &HostWindows, cx: &mut App) {
     let Some(shared) = windows.todo_shared() else {
         return;
     };
@@ -2179,6 +2208,6 @@ pub fn poll_todo_editor_blur(windows: &HostWindows) {
         return;
     }
     for id in open_unpinned {
-        close_todo_editor(windows, id);
+        close_todo_editor(windows, cx, id);
     }
 }

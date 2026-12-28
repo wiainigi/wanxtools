@@ -161,12 +161,63 @@ impl TextInput {
         self.move_to(end, window, cx);
     }
 
-    /// 上下键在多行输入中按逻辑行移动，尽量保持列偏移。
-    fn move_vertical(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// 计算按上下方向键移动后的目标光标偏移；已到首/尾行时返回 None。
+    /// 优先按视觉行（自动换行后）移动并保持水平像素位置，布局缓存尚未就绪时
+    /// 退化为按 `\n` 分隔的逻辑行移动并保持字节列偏移。
+    fn vertical_target(&self, down: bool) -> Option<usize> {
         if !self.multiline {
-            return;
+            return None;
         }
         let cur = self.cursor_offset();
+        if let Some(layout) = self.multi.as_ref() {
+            let line_idx = layout
+                .lines
+                .iter()
+                .position(|l| cur >= l.start && cur <= l.end)?;
+            let line = &layout.lines[line_idx];
+            let local = (cur - line.start).min(line.end - line.start);
+            if let Some(pos) = line.line.position_for_index(local, self.line_height) {
+                let row = ((pos.y / self.line_height) as usize)
+                    .min(line.rows.saturating_sub(1));
+                let x = pos.x;
+                let (target_line, target_row) = if down {
+                    if row + 1 < line.rows {
+                        (line, row + 1)
+                    } else {
+                        let next = layout.lines.get(line_idx + 1)?;
+                        (next, 0)
+                    }
+                } else if row > 0 {
+                    (line, row - 1)
+                } else {
+                    let prev = line_idx
+                        .checked_sub(1)
+                        .and_then(|i| layout.lines.get(i))?;
+                    (prev, prev.rows.saturating_sub(1))
+                };
+                let row_start = target_line
+                    .row_breaks
+                    .get(target_row)
+                    .copied()
+                    .unwrap_or(0);
+                let row_end = target_line
+                    .row_breaks
+                    .get(target_row + 1)
+                    .copied()
+                    .unwrap_or_else(|| target_line.end - target_line.start);
+                let row_y =
+                    self.line_height * target_row as f32 + self.line_height * 0.5;
+                let target_local = match target_line
+                    .line
+                    .closest_index_for_position(point(x, row_y), self.line_height)
+                {
+                    Ok(i) | Err(i) => i,
+                }
+                .clamp(row_start, row_end);
+                return Some(target_line.start + target_local);
+            }
+        }
+        // 布局缓存不可用：按逻辑行移动。
         let line_start = self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end = self.content[cur..]
             .find('\n')
@@ -175,7 +226,7 @@ impl TextInput {
         let col = cur - line_start;
         let target = if down {
             if line_end >= self.content.len() {
-                return;
+                return None;
             }
             let start = line_end + 1;
             let end = self.content[start..]
@@ -185,22 +236,38 @@ impl TextInput {
             (start, end)
         } else {
             if line_start == 0 {
-                return;
+                return None;
             }
             let end = line_start - 1;
             let start = self.content[..end].rfind('\n').map(|i| i + 1).unwrap_or(0);
             (start, end)
         };
-        let pos = (target.0 + col).min(target.1);
-        self.move_to(pos, window, cx);
+        Some((target.0 + col).min(target.1))
+    }
+
+    fn move_vertical(
+        &mut self,
+        down: bool,
+        extend_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.vertical_target(down) else {
+            return;
+        };
+        if extend_selection {
+            self.select_to(target, window, cx);
+        } else {
+            self.move_to(target, window, cx);
+        }
     }
 
     fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_vertical(false, window, cx);
+        self.move_vertical(false, false, window, cx);
     }
 
     fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_vertical(true, window, cx);
+        self.move_vertical(true, false, window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,18 +294,32 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx)
     }
 
-    /// 键盘事件：多行输入框普通 Enter 直接换行（输入法组合中除外）。
+    /// 键盘事件：
+    /// - 多行输入框普通 Enter 直接换行（输入法组合中除外）；
+    /// - 多行输入框上下方向键按视觉行移动光标，Shift+上下扩展选区。
+    ///   （全局按键表把 up/down 绑定给启动器的 MoveUp/MoveDown，未在待办等窗口注册
+    ///   处理器时事件会回落到这里处理。）
     fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.multiline
-            && self.marked_range.is_none()
-            && event.keystroke.key.eq_ignore_ascii_case("enter")
-        {
+        if !self.multiline || self.marked_range.is_some() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key.eq_ignore_ascii_case("enter") {
             self.replace_text_in_range(None, "\n", window, cx);
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("down") {
+            if !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.platform
+            {
+                let down = key.eq_ignore_ascii_case("down");
+                self.move_vertical(down, event.keystroke.modifiers.shift, window, cx);
+            }
             cx.stop_propagation();
         }
     }

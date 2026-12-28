@@ -1263,6 +1263,26 @@ impl TodoItemCapsuleView {
             if win32::is_visible(hwnd) {
                 win32::hide(hwnd);
             }
+            // 隐藏状态下也把窗口缩到目标胶囊尺寸：GPUI 隐藏窗口创建后按系统默认大尺寸
+            // （1536×808）分配了交换链与深度缓冲，缩小窗口可立即释放这些显存 / 内存。
+            let (hx, hy) = match self.shared.lock() {
+                Ok(guard) => {
+                    let (cx0, cy0, _, _) = capsule_bounds_logical(&guard);
+                    (cx0, cy0)
+                }
+                Err(_) => (0.0, 0.0),
+            };
+            let (x, y, w, h) = bounds.unwrap_or((
+                hx,
+                hy,
+                width.max(ITEM_H) + CLOSE_BTN_W,
+                ITEM_H,
+            ));
+            win32::position_overlay_window(hwnd, x, y, w, h);
+            if self.synced_size != Some((w, h)) {
+                self.synced_size = Some((w, h));
+                window.bounds_changed(cx);
+            }
         }
         cx.notify();
     }
@@ -1309,11 +1329,22 @@ impl TodoItemCapsuleView {
 
 impl Render for TodoItemCapsuleView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (p, side_left, item, active, expand_t, capsule_w, capsule_hovered, close_hovered, opacity) = {
+        let (
+            p,
+            side_left,
+            kind,
+            title,
+            active,
+            expand_t,
+            capsule_w,
+            capsule_hovered,
+            close_hovered,
+            opacity,
+        ) = {
             let Ok(guard) = self.shared.lock() else {
                 return div().into_any_element();
             };
-            let Some(item) = guard.data.item(self.item_id).cloned() else {
+            let Some(item) = guard.data.item(self.item_id) else {
                 return div().into_any_element();
             };
             let opacity = guard
@@ -1323,7 +1354,8 @@ impl Render for TodoItemCapsuleView {
             (
                 guard.palette,
                 guard.settings.dock_side == DockSide::Left,
-                item,
+                item.kind,
+                display_title(item),
                 guard.is_editing(self.item_id),
                 guard.item_expand_t(self.item_id),
                 guard.item_width(self.item_id).max(ITEM_H),
@@ -1332,7 +1364,6 @@ impl Render for TodoItemCapsuleView {
                 opacity,
             )
         };
-        let title = display_title(&item);
         let (pl, pr) = capsule_padding(side_left);
         let fg = capsule_fg(p);
         // 悬停整颗子胶囊时描边使用主题色；未悬停时保持中性描边色。
@@ -1351,14 +1382,14 @@ impl Render for TodoItemCapsuleView {
         let capsule_text = if capsule_hovered {
             p.accent
         } else if active {
-            kind_color(item.kind, p)
+            kind_color(kind, p)
         } else {
             fg
         };
         let icon_color = if capsule_hovered {
             p.accent
         } else if active {
-            kind_color(item.kind, p)
+            kind_color(kind, p)
         } else {
             fg
         };
@@ -1397,7 +1428,7 @@ impl Render for TodoItemCapsuleView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_item_left_down))
             .child(
                 svg()
-                    .data(icon_svg(item.kind))
+                    .data(icon_svg(kind))
                     .flex_none()
                     .w(px(ICON_SIZE))
                     .h(px(ICON_SIZE))
@@ -1730,14 +1761,14 @@ impl TodoPopupView {
 
     fn render_row(
         &self,
-        item: &TodoItem,
+        item: &TodoMenuRow,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = item.id;
         let visible = item.visible;
         let glyph_color = kind_color(item.kind, p);
-        let title = display_title(item);
+        let title = item.title.clone();
         let pending = self.pending_delete == Some(id);
 
         let check = div()
@@ -1880,10 +1911,31 @@ fn impl_visible(shared: &Arc<Mutex<TodoShared>>, id: u64) {
     }
 }
 
+/// 右键菜单行快照：仅保留列表渲染需要的字段，避免每次重绘复制全部记事正文。
+struct TodoMenuRow {
+    id: u64,
+    kind: TodoKind,
+    title: String,
+    visible: bool,
+}
+
 impl Render for TodoPopupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (p, items) = match self.shared.lock() {
-            Ok(guard) => (guard.palette, guard.data.items.clone()),
+            Ok(guard) => (
+                guard.palette,
+                guard
+                    .data
+                    .items
+                    .iter()
+                    .map(|item| TodoMenuRow {
+                        id: item.id,
+                        kind: item.kind,
+                        title: display_title(item),
+                        visible: item.visible,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
             Err(_) => (Palette::from_theme(wanx_core::ThemeMode::Dark, "60a5fa"), Vec::new()),
         };
 
@@ -2834,7 +2886,7 @@ impl TodoEditorView {
 
 impl Render for TodoEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (p, item, fade) = match self.shared.lock() {
+        let (p, snapshot, fade) = match self.shared.lock() {
             Ok(guard) => {
                 // 关闭消失动画期间内容随窗口缩小同步渐隐。
                 let fade = guard
@@ -2843,11 +2895,16 @@ impl Render for TodoEditorView {
                     .filter(|e| e.closing)
                     .map(|e| e.anim.clamp(0.0, 1.0))
                     .unwrap_or(1.0);
-                (
-                    guard.palette,
-                    guard.data.item(self.item_id).cloned(),
-                    fade,
-                )
+                // 仅复制渲染所需字段（记事正文由独立输入控件持有，避免每帧克隆全文）。
+                let snapshot = guard.data.item(self.item_id).map(|item| {
+                    let entries = if item.kind == TodoKind::Todo {
+                        item.entries.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    (item.id, item.kind, entries)
+                });
+                (guard.palette, snapshot, fade)
             }
             Err(_) => (
                 Palette::from_theme(wanx_core::ThemeMode::Dark, "60a5fa"),
@@ -2855,7 +2912,7 @@ impl Render for TodoEditorView {
                 1.0,
             ),
         };
-        let Some(item) = item else {
+        let Some((item_id, kind, entries)) = snapshot else {
             return div()
                 .size_full()
                 .rounded(px(10.))
@@ -2863,11 +2920,10 @@ impl Render for TodoEditorView {
                 .border_1()
                 .border_color(rgb(p.border_hi));
         };
-        let item_id = item.id;
 
         // 标题栏：可拖动移动窗口；左侧待办 / 记事图标 + 标题输入框，右侧添加 / 置顶 / 收起按钮。
         let mut right_icons = div().flex().items_center().gap(px(1.));
-        if item.kind == TodoKind::Todo {
+        if kind == TodoKind::Todo {
             right_icons = right_icons.child(
                 self.icon_button(
                     SharedString::from("todo-editor-add-entry"),
@@ -2916,11 +2972,11 @@ impl Render for TodoEditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_header_down))
             .child(
                 svg()
-                    .data(icon_svg(item.kind))
+                    .data(icon_svg(kind))
                     .flex_none()
                     .w(px(ICON_SIZE))
                     .h(px(ICON_SIZE))
-                    .text_color(rgb(kind_color(item.kind, p))),
+                    .text_color(rgb(kind_color(kind, p))),
             )
             .child(
                 // 标题输入框占满标题栏中段；按下同样冒泡到标题栏以支持整栏拖动窗口
@@ -2932,7 +2988,7 @@ impl Render for TodoEditorView {
             )
             .child(right_icons);
 
-        let body = match item.kind {
+        let body = match kind {
             TodoKind::Note => {
                 // 记事正文：普通多行文本框填满内容区，支持 Enter 换行、滚动等完整编辑。
                 div()
@@ -2955,7 +3011,6 @@ impl Render for TodoEditorView {
                     })
             }
             TodoKind::Todo => {
-                let entries = item.entries.clone();
                 let mut list = div()
                     .id("todo-editor-list")
                     .flex_1()

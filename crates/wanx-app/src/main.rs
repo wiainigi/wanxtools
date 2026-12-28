@@ -70,6 +70,81 @@ fn spawn_foreground_raw_input_watch() {
         });
 }
 
+/// 主循环固定节拍源：由独立休眠线程按 16ms / 10ms 推进节拍并异步唤醒主线程。
+/// 相比每轮向后台执行器申请一次性定时器，避免反复创建 / 销毁系统线程池定时器
+/// 以及多一次线程池回调切换的开销。
+struct MainTicker {
+    state: std::sync::Arc<std::sync::Mutex<TickState>>,
+    fast: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: u64,
+}
+
+struct TickState {
+    seq: u64,
+    waker: Option<std::task::Waker>,
+}
+
+impl MainTicker {
+    fn spawn() -> Self {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(TickState {
+            seq: 0,
+            waker: None,
+        }));
+        let fast = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_state = state.clone();
+        let thread_fast = fast.clone();
+        let _ = std::thread::Builder::new()
+            .name("wanx-main-ticker".into())
+            .spawn(move || loop {
+                use std::sync::atomic::Ordering;
+                let ms = if thread_fast.load(Ordering::Relaxed) {
+                    10
+                } else {
+                    16
+                };
+                std::thread::sleep(Duration::from_millis(ms));
+                let waker = {
+                    let mut st = thread_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.seq = st.seq.wrapping_add(1);
+                    st.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            });
+        Self {
+            state,
+            fast,
+            seen: 0,
+        }
+    }
+
+    fn set_fast(&self, fast: bool) {
+        self.fast.store(fast, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl std::future::Future for MainTicker {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let this = self.get_mut();
+        let mut st = this.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.seq != this.seen {
+            this.seen = st.seq;
+            std::task::Poll::Ready(())
+        } else {
+            st.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
 fn main() {
     // 会话内单例：已有实例运行时静默退出，不做任何提示，也不触发配置/钩子/托盘初始化。
     if !win32::acquire_single_instance_lock() {
@@ -298,6 +373,14 @@ fn main() {
                 host::hide_launcher(&win_init);
                 if start_minimized {
                     host::hide_settings(&win_init);
+                    // 隐藏启动时把主窗口缩到实际逻辑尺寸，避免保留默认大尺寸交换链。
+                    if let Some(hwnd) = win_init.settings_hwnd() {
+                        win32::place_hidden_centered(
+                            hwnd as *mut core::ffi::c_void,
+                            SETTINGS_WIDTH,
+                            SETTINGS_HEIGHT,
+                        );
+                    }
                 }
                 host::tick_repaint(&win_init);
                 cx.activate(true);
@@ -312,21 +395,21 @@ fn main() {
             let mut fast_timer = false;
             let mut last_theme_check = std::time::Instant::now();
             let mut system_light = win32::system_uses_light_theme();
-            // 复用事件批次缓冲，避免每 50ms 轮询都分配新 Vec。
+            // 复用事件批次 / 悬停目标缓冲，避免每轮轮询都分配新 Vec。
             let mut batch: Vec<HostEvent> = Vec::new();
+            let mut hover_ids: Vec<u64> = Vec::new();
+            let mut ticker = MainTicker::spawn();
             loop {
                 // 胶囊拖动、窗口拖动或动画期间提升到高帧率（10ms 轮询并开启 1ms 定时器
-                // 分辨率，约 60fps 以上不丢帧），空闲时恢复 50ms 轮询。
+                // 分辨率，约 60fps 以上不丢帧），空闲时恢复约 16ms 轮询。
                 let fast = wanx_todo::tick_fast();
                 if fast != fast_timer {
                     fast_timer = fast;
+                    ticker.set_fast(fast);
                     win32::set_high_res_timer(fast);
                 }
                 // 空闲时也以约 16ms 轮询原子标志，保证按压 / 悬停能立即进入高帧率响应。
-                let wait_ms = if fast { 10 } else { 16 };
-                cx.background_executor()
-                    .timer(Duration::from_millis(wait_ms))
-                    .await;
+                (&mut ticker).await;
                 batch.clear();
                 while let Some(ev) = _hook_guard.try_recv() {
                     match ev {
@@ -355,7 +438,8 @@ fn main() {
                 // 待办记事全屏避让：前台出现 / 退出全屏程序时切换胶囊显隐。
                 let todo_fullscreen_changed = host::poll_todo_fullscreen(&win_loop);
                 // 子胶囊悬停：按光标位置驱动关闭按钮展开 / 折叠。
-                let todo_item_hover_changed = host::poll_todo_item_hover(&win_loop);
+                let todo_item_hover_changed =
+                    host::poll_todo_item_hover(&win_loop, &mut hover_ids);
                 let need_update = theme_tick
                     || todo_fullscreen_changed
                     || todo_item_hover_changed
@@ -549,7 +633,7 @@ fn main() {
                                 host::toggle_todo_editor(&win_loop, cx, id);
                             }
                             wanx_todo::TodoCommand::CloseEditor(id) => {
-                                host::close_todo_editor(&win_loop, id);
+                                host::close_todo_editor(&win_loop, cx, id);
                             }
                         }
                     }
@@ -568,7 +652,7 @@ fn main() {
                         host::close_todo_popup(&win_loop);
                     }
                     // 编辑窗口失焦自动关闭（置顶窗口保留；本工具窗口之间切换不触发）。
-                    host::poll_todo_editor_blur(&win_loop);
+                    host::poll_todo_editor_blur(&win_loop, cx);
                     // 后台图标提取有新结果时通知可见窗口重绘，使已就绪图标及时显示。
                     if wanx_launcher::take_icons_dirty() {
                         host::notify_icons_updated(&win_loop, cx);

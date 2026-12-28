@@ -721,6 +721,10 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
 
     unsafe fn paint(hwnd: HWND, slot: usize) {
         unsafe {
+            // 必须先 BeginPaint 验证更新区域：即使当前槽位没有回显项（窗口隐藏/刚销毁），
+            // 也不能直接返回，否则未验证的无效区域会导致 WM_PAINT 被反复投递，消息循环空转。
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
             let Some((label, w, h)) = STATE.with(|cell| {
                 let st = cell.borrow();
                 st.items
@@ -728,6 +732,7 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
                     .find(|i| i.slot == slot)
                     .map(|i| (i.label.clone(), i.w, i.h))
             }) else {
+                EndPaint(hwnd, &ps);
                 return;
             };
             let scale = (SIZE_PX.load(Ordering::Relaxed) as f32 / BASE_H).max(0.4);
@@ -737,8 +742,6 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
             let text_col = if dark { 0x00ee_e8e6 } else { 0x0029_231f };
             let border_px = ((2.0 * scale).round() as i32).max(1);
 
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
 
