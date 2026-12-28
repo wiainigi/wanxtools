@@ -137,6 +137,23 @@ impl GifRecorder {
         Ok(())
     }
 
+    /// 估算录制缓冲占用字节（编码输出缓冲、前后帧缓冲与抓屏 DIB）。
+    pub(crate) fn memory_estimate_bytes(&self) -> usize {
+        let frame = (self.w.max(0) as usize)
+            .saturating_mul(self.h.max(0) as usize)
+            .saturating_mul(4);
+        let mut bytes = self.encoder.get_ref().capacity();
+        bytes += self.prev.as_ref().map_or(0, |v| v.capacity());
+        bytes += self.scratch.as_ref().map_or(0, |v| v.capacity());
+        bytes += self.grab.as_ref().map_or(0, |d| {
+            (d.w.max(0) as usize).saturating_mul(d.h.max(0) as usize).saturating_mul(4)
+        });
+        if self.pending.is_some() {
+            bytes += frame;
+        }
+        bytes
+    }
+
     pub fn finish(mut self) -> Result<Vec<u8>, String> {
         if let Some(frame) = self.pending.take() {
             self.encoder

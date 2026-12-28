@@ -15,7 +15,7 @@ mod platform {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -68,6 +68,8 @@ mod platform {
     static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
     static PENDING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    /// 回显线程最新一次估算的内存字节（由回显线程状态变化时更新）。
+    static ECHO_MEM_BYTES: AtomicU64 = AtomicU64::new(0);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -386,6 +388,29 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
             timer_running: false,
             last_tick: None,
         });
+    }
+
+    fn echo_state_mem_bytes(st: &EchoState) -> u64 {
+        let mut bytes = st.items.capacity() as u64 * std::mem::size_of::<EchoItem>() as u64;
+        for it in &st.items {
+            bytes += it.label.capacity() as u64;
+        }
+        bytes += st.order.capacity() as u64 * std::mem::size_of::<usize>() as u64;
+        bytes += st.hwnds.capacity() as u64 * std::mem::size_of::<HWND>() as u64;
+        bytes
+    }
+
+    /// 估算按键回显当前常驻内存（回显项、隐藏窗口池与待显示队列）。
+    pub(crate) fn memory_estimate_bytes() -> u64 {
+        let mut bytes = ECHO_MEM_BYTES.load(Ordering::Relaxed) + POOL as u64 * 4096;
+        if let Ok(g) = ECHO_DOWN.lock() {
+            bytes += g.capacity() as u64 * std::mem::size_of::<u32>() as u64;
+        }
+        if let Ok(g) = PENDING.lock() {
+            bytes += g.capacity() as u64 * std::mem::size_of::<String>() as u64
+                + g.iter().map(|s| s.capacity() as u64).sum::<u64>();
+        }
+        bytes
     }
 
     /// 当前物理按下的按键集合（全局，而非线程局部）：按键钩子与全局热键钩子运行在不同
@@ -853,6 +878,7 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
                         }
                         st.last_tick = Some(now);
                         ensure_timer(&mut st, hwnd0);
+                        ECHO_MEM_BYTES.store(echo_state_mem_bytes(&st), Ordering::Relaxed);
                     });
                     for (hwnd, x, y, w, h, scale) in revealed {
                         reveal_item(hwnd, x, y, w, h, scale);
@@ -866,6 +892,7 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
                             let mut st = cell.borrow_mut();
                             let hwnd0 = st.hwnds.first().copied().unwrap_or(ptr::null_mut());
                             tick(hwnd0, &mut st, now);
+                            ECHO_MEM_BYTES.store(echo_state_mem_bytes(&st), Ordering::Relaxed);
                         });
                     }
                     0
@@ -969,6 +996,10 @@ mod platform {
     pub fn show_label(_label: &str) {}
     pub fn handle_key(_vk: u32, _down: bool, _show: bool) {}
     pub fn shutdown() {}
+    pub(crate) fn memory_estimate_bytes() -> u64 {
+        0
+    }
 }
 
 pub use platform::{configure, handle_key, shutdown, start};
+pub(crate) use platform::memory_estimate_bytes;

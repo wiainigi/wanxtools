@@ -657,6 +657,21 @@ impl MouseService {
         #[cfg(not(target_os = "windows"))]
         let _ = settings;
     }
+
+    /// 估算鼠标工具当前常驻内存（叠加层图形资源等），供工具箱显示；未激活图形资源时为 0。
+    pub fn memory_estimate_bytes(&self) -> u64 {
+        #[cfg(target_os = "windows")]
+        {
+            self.overlay_handle
+                .as_ref()
+                .map(|h| h.memory_estimate_bytes())
+                .unwrap_or(0)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    }
 }
 
 impl Drop for MouseService {

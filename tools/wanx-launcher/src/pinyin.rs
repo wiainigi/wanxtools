@@ -209,16 +209,38 @@ pub fn full_pinyin_matches(variants: &[String], q: &str) -> bool {
     !q.is_empty() && variants.iter().any(|p| p.starts_with(q) || p.contains(q))
 }
 
+/// 拼音匹配临时键缓存（最多 4096 条）。
+fn pinyin_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, Vec<String>)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (String, Vec<String>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 估算拼音匹配缓存当前占用字节（供工具箱内存显示）。
+pub fn memory_estimate_bytes() -> usize {
+    let cache = pinyin_cache();
+    let Ok(g) = cache.try_lock() else {
+        return 0;
+    };
+    let mut bytes = g.capacity()
+        * (std::mem::size_of::<String>() + std::mem::size_of::<(String, Vec<String>)>());
+    for (k, (ini, full)) in g.iter() {
+        bytes += k.capacity() + ini.capacity();
+        bytes += full.capacity() * std::mem::size_of::<String>()
+            + full.iter().map(|s| s.capacity()).sum::<usize>();
+    }
+    bytes
+}
+
 /// 综合拼音匹配（首字母或全拼）：供未预生成索引键的临时列表过滤使用。
 /// 同一个名称会在每次重绘 / 输入时反复过滤，此处缓存其检索键，避免逐字重算拼音与多音字组合。
 pub fn matches_pinyin(text: &str, q: &str) -> bool {
     if q.is_empty() {
         return false;
     }
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, (String, Vec<String>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = pinyin_cache();
     if let Ok(g) = cache.lock() {
         if let Some((ini, full)) = g.get(text) {
             return ini.contains(q) || full_pinyin_matches(full, q);

@@ -3,7 +3,7 @@
 //! 运行模型：主进程挂载 [`ShotService`] 后启动独立线程，负责覆盖层窗口（选区、放大镜、工具栏、
 //! 弹窗）、钉图窗口、录制工具栏以及录制控制；主进程通过全局快捷键触发。
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod annot;
@@ -140,6 +140,8 @@ pub(crate) struct Shared {
     pub ctrl_hwnd: AtomicIsize,
     /// 是否正在录制 GIF / 视频（供托盘单击停止录制判断）。
     pub recording: AtomicBool,
+    /// 截图引擎当前常驻内存估算（字节，由引擎线程在状态变化后更新）。
+    pub mem_bytes: AtomicU64,
     pub persist: Mutex<Option<PersistHook>>,
 }
 
@@ -204,6 +206,7 @@ impl ShotService {
             accent: AtomicU32::new(accent & 0x00ff_ffff),
             ctrl_hwnd: AtomicIsize::new(0),
             recording: AtomicBool::new(false),
+            mem_bytes: AtomicU64::new(0),
             persist: Mutex::new(Some(persist)),
         });
         let join = overlay::spawn_engine(shared.clone())?;
@@ -220,6 +223,19 @@ impl ShotService {
         _persist: PersistHook,
     ) -> Result<Self, String> {
         Ok(Self { _marker: () })
+    }
+
+    /// 估算截图工具当前常驻内存（截图会话缓冲、贴图、录制缓冲与已加载的翻译模型等），
+    /// 供工具箱显示。
+    pub fn memory_estimate_bytes(&self) -> u64 {
+        #[cfg(target_os = "windows")]
+        {
+            self.shared.mem_bytes.load(Ordering::Acquire) + translate::memory_estimate_bytes()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
     }
 
     /// 触发一次截图（全局快捷键命中时调用；正在截图或录制时忽略）。

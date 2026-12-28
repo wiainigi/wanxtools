@@ -14,7 +14,7 @@ mod win;
 
 use crate::settings::MouseSettings;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -81,6 +81,8 @@ pub(crate) struct OverlayShared {
     visuals_active: AtomicBool,
     paused: AtomicBool,
     stop: AtomicBool,
+    /// 叠加层图形资源（交换链、D3D/D2D 设备等）当前占用估算字节；释放后为 0。
+    gfx_bytes: AtomicU64,
 }
 
 impl OverlayShared {
@@ -94,6 +96,7 @@ impl OverlayShared {
             visuals_active: AtomicBool::new(visuals),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            gfx_bytes: AtomicU64::new(0),
         }
     }
 
@@ -233,6 +236,14 @@ impl OverlayShared {
     pub(crate) fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
     }
+
+    pub(crate) fn visuals_active(&self) -> bool {
+        self.visuals_active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_gfx_bytes(&self, bytes: u64) {
+        self.gfx_bytes.store(bytes, Ordering::Release);
+    }
 }
 
 /// 线程安全的叠加层句柄，供钩子、系统控制工作线程与主线程共享。
@@ -256,6 +267,11 @@ impl OverlayHandle {
 
     pub fn show_osd(&self, kind: OsdKind, value: i32, muted: bool, monitor: MonitorBox) {
         self.shared.push_osd(kind, value, muted, monitor);
+    }
+
+    /// 估算叠加层图形资源当前占用字节；空闲释放后为 0。
+    pub fn memory_estimate_bytes(&self) -> u64 {
+        self.shared.gfx_bytes.load(Ordering::Acquire)
     }
 }
 

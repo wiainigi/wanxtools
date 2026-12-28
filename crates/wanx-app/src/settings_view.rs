@@ -534,6 +534,8 @@ pub struct SettingsView {
     tool_anim_seq: u64,
     tool_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     tool_grid_bounds: Rc<RefCell<[Bounds<Pixels>; 2]>>,
+    /// 工具箱各工具即时内存占用估算（字节，按工具 ID）；未启用工具不在表中。
+    tool_mem: HashMap<String, u64>,
     /// 右面板滚动视图句柄与自绘滚动条状态。
     scroll: ScrollHandle,
     scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -650,7 +652,7 @@ impl SettingsView {
             } else {
                 config.ui.settings_menu.clone()
             };
-            let this = Self {
+            let mut this = Self {
                 config,
                 saver,
                 ls,
@@ -720,6 +722,7 @@ impl SettingsView {
                 tool_anim_seq: 0,
                 tool_bounds: Rc::new(RefCell::new(HashMap::new())),
                 tool_grid_bounds: Rc::new(RefCell::new([Bounds::default(), Bounds::default()])),
+                tool_mem: HashMap::new(),
                 scroll: ScrollHandle::new(),
                 scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
                 scrollbar_hover: false,
@@ -732,6 +735,23 @@ impl SettingsView {
                 _subs: subs,
             };
             this.sync_routes();
+            this.tool_mem = crate::tool_memory::compute_tool_memory(&this.host, &this.config, cx);
+            // 工具箱即时内存占用：启动后稍作延迟先算一次（等待工具窗口异步挂载完成），
+            // 此后每 10 秒自动重算一次；实体销毁后任务自动退出。
+            cx.spawn(async move |this, cx| {
+                let mut delay = Duration::from_millis(1200);
+                loop {
+                    cx.background_executor().timer(delay).await;
+                    if this
+                        .update(cx, |this, cx| this.refresh_tool_memory(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    delay = Duration::from_secs(10);
+                }
+            })
+            .detach();
             this
         }
     }
@@ -1689,6 +1709,15 @@ impl SettingsView {
         self.persist(cx);
         // 卡片在「已开启 / 未开启」分组间迁移，登记位移补位动画。
         self.schedule_tool_group_move(cx);
+        // 立即重算一次内存占用；部分工具窗口 / 服务为异步挂载，稍后再补充刷新一次。
+        self.refresh_tool_memory(cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            let _ = this.update(cx, |this, cx| this.refresh_tool_memory(cx));
+        })
+        .detach();
     }
 
     /// 工具箱卡片点击：切换启用状态，卡片将在「已开启 / 未开启」分组间动画迁移。
@@ -4447,6 +4476,12 @@ impl SettingsView {
             ))
     }
 
+    /// 立即重新估算各工具即时内存占用并刷新工具箱卡片显示。
+    fn refresh_tool_memory(&mut self, cx: &mut Context<Self>) {
+        self.tool_mem = crate::tool_memory::compute_tool_memory(&self.host, &self.config, cx);
+        cx.notify();
+    }
+
     fn render_toolbox(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let mut enabled_tools: Vec<&'static wanx_core::ToolMeta> = Vec::new();
@@ -4464,9 +4499,39 @@ impl SettingsView {
             .gap(px(12.))
             .child(
                 div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("工具箱"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("工具箱"),
+                    )
+                    .child(
+                        div()
+                            .id("toolbox-refresh-memory")
+                            .flex_none()
+                            .h(px(24.))
+                            .px(px(10.))
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(rgb(p.text_dim))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(rgb(p.accent)).text_color(rgb(p.accent)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                cx.stop_propagation();
+                                this.refresh_tool_memory(cx);
+                            }))
+                            .child("刷新"),
+                    ),
             )
             .child(
                 div()
@@ -4679,14 +4744,39 @@ impl SettingsView {
             .tooltip_show_delay(Duration::from_millis(500))
             .child(meta.description.to_string());
 
-        // 快捷键行：未启用时整体降低对比度；上下通过外边距与相邻内容拉开间距。
+        // 快捷键行：左侧键帽，右侧显示该工具即时内存占用；未启用时整体降低对比度。
+        let mem_label = if enabled {
+            match self.tool_mem.get(id) {
+                Some(bytes) => format_tool_memory(*bytes),
+                None => "…".to_string(),
+            }
+        } else {
+            "—".to_string()
+        };
         let mut shortcut_row = div()
             .flex()
             .items_center()
+            .justify_between()
+            .gap(px(6.))
             .mt(px(8.))
             .h(px(22.))
             .w_full()
-            .child(shortcut_parts);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(shortcut_parts),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.))
+                    .text_color(rgb(if enabled { p.muted } else { p.faint }))
+                    .whitespace_nowrap()
+                    .child(mem_label),
+            );
         if !enabled {
             shortcut_row = shortcut_row.opacity(0.55);
         }
@@ -9435,6 +9525,19 @@ fn render_keycaps(p: &Palette, shortcut: Option<&str>) -> Div {
 }
 
 /// 紧凑键帽：用于工具箱卡片，尺寸更小、留白更舒展。
+/// 工具箱卡片上的内存占用文本：按字节数格式化为 MB / GB。
+fn format_tool_memory(bytes: u64) -> String {
+    const MB_F: f64 = 1024.0 * 1024.0;
+    let mb = bytes as f64 / MB_F;
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else if mb >= 100.0 {
+        format!("{:.0} MB", mb)
+    } else {
+        format!("{:.1} MB", mb)
+    }
+}
+
 fn render_keycaps_compact(p: &Palette, shortcut: Option<&str>) -> Div {
     let parts = keycap_parts(shortcut);
     if parts.is_empty() {

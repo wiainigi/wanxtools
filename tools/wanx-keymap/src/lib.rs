@@ -8,8 +8,8 @@ pub use echo::{
     configure as configure_key_echo, shutdown as shutdown_key_echo, start as start_key_echo,
 };
 pub use service::{
-    KeymapService, last_keyboard_device, set_capture_mode, set_keyboard_raw_input_enabled,
-    set_printscreen_intercept, take_captured_key,
+    KeymapService, last_keyboard_device, memory_estimate_bytes, set_capture_mode,
+    set_keyboard_raw_input_enabled, set_printscreen_intercept, take_captured_key,
 };
 pub use settings::{
     ComboMapping, DEVICE_ALL, DEVICE_EXTERNAL, DEVICE_INTERNAL, KeymapSettings,

@@ -1290,6 +1290,53 @@ fn subsequence_score(haystack: &str, needle: &str) -> i32 {
     }
 }
 
+/// 估算启动器索引与内存缓存（开始菜单、图标队列、搜索目录文件索引）当前占用字节。
+/// 使用非阻塞锁，缓存正被后台线程写入时跳过该部分，避免影响界面刷新。
+pub fn memory_estimate_bytes() -> usize {
+    let mut bytes = 0usize;
+    if let Some(lock) = START_MENU_CACHE.get() {
+        if let Ok(g) = lock.try_read() {
+            bytes += g.apps.capacity() * std::mem::size_of::<StartMenuApp>();
+            for app in g.apps.iter() {
+                bytes += app.name.capacity() + app.path.capacity();
+            }
+        }
+    }
+    if let Some(q) = ICON_QUEUE.get() {
+        if let Ok(q) = q.try_lock() {
+            bytes += (q.priority.capacity() + q.warm.capacity())
+                * std::mem::size_of::<(String, String)>();
+            for (k, v) in q.priority.iter().chain(q.warm.iter()) {
+                bytes += k.capacity() + v.capacity();
+            }
+            for k in q.queued.iter().chain(q.prioritized.iter()) {
+                bytes += k.capacity() + 24;
+            }
+            bytes += (q.queued.capacity() + q.prioritized.capacity()) * 8;
+        }
+    }
+    if let Some(lock) = FILE_INDEX_CACHE.get() {
+        if let Ok(g) = lock.try_read() {
+            if let Some(idx) = g.as_ref() {
+                bytes += std::mem::size_of::<FileIndex>();
+                bytes += idx.dirs.capacity() * std::mem::size_of::<String>();
+                for d in &idx.dirs {
+                    bytes += d.capacity();
+                }
+                bytes += idx.entries.capacity() * std::mem::size_of::<FileEntry>();
+                for e in &idx.entries {
+                    bytes += e.path.capacity() + e.name.capacity() + e.initials.capacity();
+                    bytes += e.full_pinyin.capacity() * std::mem::size_of::<String>();
+                    for p in &e.full_pinyin {
+                        bytes += p.capacity();
+                    }
+                }
+            }
+        }
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

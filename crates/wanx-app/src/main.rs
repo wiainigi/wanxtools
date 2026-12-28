@@ -11,6 +11,7 @@
 
 mod host;
 mod settings_view;
+mod tool_memory;
 mod tray;
 
 use gpui::{

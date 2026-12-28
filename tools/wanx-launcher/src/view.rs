@@ -221,6 +221,56 @@ pub struct LauncherView {
 }
 
 impl LauncherView {
+    /// 估算启动器视图当前常驻数据（条目索引、匹配结果、历史与设置快照）占用字节。
+    pub fn memory_estimate_bytes(&self) -> usize {
+        fn action_bytes(action: &LauncherAction) -> usize {
+            match action {
+                LauncherAction::Builtin(_) => 0,
+                LauncherAction::Open(s)
+                | LauncherAction::CopyText(s)
+                | LauncherAction::RunCommand(s) => s.capacity(),
+            }
+        }
+        fn item_bytes(it: &LauncherItem) -> usize {
+            std::mem::size_of::<LauncherItem>()
+                + it.id.capacity()
+                + it.title.capacity()
+                + it.subtitle.capacity()
+                + it.keywords.capacity()
+                + it.tab.capacity()
+                + it.tag.capacity()
+                + it.initials.capacity()
+                + it.full_pinyin.capacity() * std::mem::size_of::<String>()
+                + it.full_pinyin.iter().map(|s| s.capacity()).sum::<usize>()
+                + action_bytes(&it.action)
+        }
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes += (self.base_items.capacity() + self.file_items.capacity() + self.items.capacity())
+            * std::mem::size_of::<Arc<LauncherItem>>();
+        bytes += self.matches.capacity() * std::mem::size_of::<usize>();
+        bytes += self.dynamic_indices.capacity() * std::mem::size_of::<usize>();
+        bytes += self.slide_anims.capacity()
+            * (std::mem::size_of::<String>() + std::mem::size_of::<QuickSlide>());
+        bytes += self.slide_anims.keys().map(|k| k.capacity()).sum::<usize>();
+        bytes += self.active_tab.capacity()
+            + self.notice.as_ref().map_or(0, |s| s.capacity())
+            + self.pending_search.as_ref().map_or(0, |s| s.capacity());
+        // base_items / file_items / items 之间共享 Arc，按指针去重，避免同一条目重复计入。
+        let mut seen = std::collections::HashSet::new();
+        for it in self
+            .base_items
+            .iter()
+            .chain(self.file_items.iter())
+            .chain(self.items.iter())
+        {
+            let ptr = Arc::as_ptr(it);
+            if seen.insert(ptr as usize) {
+                bytes += item_bytes(it);
+            }
+        }
+        bytes
+    }
+
     pub fn new(
         settings: LauncherSettings,
         palette: Palette,

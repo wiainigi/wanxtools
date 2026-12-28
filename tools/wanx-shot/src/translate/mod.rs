@@ -94,6 +94,17 @@ fn engine_lock() -> &'static Mutex<Option<Translator>> {
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
+/// 估算翻译模型加载后的常驻内存（字节）；未加载时为 0。
+pub(crate) fn memory_estimate_bytes() -> u64 {
+    // 引擎锁被占用说明正在加载或推理，此时模型必然已加载（按已加载估算）。
+    let loaded = engine_lock().try_lock().map(|g| g.is_some()).unwrap_or(true);
+    if loaded {
+        (MODEL_SIZE_MB + 64) * 1024 * 1024
+    } else {
+        0
+    }
+}
+
 /// 翻译模型空闲自动释放阈值：长时间不翻译时卸载 ONNX 会话，释放其推理内存。
 const MODEL_IDLE_RELEASE: Duration = Duration::from_secs(300);
 /// 空闲检查间隔。

@@ -125,6 +125,21 @@ fn install_rules(settings: &KeymapSettings) {
     *lock_rules() = compiled;
 }
 
+/// 估算按键工具当前常驻内存（映射规则表、按键回显窗口与待显示队列等），供工具箱显示。
+pub fn memory_estimate_bytes() -> u64 {
+    let mut bytes: u64 = 512 * 1024;
+    if let Ok(g) = RULES.try_lock() {
+        bytes += (std::mem::size_of::<Compiled>()
+            + g.singles.capacity() * std::mem::size_of::<(u32, u32, u8)>()
+            + g.combos.capacity() * std::mem::size_of::<(Vec<u32>, Vec<u32>, u8)>())
+            as u64;
+        for (from, to, _) in &g.combos {
+            bytes += (from.capacity() + to.capacity()) as u64 * std::mem::size_of::<u32>() as u64;
+        }
+    }
+    bytes + crate::echo::memory_estimate_bytes()
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;

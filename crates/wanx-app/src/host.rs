@@ -125,6 +125,35 @@ impl HostWindows {
         self.todo_shared.lock().ok().and_then(|g| g.clone())
     }
 
+    /// 待办记事当前存活的 GPUI 窗口统计：(主胶囊, 管理菜单, 对象小胶囊数, 编辑窗口数)。
+    pub(crate) fn todo_view_counts(&self) -> (bool, bool, usize, usize) {
+        let capsule = self
+            .todo_capsule_view
+            .lock()
+            .ok()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let popup = self
+            .todo_popup_view
+            .lock()
+            .ok()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let items = self
+            .todo_item_views
+            .lock()
+            .ok()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let editors = self
+            .todo_editor_views
+            .lock()
+            .ok()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        (capsule, popup, items, editors)
+    }
+
     fn todo_capsule_hwnd(&self) -> Option<isize> {
         self.todo_capsule_hwnd.lock().ok().and_then(|g| *g)
     }

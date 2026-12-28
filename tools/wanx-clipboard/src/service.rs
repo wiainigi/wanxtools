@@ -368,6 +368,8 @@ mod platform {
     }
 
     static TIP_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// 面板线程当前状态估算内存（字节），由面板线程在数据刷新时更新。
+    static MEM_BYTES: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
         static STATE: RefCell<PanelState> = RefCell::new(PanelState::new());
@@ -375,6 +377,41 @@ mod platform {
         /// `WM_IME_*` 消息，若处理函数再次定位会无限递归导致线程栈溢出。
         static IME_PLACING: Cell<bool> = const { Cell::new(false) };
         static TIP_DATA: RefCell<TipData> = RefCell::new(TipData { text: String::new() });
+    }
+
+    fn estimate_state_bytes(st: &PanelState) -> u64 {
+        let mut bytes = std::mem::size_of::<PanelState>() as u64;
+        bytes += st.root.as_os_str().len() as u64;
+        bytes += st.groups.capacity() as u64 * std::mem::size_of::<ClipGroup>() as u64;
+        for g in &st.groups {
+            bytes += (g.id.capacity() + g.name.capacity()) as u64;
+        }
+        bytes += st.items.capacity() as u64 * std::mem::size_of::<ClipItem>() as u64;
+        for it in &st.items {
+            bytes += (it.id.capacity()
+                + it.text.capacity()
+                + it.name.capacity()
+                + it.image_path.capacity()) as u64;
+        }
+        bytes += st.view.capacity() as u64 * std::mem::size_of::<usize>() as u64;
+        bytes += st.query.capacity() as u64;
+        bytes += st.selection.capacity() as u64 * std::mem::size_of::<String>() as u64
+            + st.selection.iter().map(|s| s.capacity() as u64).sum::<u64>();
+        bytes += st.notice.as_ref().map_or(0, |s| s.capacity() as u64);
+        if let Some(m) = &st.context_menu {
+            bytes += std::mem::size_of::<ClipContextMenu>() as u64 + m.item_id.capacity() as u64;
+            bytes += m.entries.capacity() as u64 * std::mem::size_of::<ClipMenuEntry>() as u64;
+            for e in &m.entries {
+                if let ClipMenuEntry::Item { label, action } = e {
+                    bytes += label.capacity() as u64;
+                    if let ClipMenuAction::DeleteMany(ids) = action {
+                        bytes += ids.capacity() as u64 * std::mem::size_of::<String>() as u64;
+                        bytes += ids.iter().map(|s| s.capacity() as u64).sum::<u64>();
+                    }
+                }
+            }
+        }
+        bytes
     }
 
     fn rebuild_view(st: &mut PanelState) {
@@ -418,6 +455,7 @@ mod platform {
                 st.select_anchor = None;
             }
         }
+        MEM_BYTES.store(estimate_state_bytes(st), Ordering::Relaxed);
     }
 
     fn clear_selection(st: &mut PanelState) {
@@ -3349,6 +3387,11 @@ mod platform {
         }
     }
 
+    /// 估算剪贴板面板当前加载的分组 / 条目数据占用字节（供工具箱显示）。
+    pub fn memory_estimate_bytes() -> u64 {
+        MEM_BYTES.load(Ordering::Relaxed)
+    }
+
     pub struct ClipboardService {
         thread: Option<JoinHandle<()>>,
         /// 专用低级键盘钩子线程；与面板 UI 线程隔离，避免 UI 操作导致钩子失效。
@@ -3453,6 +3496,11 @@ mod platform {
     pub fn take_panel_size_request() -> Option<(u32, u32)> {
         None
     }
+    pub fn memory_estimate_bytes() -> u64 {
+        0
+    }
 }
 
-pub use platform::{ClipboardService, take_open_settings_request, take_panel_size_request};
+pub use platform::{
+    ClipboardService, memory_estimate_bytes, take_open_settings_request, take_panel_size_request,
+};

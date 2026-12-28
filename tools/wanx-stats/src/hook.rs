@@ -187,6 +187,42 @@ mod platform {
                 let _ = ack_rx.recv_timeout(Duration::from_secs(2));
             }
         }
+
+        /// 估算统计快照数据当前占用内存（字节），供工具箱显示。
+        pub fn memory_estimate_bytes(&self) -> u64 {
+            let Ok(snap) = self.shared.lock() else {
+                return 0;
+            };
+            // 映射表按每个条目（键字符串 + 值 + 树节点开销）粗估。
+            let entry = (std::mem::size_of::<String>() + 64) as u64;
+            let mut bytes = std::mem::size_of::<StatsSnapshot>() as u64;
+            bytes += snap.mouse.days.len() as u64
+                * (entry + std::mem::size_of::<MouseCounts>() as u64);
+            bytes += snap.mouse.heat.capacity() as u64 * std::mem::size_of::<u64>() as u64;
+            for k in snap.keyboard.keys.keys() {
+                bytes += entry + k.capacity() as u64;
+            }
+            for (day, d) in &snap.keyboard.days {
+                bytes += entry
+                    + day.capacity() as u64
+                    + std::mem::size_of::<crate::data::KeyboardDay>() as u64;
+                for k in d.keys.keys() {
+                    bytes += entry + k.capacity() as u64;
+                }
+            }
+            for k in snap.apps.total_apps.keys() {
+                bytes += entry + k.capacity() as u64;
+            }
+            for (day, d) in &snap.apps.days {
+                bytes += entry
+                    + day.capacity() as u64
+                    + std::mem::size_of::<crate::apps::AppDay>() as u64;
+                for k in d.apps.keys() {
+                    bytes += entry + k.capacity() as u64;
+                }
+            }
+            bytes
+        }
     }
 
     impl Drop for StatsService {
@@ -773,6 +809,9 @@ mod platform {
             StatsSnapshot::default()
         }
         pub fn flush_now(&self) {}
+        pub fn memory_estimate_bytes(&self) -> u64 {
+            0
+        }
     }
 }
 

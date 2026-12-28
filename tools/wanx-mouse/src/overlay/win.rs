@@ -53,10 +53,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HMENU, HTTRANSPARENT,
     HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
-    PeekMessageW, QS_ALLINPUT, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_ERASEBKGND,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    PeekMessageW, QS_ALLINPUT, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -66,6 +66,8 @@ const WAIT_TIMEOUT: u32 = 258;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 const CLASS_NAME: &str = "WanxMouseOverlayWindow";
+/// 视觉特效全部结束且无交互后，延迟释放全屏交换链与图形设备的秒数。
+const IDLE_RELEASE_SECS: f64 = 30.0;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -210,7 +212,6 @@ fn create_window() -> Result<*mut c_void, String> {
 struct Gfx {
     _width: u32,
     _height: u32,
-    scale: f32,
     _device: ID3D11Device,
     _context: ID3D11DeviceContext,
     d2d_factory: ID2D1Factory1,
@@ -343,7 +344,6 @@ impl Gfx {
             let mut gfx = Self {
                 _width: width,
                 _height: height,
-                scale,
                 _device: device,
                 _context: context,
                 d2d_factory,
@@ -422,45 +422,92 @@ impl Gfx {
     }
 }
 
+/// 估算当前叠加层图形资源占用：两块全屏交换链后备缓冲 + D3D11/Direct2D/DirectComposition 设备与管线。
+fn gfx_memory_estimate(metrics: (i32, i32, i32, i32)) -> u64 {
+    let (_, _, w, h) = metrics;
+    let pixels = (w.max(1) as u64).saturating_mul(h.max(1) as u64);
+    pixels.saturating_mul(4).saturating_mul(2) + 28 * 1024 * 1024
+}
+
+/// 释放全屏交换链、D3D11/Direct2D/DirectComposition 资源并隐藏叠加层窗口。
+fn release_overlay(hwnd: *mut c_void, gfx: &mut Option<Gfx>, shown: &mut bool) {
+    if *shown {
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        *shown = false;
+    }
+    let _ = gfx.take();
+}
+
+/// 按需创建图形资源并显示叠加层窗口。
+fn ensure_overlay(
+    hwnd: *mut c_void,
+    gfx: &mut Option<Gfx>,
+    shown: &mut bool,
+    metrics: (i32, i32, i32, i32),
+    scale: f32,
+) -> Result<(), String> {
+    if !*shown {
+        let (x, y, w, h) = metrics;
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        *shown = true;
+    }
+    if gfx.is_none() {
+        let (_, _, w, h) = metrics;
+        match Gfx::new(hwnd, w.max(1) as u32, h.max(1) as u32, scale) {
+            Ok(g) => *gfx = Some(g),
+            Err(e) => {
+                // 创建失败时恢复隐藏状态，避免留下空窗口。
+                unsafe {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                *shown = false;
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn thread_main(
     shared: Arc<OverlayShared>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     let hwnd = create_window()?;
-    let (vx, vy, vw, vh) = overlay_rect();
-    let scale = system_dpi_scale();
+    let mut current_metrics = overlay_rect();
+    let mut scale = system_dpi_scale();
     let initial_settings = shared.take_pending_settings().unwrap_or_default();
 
-    let mut gfx = match Gfx::new(hwnd, vw as u32, vh as u32, scale) {
-        Ok(g) => g,
-        Err(e) => {
-            unsafe {
-                DestroyWindow(hwnd);
-            }
-            return Err(e);
-        }
-    };
-    let mut scene = Scene::new(initial_settings, vx, vy, vw as f32, vh as f32, scale);
+    // 启动时不创建 D3D/D2D/DirectComposition 与全屏交换链，仅保留隐藏的
+    // 点击穿透窗口用于接收唤醒消息；首次需要显示视觉特效时再按需创建。
+    let mut gfx: Option<Gfx> = None;
+    let mut shown = false;
+    let mut scene = Scene::new(
+        initial_settings,
+        current_metrics.0,
+        current_metrics.1,
+        current_metrics.2 as f32,
+        current_metrics.3 as f32,
+        scale,
+    );
     shared.set_hwnd(hwnd as isize);
-    unsafe {
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            vx,
-            vy,
-            vw,
-            vh,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-    // 先提交一帧全透明画面，再通知调用方叠加层就绪。
-    gfx.render(&scene);
     let _ = init_tx.send(Ok(()));
 
-    let mut dirty = true;
+    let mut dirty = false;
     let mut last_paused = scene.paused;
-    let mut current_metrics = (vx, vy, vw, vh);
+    let mut idle_since: Option<f64> = None;
     let mut inputs: Vec<(f64, OverlayInput)> = Vec::new();
     loop {
         if shared.stop_requested() {
@@ -469,20 +516,14 @@ fn thread_main(
         let metrics = overlay_rect();
         if metrics != current_metrics {
             current_metrics = metrics;
+            release_overlay(hwnd, &mut gfx, &mut shown);
             let (nx, ny, nw, nh) = metrics;
             unsafe {
                 SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, nw, nh, SWP_NOACTIVATE);
             }
-            drop(gfx);
-            match Gfx::new(hwnd, nw as u32, nh as u32, system_dpi_scale()) {
-                Ok(g) => {
-                    gfx = g;
-                    scene.set_viewport(nx, ny, nw as f32, nh as f32, gfx.scale);
-                }
-                Err(e) => {
-                    return Err(format!("显示器变更后重建叠加层失败：{e}"));
-                }
-            }
+            scale = system_dpi_scale();
+            scene.set_viewport(nx, ny, nw as f32, nh as f32, scale);
+            idle_since = None;
             dirty = true;
         }
 
@@ -497,6 +538,9 @@ fn thread_main(
             dirty = true;
         }
         shared.take_input(&mut inputs);
+        if !inputs.is_empty() {
+            idle_since = None;
+        }
         for (ts, input) in inputs.drain(..) {
             match input {
                 OverlayInput::Move { x, y } => scene.push_move(x, y, ts),
@@ -525,12 +569,61 @@ fn thread_main(
         let now = super::now_secs();
         scene.advance(now);
         let continuous = scene.needs_continuous();
-        if dirty || continuous {
-            gfx.render(&scene);
+        let visuals_active = shared.visuals_active();
+        // 荧光笔是随光标持久显示的视觉；开启且光标已就位时保留叠加层，避免改变观感。
+        let persistent_cursor =
+            !scene.paused && scene.settings.highlighter_enabled && scene.cursor.is_some();
+        let want_visible = visuals_active && !scene.paused && (continuous || persistent_cursor);
+
+        if !visuals_active || scene.paused {
+            // 全部视觉特效关闭或进入全屏暂停：立即释放图形资源。
+            release_overlay(hwnd, &mut gfx, &mut shown);
+            idle_since = None;
             dirty = false;
+        } else if dirty && want_visible {
+            if let Err(e) = ensure_overlay(hwnd, &mut gfx, &mut shown, current_metrics, scale) {
+                release_overlay(hwnd, &mut gfx, &mut shown);
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                return Err(e);
+            }
         }
 
-        let timeout = if continuous { 4 } else { INFINITE };
+        if dirty && gfx.is_some() {
+            if let Some(g) = gfx.as_mut() {
+                g.render(&scene);
+            }
+            dirty = false;
+        }
+        shared.set_gfx_bytes(if gfx.is_some() {
+            gfx_memory_estimate(current_metrics)
+        } else {
+            0
+        });
+
+        if want_visible {
+            idle_since = None;
+        } else if gfx.is_some() {
+            let _ = *idle_since.get_or_insert(now);
+        } else {
+            idle_since = None;
+        }
+
+        let timeout = if continuous {
+            4
+        } else if let Some(since) = idle_since {
+            let remain = IDLE_RELEASE_SECS - (super::now_secs() - since);
+            if remain <= 0.0 {
+                release_overlay(hwnd, &mut gfx, &mut shown);
+                idle_since = None;
+                INFINITE
+            } else {
+                (remain * 1000.0).ceil().max(1.0) as u32
+            }
+        } else {
+            INFINITE
+        };
         let wait = unsafe { MsgWaitForMultipleObjects(0, ptr::null(), 0, timeout, QS_ALLINPUT) };
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         loop {
@@ -548,11 +641,18 @@ fn thread_main(
             }
         }
         if wait == WAIT_TIMEOUT {
-            dirty = true;
+            if continuous {
+                dirty = true;
+            } else if idle_since.is_some_and(|since| super::now_secs() - since >= IDLE_RELEASE_SECS)
+            {
+                release_overlay(hwnd, &mut gfx, &mut shown);
+                idle_since = None;
+                shared.set_gfx_bytes(0);
+            }
         }
     }
 
-    drop(gfx);
+    release_overlay(hwnd, &mut gfx, &mut shown);
     unsafe {
         DestroyWindow(hwnd);
     }

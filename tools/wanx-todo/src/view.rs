@@ -309,6 +309,30 @@ impl TodoShared {
         self.editors.values().filter(|e| !e.closing).count()
     }
 
+    /// 估算待办共享数据（对象条目、编辑状态与悬停/动画表等）当前占用字节，供工具箱显示。
+    pub fn memory_estimate_bytes(&self) -> u64 {
+        let t_item = std::mem::size_of::<crate::store::TodoItem>() as u64;
+        let t_entry = std::mem::size_of::<crate::store::TodoEntry>() as u64;
+        let mut bytes = std::mem::size_of::<Self>() as u64;
+        bytes += self.data.items.capacity() as u64 * t_item;
+        for it in &self.data.items {
+            bytes += (it.title.capacity() + it.content.capacity()) as u64;
+            bytes += it.entries.capacity() as u64 * t_entry;
+            bytes += it.entries.iter().map(|e| e.text.capacity() as u64).sum::<u64>();
+        }
+        bytes += self.editors.len() as u64
+            * (std::mem::size_of::<EditorWindow>() as u64 + std::mem::size_of::<u64>() as u64 + 16);
+        bytes += (self.item_capsule_hover.len()
+            + self.item_close_hover.len()
+            + self.item_expand.len()
+            + self.item_expand_target.len()
+            + self.item_w.len()
+            + self.item_anim_y.len()
+            + self.item_hwnd.len()) as u64
+            * 48;
+        bytes
+    }
+
     /// 关闭指定对象的编辑窗口（播放折叠动画，动画结束后由宿主隐藏窗口并移除状态）。
     pub fn close_editor(&mut self, id: u64) -> bool {
         let Some(editor) = self.editors.get_mut(&id) else {

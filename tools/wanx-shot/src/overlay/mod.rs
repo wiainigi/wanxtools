@@ -4095,6 +4095,59 @@ impl Engine {
         self as *const Engine as isize
     }
 
+    /// 估算截图引擎当前常驻内存（截图会话缓冲、贴图、录制缓冲等），字节。
+    fn memory_estimate_bytes(&self) -> u64 {
+        fn dib_bytes(d: &Dib) -> u64 {
+            (d.w.max(0) as u64)
+                .saturating_mul(d.h.max(0) as u64)
+                .saturating_mul(4)
+        }
+        fn image_bytes(img: &ImageBuf) -> u64 {
+            img.px.capacity() as u64 * std::mem::size_of::<u32>() as u64
+        }
+        // 线程、隐藏消息窗口与基础状态开销。
+        let mut bytes: u64 = 1024 * 1024;
+        if let Some(s) = &self.session {
+            bytes += image_bytes(&s.shot)
+                + dib_bytes(&s.shot_dib)
+                + dib_bytes(&s.dim_dib)
+                + dib_bytes(&s.back);
+            if let Some(d) = &s.dialog_bg {
+                bytes += dib_bytes(d);
+            }
+            if let Some(d) = &s.mag_dib {
+                bytes += dib_bytes(d);
+            }
+            if let Mode::Editing(edit) = &s.mode {
+                bytes += image_bytes(&edit.base);
+                if let Some(c) = &edit.comp {
+                    bytes += dib_bytes(c);
+                }
+                bytes += edit.objects.capacity() as u64 * 96;
+            }
+        }
+        for p in &self.pins {
+            bytes += image_bytes(&p.image);
+            if let Some(c) = &p.comp {
+                bytes += dib_bytes(c);
+            }
+            if let Some(x) = &p.xf {
+                bytes += dib_bytes(x);
+            }
+            bytes += p.objects.capacity() as u64 * 96;
+            if let Some(t) = &p.translated {
+                bytes += t.len() as u64 * 128;
+            }
+        }
+        if let Some(rec) = &self.rec {
+            match &rec.kind {
+                RecKind::Gif(g) => bytes += g.memory_estimate_bytes() as u64,
+                RecKind::Video(_) => bytes += 2 * 1024 * 1024,
+            }
+        }
+        bytes
+    }
+
     // ── 抓取生命周期 ──
 
     fn start_capture(&mut self, translate: bool, quick_pin: bool) {
@@ -7958,14 +8011,21 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
                 .ctrl_hwnd
                 .store(ctrl as isize, std::sync::atomic::Ordering::Release);
             crate::set_fast_ctrl(ctrl as isize);
+            shared
+                .mem_bytes
+                .store(unsafe { (*engine).memory_estimate_bytes() }, Ordering::Release);
             let _ = init_tx.send(Ok(())).ok();
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    shared
+                        .mem_bytes
+                        .store((*engine).memory_estimate_bytes(), Ordering::Release);
                 }
             }
+            shared.mem_bytes.store(0, Ordering::Release);
             shared
                 .ctrl_hwnd
                 .store(0, std::sync::atomic::Ordering::Release);
