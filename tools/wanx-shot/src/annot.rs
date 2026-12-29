@@ -11,6 +11,8 @@ use windows_sys::Win32::Graphics::Gdi::HDC;
 pub const STROKE_WIDTH: f32 = 3.0;
 pub const HIGHLIGHT_WIDTH: f32 = 18.0;
 pub const MOSAIC_WIDTH: f32 = 26.0;
+/// 橡皮擦默认擦除直径（像素）。
+pub const ERASER_WIDTH: f32 = 24.0;
 const TEXT_LINE_FACTOR: f32 = 1.35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,7 @@ impl Tool {
         match self {
             Tool::Highlighter => HIGHLIGHT_WIDTH,
             Tool::Mosaic => MOSAIC_WIDTH,
+            Tool::Eraser => ERASER_WIDTH,
             _ => STROKE_WIDTH,
         }
     }
@@ -54,6 +57,15 @@ impl Tool {
             Tool::Text => Some("text"),
             Tool::Number => Some("number"),
             _ => None,
+        }
+    }
+
+    /// 屏幕标注工具栏使用的样式键：在 `key()` 基础上额外包含橡皮擦（擦除大小可调），
+    /// 截图 / 贴图工具栏的橡皮擦是对象删除，不显示绘制设置栏。
+    pub fn annot_key(self) -> Option<&'static str> {
+        match self {
+            Tool::Eraser => Some("eraser"),
+            _ => self.key(),
         }
     }
 }
@@ -998,6 +1010,7 @@ pub fn compose_into(dib: &mut Dib, base: &ImageBuf, objects: &[Anno]) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    Cursor,
     Brush,
     Rect,
     Ellipse,
@@ -1011,6 +1024,7 @@ pub enum Icon {
     LongShot,
     Pin,
     Whiteboard,
+    Blackboard,
     Gif,
     Video,
     Qr,
@@ -1028,6 +1042,40 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
     let y0 = cy - 9;
     let rect = |x: i32, y: i32, w: i32, h: i32| Rect::new(x0 + x, y0 + y, w, h);
     match icon {
+        Icon::Cursor => {
+            // 标准鼠标箭头指针：实心经典斜向箭头（尖角在左上，尾柄朝右下）
+            let pts = [
+                POINT {
+                    x: x0 + 4,
+                    y: y0 + 1,
+                },
+                POINT {
+                    x: x0 + 4,
+                    y: y0 + 15,
+                },
+                POINT {
+                    x: x0 + 7,
+                    y: y0 + 12,
+                },
+                POINT {
+                    x: x0 + 9,
+                    y: y0 + 16,
+                },
+                POINT {
+                    x: x0 + 11,
+                    y: y0 + 15,
+                },
+                POINT {
+                    x: x0 + 9,
+                    y: y0 + 11,
+                },
+                POINT {
+                    x: x0 + 13,
+                    y: y0 + 11,
+                },
+            ];
+            fill_polygon(hdc, &pts, color);
+        }
         Icon::Brush => {
             // 斜向画笔（笔杆 + 笔尖）：指向左下的铅笔造型
             let pts = [
@@ -1229,6 +1277,12 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
             draw_line(hdc, x0 + 9, y0 + 13, x0 + 9, y0 + 15, 2, color);
             draw_line(hdc, x0 + 5, y0 + 17, x0 + 13, y0 + 17, lw, color);
         }
+        Icon::Blackboard => {
+            // 黑板：实心深色板面（与空心线框白板区分）+ 底部支架
+            round_rect(hdc, rect(1, 2, 16, 11), 1, Some(color), None);
+            draw_line(hdc, x0 + 9, y0 + 13, x0 + 9, y0 + 15, 2, color);
+            draw_line(hdc, x0 + 5, y0 + 17, x0 + 13, y0 + 17, lw, color);
+        }
         Icon::Clear => {
             // 清屏（清空）：垃圾桶造型——桶盖 + 提手 + 桶身 + 内部竖线
             draw_line(hdc, x0 + 2, y0 + 5, x0 + 16, y0 + 5, lw, color);
@@ -1323,6 +1377,5 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
                 fill_rect(hdc, Rect::new(cx + dx - 1, cy - 1, 3, 3), color);
             }
         }
-
     }
 }

@@ -120,8 +120,7 @@ unsafe fn explorer_selection(
             let Ok(provider) = disp.cast::<IServiceProvider>() else {
                 continue;
             };
-            let Ok(browser) = provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
-            else {
+            let Ok(browser) = provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
                 continue;
             };
             let Ok(hwnd) = browser.GetWindow() else {
@@ -147,12 +146,13 @@ unsafe fn desktop_selection(
     unsafe {
         let loc = VARIANT::default();
         let mut hwnd = 0i32;
-        let disp =
-            shell
-                .FindWindowSW(&loc, &loc, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
-                .ok()?;
+        let disp = shell
+            .FindWindowSW(&loc, &loc, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
+            .ok()?;
         let provider = disp.cast::<IServiceProvider>().ok()?;
-        let browser = provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser).ok()?;
+        let browser = provider
+            .QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
+            .ok()?;
         browser_selection_paths(&browser)
     }
 }
@@ -276,9 +276,8 @@ fn window_class(hwnd: HWND) -> Option<String> {
 
 /// 顶层窗口是否为桌面宿主（Progman / WorkerW）。
 fn is_desktop_window(root: HWND) -> bool {
-    window_class(root).is_some_and(|c| {
-        c.eq_ignore_ascii_case("Progman") || c.eq_ignore_ascii_case("WorkerW")
-    })
+    window_class(root)
+        .is_some_and(|c| c.eq_ignore_ascii_case("Progman") || c.eq_ignore_ascii_case("WorkerW"))
 }
 
 /// 窗口所属进程是否为当前 WanxTools 进程。
@@ -308,7 +307,9 @@ unsafe fn process_exe_path(hwnd: HWND) -> Option<PathBuf> {
         if ok == 0 || len == 0 {
             return None;
         }
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        Some(PathBuf::from(String::from_utf16_lossy(
+            &buf[..len as usize],
+        )))
     }
 }
 

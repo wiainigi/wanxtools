@@ -146,7 +146,9 @@ impl GifRecorder {
         bytes += self.prev.as_ref().map_or(0, |v| v.capacity());
         bytes += self.scratch.as_ref().map_or(0, |v| v.capacity());
         bytes += self.grab.as_ref().map_or(0, |d| {
-            (d.w.max(0) as usize).saturating_mul(d.h.max(0) as usize).saturating_mul(4)
+            (d.w.max(0) as usize)
+                .saturating_mul(d.h.max(0) as usize)
+                .saturating_mul(4)
         });
         if self.pending.is_some() {
             bytes += frame;

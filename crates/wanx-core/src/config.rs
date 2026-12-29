@@ -266,7 +266,7 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         id: "translate_tool",
-        name: "翻译工具",
+        name: "查词工具",
         group: "工具设置",
         description: "内置汉英双向轻量词典：汉译英显示音标并支持英文朗读，英译汉显示拼音；未收录时回退本地离线翻译模型",
         default_shortcut: Some("alt-a"),
@@ -811,17 +811,27 @@ mod tests {
             Some("ctrl-f2")
         );
         let routes = cfg.active_shortcuts();
-        assert!(routes
-            .iter()
-            .any(|(s, id)| s == "ctrl-f1" && id == "screenshot_quick_pin"));
-        assert!(routes
-            .iter()
-            .any(|(s, id)| s == "alt-f2" && id == "screenshot_file_pin"));
-        assert!(routes
-            .iter()
-            .any(|(s, id)| s == "ctrl-f2" && id == "screenshot_last_pin"));
+        assert!(
+            routes
+                .iter()
+                .any(|(s, id)| s == "ctrl-f1" && id == "screenshot_quick_pin")
+        );
+        assert!(
+            routes
+                .iter()
+                .any(|(s, id)| s == "alt-f2" && id == "screenshot_file_pin")
+        );
+        assert!(
+            routes
+                .iter()
+                .any(|(s, id)| s == "ctrl-f2" && id == "screenshot_last_pin")
+        );
         assert!(cfg.enabled_tools().iter().all(|m| !m.hidden));
-        assert!(cfg.enabled_tools().iter().all(|m| m.id != "screenshot_translate"));
+        assert!(
+            cfg.enabled_tools()
+                .iter()
+                .all(|m| m.id != "screenshot_translate")
+        );
 
         // 旧配置升级时自动补齐隐藏快捷键项；旧默认 Ctrl+F1 的截图翻译迁移到 Ctrl+Shift+F1。
         let mut legacy: Config = serde_json::from_str(
@@ -858,10 +868,12 @@ mod tests {
                 old.tool("screenshot_file_pin").shortcut.as_deref(),
                 Some("alt-f2")
             );
-            old.tools.get_mut("screenshot_file_pin").unwrap().shortcut =
-                Some("alt-p".to_string());
+            old.tools.get_mut("screenshot_file_pin").unwrap().shortcut = Some("alt-p".to_string());
             old.normalize();
-            assert_eq!(old.tool("screenshot_file_pin").shortcut.as_deref(), Some("alt-p"));
+            assert_eq!(
+                old.tool("screenshot_file_pin").shortcut.as_deref(),
+                Some("alt-p")
+            );
         }
         // 已迁移过旧默认（保留 legacy 标记）的配置仍会迁移到 Alt+F2。
         let mut shift_migrated: Config = serde_json::from_str(
@@ -870,15 +882,24 @@ mod tests {
         .unwrap();
         shift_migrated.normalize();
         assert_eq!(
-            shift_migrated.tool("screenshot_file_pin").shortcut.as_deref(),
+            shift_migrated
+                .tool("screenshot_file_pin")
+                .shortcut
+                .as_deref(),
             Some("alt-f2")
         );
         // 用户迁移后手动选择的 Shift+F2 不再被覆盖。
-        shift_migrated.tools.get_mut("screenshot_file_pin").unwrap().shortcut =
-            Some("shift-f2".to_string());
+        shift_migrated
+            .tools
+            .get_mut("screenshot_file_pin")
+            .unwrap()
+            .shortcut = Some("shift-f2".to_string());
         shift_migrated.normalize();
         assert_eq!(
-            shift_migrated.tool("screenshot_file_pin").shortcut.as_deref(),
+            shift_migrated
+                .tool("screenshot_file_pin")
+                .shortcut
+                .as_deref(),
             Some("shift-f2")
         );
 
@@ -904,7 +925,15 @@ mod tests {
         let translate = cfg.tool("translate_tool");
         assert_eq!(translate.shortcut.as_deref(), Some("alt-a"));
         assert!(translate.enabled);
-        assert!(cfg.active_shortcuts().iter().any(|(_, id)| id == "screen_annotation"));
-        assert!(cfg.active_shortcuts().iter().any(|(_, id)| id == "translate_tool"));
+        assert!(
+            cfg.active_shortcuts()
+                .iter()
+                .any(|(_, id)| id == "screen_annotation")
+        );
+        assert!(
+            cfg.active_shortcuts()
+                .iter()
+                .any(|(_, id)| id == "translate_tool")
+        );
     }
 }

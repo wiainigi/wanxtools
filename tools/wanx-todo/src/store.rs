@@ -138,7 +138,10 @@ impl TodoData {
                 item.content.clear();
             }
         }
-        let mut next_entry = self.next_entry_id.max(max_entry_id.saturating_add(1)).max(1);
+        let mut next_entry = self
+            .next_entry_id
+            .max(max_entry_id.saturating_add(1))
+            .max(1);
         for item in &mut self.items {
             for e in &mut item.entries {
                 if e.id == 0 {
@@ -286,7 +289,8 @@ impl TodoData {
         } else {
             target_now
         };
-        item.entries.insert(insert_at.min(item.entries.len()), moved);
+        item.entries
+            .insert(insert_at.min(item.entries.len()), moved);
         true
     }
 

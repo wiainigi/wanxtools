@@ -9,12 +9,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use wanx_launcher::{
-    LaunchHistoryEntry, LauncherCommand, LauncherSettings, LauncherView, QuickLaunchItem,
-};
 use wanx_clipboard::{ClipboardService, ClipboardSettings};
 use wanx_health::{HealthService, HealthSettings};
 use wanx_keymap::{KeymapService, KeymapSettings};
+use wanx_launcher::{
+    LaunchHistoryEntry, LauncherCommand, LauncherSettings, LauncherView, QuickLaunchItem,
+};
 use wanx_mouse::MouseSettings;
 use wanx_shot::{ShotService, ShotSettings};
 use wanx_stats::{StatsService, StatsSettings, StatsSnapshot};
@@ -512,11 +512,10 @@ pub fn update_appearance(windows: &HostWindows, cx: &mut App, palette: Palette) 
 
 /// 窗口透明度（0 = 完全不透明，越大越透明）换算为分层窗口使用的不透明度 alpha。
 fn launcher_alpha(transparency: f32) -> f32 {
-    (1.0
-        - transparency.clamp(
-            wanx_launcher::LAUNCHER_TRANSPARENCY_MIN,
-            wanx_launcher::LAUNCHER_TRANSPARENCY_MAX,
-        ))
+    (1.0 - transparency.clamp(
+        wanx_launcher::LAUNCHER_TRANSPARENCY_MIN,
+        wanx_launcher::LAUNCHER_TRANSPARENCY_MAX,
+    ))
     .clamp(0.35, 1.0)
 }
 
@@ -1196,14 +1195,22 @@ pub fn unmount_todo(windows: &HostWindows, cx: &mut App) {
             window.remove_window();
         });
     }
-    let popup = windows.todo_popup_view.lock().ok().and_then(|mut g| g.take());
+    let popup = windows
+        .todo_popup_view
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
     if let Some(handle) = popup {
         let _ = handle.update(cx, |_, window, _cx| {
             window.remove_window();
         });
     }
     // 移除全部小胶囊共用的覆盖层窗口。
-    let items = windows.todo_items_view.lock().ok().and_then(|mut g| g.take());
+    let items = windows
+        .todo_items_view
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
     if let Some(handle) = items {
         let _ = handle.update(cx, |_, window, _cx| {
             window.remove_window();
@@ -1542,10 +1549,7 @@ pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
         geometry_dirty = true;
         if !still {
             wanx_todo::set_anim_active(false);
-            let need_refresh = shared
-                .lock()
-                .map(|g| !g.shows_items())
-                .unwrap_or(false);
+            let need_refresh = shared.lock().map(|g| !g.shows_items()).unwrap_or(false);
             if need_refresh {
                 wanx_todo::request_refresh();
             }
@@ -1725,11 +1729,7 @@ fn sync_todo_editor_windows(windows: &HostWindows, cx: &mut App) {
         let Ok(mut map) = windows.todo_editor_views.lock() else {
             return;
         };
-        let stale_ids: Vec<u64> = map
-            .keys()
-            .copied()
-            .filter(|id| !ids.contains(id))
-            .collect();
+        let stale_ids: Vec<u64> = map.keys().copied().filter(|id| !ids.contains(id)).collect();
         stale_ids
             .into_iter()
             .filter_map(|id| map.remove(&id).map(|h| (id, h)))
@@ -1787,10 +1787,7 @@ pub fn apply_todo_fullscreen(windows: &HostWindows, _cx: &mut App) {
     let Some(shared) = windows.todo_shared() else {
         return;
     };
-    let hidden = shared
-        .lock()
-        .map(|g| g.hidden_fullscreen)
-        .unwrap_or(false);
+    let hidden = shared.lock().map(|g| g.hidden_fullscreen).unwrap_or(false);
     if hidden {
         close_todo_popup(windows);
         if let Some(hwnd) = windows.todo_capsule_hwnd() {
@@ -1864,10 +1861,7 @@ pub fn open_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
         .ok()
         .and_then(|map| map.get(&id).copied());
     if let Some(handle) = handle {
-        let already_open = shared
-            .lock()
-            .map(|g| g.is_editing(id))
-            .unwrap_or(false);
+        let already_open = shared.lock().map(|g| g.is_editing(id)).unwrap_or(false);
         if already_open {
             if let Some(hwnd) = windows.todo_editor_hwnd_for(id) {
                 if hwnd != 0 {
@@ -2091,6 +2085,11 @@ pub fn poll_todo_editor_blur(windows: &HostWindows, cx: &mut App) {
     }
     let fg = win32::foreground_hwnd();
     if fg == 0 {
+        return;
+    }
+    // 前景为本进程任意 WanxTools 窗口（剪贴板面板、设置页、翻译面板等）时视为工具内部切换，
+    // 不按失焦关闭编辑窗口，避免编辑内容时 Alt+~ 呼出剪切板导致子胶囊编辑窗口直接关闭。
+    if win32::foreground_is_self_process() {
         return;
     }
     if let Some(popup) = windows.todo_popup_hwnd() {

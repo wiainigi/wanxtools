@@ -30,14 +30,14 @@ mod platform {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer,
-        LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
+        KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
         SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
         SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, TranslateMessage, UnregisterClassW, CREATESTRUCTW, WM_CREATE,
-        WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SystemParametersInfoW, TranslateMessage, UnregisterClassW, WM_CREATE, WM_DESTROY, WM_PAINT,
+        WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_APP: u32 = 0x8000;
@@ -82,100 +82,100 @@ mod platform {
         r | (g << 8) | (b << 16)
     }
 
-/// 将 Windows 虚拟键码转换为回显用的可读按键名。
-fn echo_key_label(vk: u32) -> String {
-    if vk == 0 || vk > 0xFF {
-        return format!("VK_{vk:02X}");
+    /// 将 Windows 虚拟键码转换为回显用的可读按键名。
+    fn echo_key_label(vk: u32) -> String {
+        if vk == 0 || vk > 0xFF {
+            return format!("VK_{vk:02X}");
+        }
+        let vk = vk as u8;
+        match vk {
+            0x08 => "Backspace".into(),
+            0x09 => "Tab".into(),
+            0x0D => "Enter".into(),
+            0x10 => "Shift".into(),
+            0x11 => "Ctrl".into(),
+            0x12 => "Alt".into(),
+            0x13 => "Pause".into(),
+            0x14 => "CapsLock".into(),
+            0x1B => "Esc".into(),
+            0x20 => "Space".into(),
+            0x21 => "PageUp".into(),
+            0x22 => "PageDown".into(),
+            0x23 => "End".into(),
+            0x24 => "Home".into(),
+            0x25 => "←".into(),
+            0x26 => "↑".into(),
+            0x27 => "→".into(),
+            0x28 => "↓".into(),
+            0x2C => "PrintScreen".into(),
+            0x2D => "Insert".into(),
+            0x2E => "Delete".into(),
+            0x30..=0x39 => ((b'0' + (vk - 0x30)) as char).to_string(),
+            0x41..=0x5A => ((b'A' + (vk - 0x41)) as char).to_string(),
+            0x5B => "LWin".into(),
+            0x5C => "RWin".into(),
+            0x5D => "Menu".into(),
+            0x60..=0x69 => format!("Num{}", vk - 0x60),
+            0x6A => "Num*".into(),
+            0x6B => "Num+".into(),
+            0x6C => "NumEnter".into(),
+            0x6D => "Num-".into(),
+            0x6E => "Num.".into(),
+            0x6F => "Num/".into(),
+            0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
+            0x90 => "NumLock".into(),
+            0x91 => "ScrollLock".into(),
+            0xA0 => "LShift".into(),
+            0xA1 => "RShift".into(),
+            0xA2 => "LCtrl".into(),
+            0xA3 => "RCtrl".into(),
+            0xA4 => "LAlt".into(),
+            0xA5 => "RAlt".into(),
+            0xBA => ";".into(),
+            0xBB => "=".into(),
+            0xBC => ",".into(),
+            0xBD => "-".into(),
+            0xBE => ".".into(),
+            0xBF => "/".into(),
+            0xC0 => "`".into(),
+            0xDB => "[".into(),
+            0xDC => "\\".into(),
+            0xDD => "]".into(),
+            0xDE => "'".into(),
+            _ => format!("VK_{vk:02X}"),
+        }
     }
-    let vk = vk as u8;
-    match vk {
-        0x08 => "Backspace".into(),
-        0x09 => "Tab".into(),
-        0x0D => "Enter".into(),
-        0x10 => "Shift".into(),
-        0x11 => "Ctrl".into(),
-        0x12 => "Alt".into(),
-        0x13 => "Pause".into(),
-        0x14 => "CapsLock".into(),
-        0x1B => "Esc".into(),
-        0x20 => "Space".into(),
-        0x21 => "PageUp".into(),
-        0x22 => "PageDown".into(),
-        0x23 => "End".into(),
-        0x24 => "Home".into(),
-        0x25 => "←".into(),
-        0x26 => "↑".into(),
-        0x27 => "→".into(),
-        0x28 => "↓".into(),
-        0x2C => "PrintScreen".into(),
-        0x2D => "Insert".into(),
-        0x2E => "Delete".into(),
-        0x30..=0x39 => ((b'0' + (vk - 0x30)) as char).to_string(),
-        0x41..=0x5A => ((b'A' + (vk - 0x41)) as char).to_string(),
-        0x5B => "LWin".into(),
-        0x5C => "RWin".into(),
-        0x5D => "Menu".into(),
-        0x60..=0x69 => format!("Num{}", vk - 0x60),
-        0x6A => "Num*".into(),
-        0x6B => "Num+".into(),
-        0x6C => "NumEnter".into(),
-        0x6D => "Num-".into(),
-        0x6E => "Num.".into(),
-        0x6F => "Num/".into(),
-        0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
-        0x90 => "NumLock".into(),
-        0x91 => "ScrollLock".into(),
-        0xA0 => "LShift".into(),
-        0xA1 => "RShift".into(),
-        0xA2 => "LCtrl".into(),
-        0xA3 => "RCtrl".into(),
-        0xA4 => "LAlt".into(),
-        0xA5 => "RAlt".into(),
-        0xBA => ";".into(),
-        0xBB => "=".into(),
-        0xBC => ",".into(),
-        0xBD => "-".into(),
-        0xBE => ".".into(),
-        0xBF => "/".into(),
-        0xC0 => "`".into(),
-        0xDB => "[".into(),
-        0xDC => "\\".into(),
-        0xDD => "]".into(),
-        0xDE => "'".into(),
-        _ => format!("VK_{vk:02X}"),
-    }
-}
 
-fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> String {
-    let base = match echo_key_label(vk).as_str() {
-        "LShift" | "RShift" => "Shift".to_string(),
-        "LCtrl" | "RCtrl" => "Ctrl".to_string(),
-        "LAlt" | "RAlt" => "Alt".to_string(),
-        "LWin" | "RWin" => "Win".to_string(),
-        other => other.to_string(),
-    };
-    let mut parts: Vec<String> = Vec::new();
-    let is_ctrl = base == "Ctrl";
-    let is_alt = base == "Alt";
-    let is_shift = base == "Shift";
-    let is_win = base == "Win";
-    if ctrl || is_ctrl {
-        parts.push("Ctrl".into());
+    fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> String {
+        let base = match echo_key_label(vk).as_str() {
+            "LShift" | "RShift" => "Shift".to_string(),
+            "LCtrl" | "RCtrl" => "Ctrl".to_string(),
+            "LAlt" | "RAlt" => "Alt".to_string(),
+            "LWin" | "RWin" => "Win".to_string(),
+            other => other.to_string(),
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let is_ctrl = base == "Ctrl";
+        let is_alt = base == "Alt";
+        let is_shift = base == "Shift";
+        let is_win = base == "Win";
+        if ctrl || is_ctrl {
+            parts.push("Ctrl".into());
+        }
+        if alt || is_alt {
+            parts.push("Alt".into());
+        }
+        if shift || is_shift {
+            parts.push("Shift".into());
+        }
+        if win || is_win {
+            parts.push("Win".into());
+        }
+        if !(is_ctrl || is_alt || is_shift || is_win) {
+            parts.push(base);
+        }
+        parts.join(" + ")
     }
-    if alt || is_alt {
-        parts.push("Alt".into());
-    }
-    if shift || is_shift {
-        parts.push("Shift".into());
-    }
-    if win || is_win {
-        parts.push("Win".into());
-    }
-    if !(is_ctrl || is_alt || is_shift || is_win) {
-        parts.push(base);
-    }
-    parts.join(" + ")
-}
 
     /// 更新回显开关、位置、时长、大小与主题。
     pub fn configure(
@@ -421,14 +421,15 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
     unsafe fn work_area() -> (f32, f32, f32, f32) {
         unsafe {
             let mut rc: RECT = std::mem::zeroed();
-            let ok = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                &mut rc as *mut RECT as *mut c_void,
-                0,
-            );
+            let ok =
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0);
             if ok != 0 {
-                (rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32)
+                (
+                    rc.left as f32,
+                    rc.top as f32,
+                    rc.right as f32,
+                    rc.bottom as f32,
+                )
             } else {
                 (
                     0.0,
@@ -682,7 +683,11 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
             item.cur_y = y;
             item.alpha = alpha;
             item.applied_alpha = eff_alpha;
-            let hwnd = state.hwnds.get(item.slot).copied().unwrap_or(ptr::null_mut());
+            let hwnd = state
+                .hwnds
+                .get(item.slot)
+                .copied()
+                .unwrap_or(ptr::null_mut());
             if !hwnd.is_null() {
                 if moved {
                     unsafe {
@@ -775,7 +780,15 @@ fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> S
             let old_pen = SelectObject(hdc, pen);
             let outer = CreateSolidBrush(accent);
             let old_brush = SelectObject(hdc, outer);
-            RoundRect(hdc, 0, 0, w, h, (16.0 * scale) as i32, (16.0 * scale) as i32);
+            RoundRect(
+                hdc,
+                0,
+                0,
+                w,
+                h,
+                (16.0 * scale) as i32,
+                (16.0 * scale) as i32,
+            );
             SelectObject(hdc, old_brush);
             DeleteObject(outer);
 
@@ -1001,5 +1014,5 @@ mod platform {
     }
 }
 
-pub use platform::{configure, handle_key, shutdown, start};
 pub(crate) use platform::memory_estimate_bytes;
+pub use platform::{configure, handle_key, shutdown, start};

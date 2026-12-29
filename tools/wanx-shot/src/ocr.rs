@@ -139,11 +139,7 @@ pub(crate) fn recognize(img: &ImageBuf) -> Result<OcrDoc, String> {
         // 与源图同尺寸：整块拷贝 BGRA 像素后统一写 alpha 通道，避免逐像素逐字节拼接。
         let src = &img.px[..px_count];
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                src.as_ptr() as *const u8,
-                bytes.as_mut_ptr(),
-                byte_len,
-            );
+            std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, bytes.as_mut_ptr(), byte_len);
         }
         for c in bytes.chunks_exact_mut(4) {
             c[3] = 0xff;

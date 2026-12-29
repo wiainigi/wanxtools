@@ -30,7 +30,8 @@ pub fn key_category(label: &str) -> KeyCategory {
     }
     let function = matches!(
         label,
-        "Esc" | "Tab"
+        "Esc"
+            | "Tab"
             | "Enter"
             | "Backspace"
             | "Space"
@@ -100,11 +101,7 @@ const fn cap(label: &'static str, width: f32) -> KeyCap {
 }
 
 const fn cap_t(label: &'static str, width: f32, text: &'static str) -> KeyCap {
-    KeyCap {
-        label,
-        width,
-        text,
-    }
+    KeyCap { label, width, text }
 }
 
 /// 占位空隙（不绘制键帽，仅用于对齐）。
@@ -417,9 +414,30 @@ mod tests {
             assert!((total - 24.0).abs() < 0.01, "row width {total}");
         }
         for label in [
-            "PrintScreen", "ScrollLock", "Pause", "Insert", "Home", "PageUp", "Delete", "End",
-            "PageDown", "↑", "↓", "←", "→", "NumLock", "Num0", "NumEnter", "Num/", "Num*",
-            "Num-", "Num+", "Num.", "LWin", "RWin", "Menu",
+            "PrintScreen",
+            "ScrollLock",
+            "Pause",
+            "Insert",
+            "Home",
+            "PageUp",
+            "Delete",
+            "End",
+            "PageDown",
+            "↑",
+            "↓",
+            "←",
+            "→",
+            "NumLock",
+            "Num0",
+            "NumEnter",
+            "Num/",
+            "Num*",
+            "Num-",
+            "Num+",
+            "Num.",
+            "LWin",
+            "RWin",
+            "Menu",
         ] {
             assert!(
                 KEYBOARD_LAYOUT
@@ -433,7 +451,10 @@ mod tests {
 
     #[test]
     fn echo_label_combines_modifiers() {
-        assert_eq!(echo_combo_label(0x41, true, false, false, false), "Ctrl + A");
+        assert_eq!(
+            echo_combo_label(0x41, true, false, false, false),
+            "Ctrl + A"
+        );
         assert_eq!(
             echo_combo_label(0x4B, true, false, true, false),
             "Ctrl + Shift + K"

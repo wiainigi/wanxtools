@@ -33,28 +33,29 @@ mod platform {
     use super::*;
     use crate::apps::save_apps;
     use crate::chart::{format_date, today_epoch_day};
+    use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::Input::{
-        GetRawInputData, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-        RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices,
+        GetRawInputData, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+        RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION,
         KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassW, SM_CXSCREEN,
         SM_CYSCREEN, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WNDCLASSW,
     };
-    use std::ffi::c_void;
 
     /// VK_PROCESSKEY：输入法组合过程产生的虚拟键，不计入按键统计。
     const VK_PROCESSKEY: u32 = 0xE5;
@@ -196,8 +197,8 @@ mod platform {
             // 映射表按每个条目（键字符串 + 值 + 树节点开销）粗估。
             let entry = (std::mem::size_of::<String>() + 64) as u64;
             let mut bytes = std::mem::size_of::<StatsSnapshot>() as u64;
-            bytes += snap.mouse.days.len() as u64
-                * (entry + std::mem::size_of::<MouseCounts>() as u64);
+            bytes +=
+                snap.mouse.days.len() as u64 * (entry + std::mem::size_of::<MouseCounts>() as u64);
             bytes += snap.mouse.heat.capacity() as u64 * std::mem::size_of::<u64>() as u64;
             for k in snap.keyboard.keys.keys() {
                 bytes += entry + k.capacity() as u64;
@@ -374,11 +375,7 @@ mod platform {
                 dwFlags: RIDEV_INPUTSINK,
                 hwndTarget: hwnd,
             };
-            let ok = RegisterRawInputDevices(
-                &dev,
-                1,
-                std::mem::size_of::<RAWINPUTDEVICE>() as u32,
-            );
+            let ok = RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
             if ok == 0 {
                 DestroyWindow(hwnd);
                 UnregisterClassW(class_name.as_ptr(), hmod);

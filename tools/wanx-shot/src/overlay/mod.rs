@@ -15,9 +15,9 @@ use crate::picker;
 use crate::record::{GifRecorder, VideoRecorder};
 use crate::settings::{ColorMode, DrawStyle, LineStyle, Quality, SaveFormat, ShotSettings};
 use crate::{
-    Shared, WM_APP_FOLDER_DONE, WM_APP_PIN_FILE, WM_APP_PIN_FOLDER_DONE, WM_APP_PIN_LAST,
-    WM_APP_ANNOT_SAVE_DONE, WM_APP_ANNOT_TEXT_COMMIT, WM_APP_SETTINGS, WM_APP_SHUTDOWN,
-    WM_APP_STOP_REC, WM_APP_TRANSLATE_CLOSE, WM_APP_TRANSLATE_DONE, WM_APP_TRIGGER,
+    Shared, WM_APP_ANNOT_SAVE_DONE, WM_APP_ANNOT_TEXT_COMMIT, WM_APP_FOLDER_DONE, WM_APP_PIN_FILE,
+    WM_APP_PIN_FOLDER_DONE, WM_APP_PIN_LAST, WM_APP_SETTINGS, WM_APP_SHUTDOWN, WM_APP_STOP_REC,
+    WM_APP_TRANSLATE_CLOSE, WM_APP_TRANSLATE_DONE, WM_APP_TRIGGER,
 };
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -31,9 +31,9 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CombineRgn, CreateRectRgn, DeleteObject, EndPaint,
-    GetMonitorInfoW, InvalidateRect, MapWindowPoints, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT, RGN_DIFF, RGN_OR, ScreenToClient, SetWindowRgn,
+    BeginPaint, CombineRgn, CreateRectRgn, DeleteObject, EndPaint, GetMonitorInfoW, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MapWindowPoints, MonitorFromPoint, PAINTSTRUCT,
+    RGN_DIFF, RGN_OR, ScreenToClient, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -53,16 +53,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer,
     LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetPropW, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetPropW, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
     WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[link(name = "winmm")]
@@ -178,9 +179,8 @@ pub(crate) struct ToolbarLayout {
 }
 
 /// 普通模式工具栏显示全部 18 个动作（末尾为「更多」二级扩展菜单）。
-pub(crate) const TB_ALL: [usize; 18] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
-];
+pub(crate) const TB_ALL: [usize; 18] =
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 /// 截图翻译模式工具栏仅显示：保存、取消（关闭）、确定。
 pub(crate) const TB_TRANSLATE: [usize; 3] = [14, 15, 16];
 
@@ -221,10 +221,19 @@ pub(crate) struct VideoDialog {
 pub(crate) enum Dialog {
     Gif(GifDialog),
     Video(VideoDialog),
-    Qr { text: Option<String>, copied: bool },
+    Qr {
+        text: Option<String>,
+        copied: bool,
+    },
     /// 截图工具栏 OCR 结果：`text` 为 `None` 表示正在识别。
-    Ocr { text: Option<String>, copied: bool },
-    Message { title: String, text: String },
+    Ocr {
+        text: Option<String>,
+        copied: bool,
+    },
+    Message {
+        title: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,9 +552,11 @@ impl Session {
     /// 保证多显示器时识别结果 / 提示弹窗显示在内容所在屏幕；无选区时为整个虚拟屏。
     fn dialog_area(&self) -> Rect {
         match &self.mode {
-            Mode::Editing(e) => {
-                paint::monitor_area(self.screen, e.origin.0 + e.base.w / 2, e.origin.1 + e.base.h / 2)
-            }
+            Mode::Editing(e) => paint::monitor_area(
+                self.screen,
+                e.origin.0 + e.base.w / 2,
+                e.origin.1 + e.base.h / 2,
+            ),
             _ => self.screen,
         }
     }
@@ -802,22 +813,18 @@ impl Session {
                         ObjDrag::Creating { index } => {
                             if let Some(obj) = edit.objects.get_mut(index) {
                                 match &mut obj.kind {
-                                    AnnoKind::Rect { p0, p1 }
-                                    | AnnoKind::Ellipse { p0, p1 } => {
+                                    AnnoKind::Rect { p0, p1 } | AnnoKind::Ellipse { p0, p1 } => {
                                         let mut nx = ix;
                                         let mut ny = iy;
                                         if shift_down() {
                                             let (dx, dy) = (ix - p0.0, iy - p0.1);
                                             let size = dx.abs().max(dy.abs());
-                                            nx = p0.0
-                                                + if dx < 0 { -size } else { size };
-                                            ny = p0.1
-                                                + if dy < 0 { -size } else { size };
+                                            nx = p0.0 + if dx < 0 { -size } else { size };
+                                            ny = p0.1 + if dy < 0 { -size } else { size };
                                         }
                                         *p1 = (nx, ny);
                                     }
-                                    AnnoKind::Line { p1, .. }
-                                    | AnnoKind::Arrow { p1, .. } => {
+                                    AnnoKind::Line { p1, .. } | AnnoKind::Arrow { p1, .. } => {
                                         *p1 = (ix, iy);
                                     }
                                     _ => {}
@@ -2002,7 +2009,7 @@ pub(crate) fn invalidate(hwnd: HWND) {
     }
 }
 
-fn force_foreground(hwnd: HWND) {
+pub(crate) fn force_foreground(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
@@ -2445,8 +2452,7 @@ unsafe extern "system" fn long_mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> 
                 let horizontal = LONG_HORIZONTAL.load(Ordering::Relaxed);
                 let want = if horizontal {
                     // 横向模式：向下滚轮或向右倾斜滚轮都驱动横向拼接
-                    (msg == WM_MOUSEWHEEL && delta < 0)
-                        || (msg == WM_MOUSEHWHEEL && delta > 0)
+                    (msg == WM_MOUSEWHEEL && delta < 0) || (msg == WM_MOUSEHWHEEL && delta > 0)
                 } else {
                     msg == WM_MOUSEWHEEL && delta < 0
                 };
@@ -2782,7 +2788,9 @@ impl Pin {
             } else {
                 let reused = match self.comp.as_mut() {
                     Some(dib)
-                        if dib.w == self.image.w && dib.h == self.image.h && !self.objects.is_empty() =>
+                        if dib.w == self.image.w
+                            && dib.h == self.image.h
+                            && !self.objects.is_empty() =>
                     {
                         crate::annot::compose_into(dib, &self.image, &self.objects);
                         true
@@ -2951,21 +2959,70 @@ fn is_cjk(c: char) -> bool {
 fn is_fullwidth_punct(c: char) -> bool {
     matches!(
         c,
-        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '（' | '）' | '《' | '》' | '【' | '】'
-            | '「' | '」' | '『' | '』' | '“' | '”' | '‘' | '’' | '…' | '—' | '～' | '·'
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '（'
+            | '）'
+            | '《'
+            | '》'
+            | '【'
+            | '】'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '…'
+            | '—'
+            | '～'
+            | '·'
     )
 }
 
 fn is_closing_punct(c: char) -> bool {
     matches!(
         c,
-        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '》' | '】' | '」' | '』' | '”'
-            | '’' | '…' | '—' | '～' | '·' | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '》'
+            | '】'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '…'
+            | '—'
+            | '～'
+            | '·'
+            | ','
+            | '.'
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
     )
 }
 
 fn is_opening_punct(c: char) -> bool {
-    matches!(c, '（' | '《' | '【' | '「' | '『' | '“' | '‘' | '(' | '[' | '{')
+    matches!(
+        c,
+        '（' | '《' | '【' | '「' | '『' | '“' | '‘' | '(' | '[' | '{'
+    )
 }
 
 /// 判断该 OCR 行是否像新段落的开始（项目符号、短横线、有序编号）。
@@ -2976,7 +3033,20 @@ fn starts_new_paragraph(text: &str) -> bool {
     };
     if matches!(
         first,
-        '•' | '·' | '●' | '◦' | '▪' | '■' | '□' | '◆' | '◇' | '➤' | '✓' | '✔' | '★' | '☆' | '*'
+        '•' | '·'
+            | '●'
+            | '◦'
+            | '▪'
+            | '■'
+            | '□'
+            | '◆'
+            | '◇'
+            | '➤'
+            | '✓'
+            | '✔'
+            | '★'
+            | '☆'
+            | '*'
     ) {
         return true;
     }
@@ -3309,7 +3379,11 @@ fn layout_translated_block(
         let width_ok = wrapped
             .iter()
             .all(|l| measure_w(hdc, l, fs, weight) <= bw + tol);
-        let lines_ok = if single { wrapped.len() == 1 } else { wrapped.len() <= k };
+        let lines_ok = if single {
+            wrapped.len() == 1
+        } else {
+            wrapped.len() <= k
+        };
         let height_ok = th <= max_h + 2;
         if (lines_ok && height_ok && width_ok) || fs <= 8 {
             break wrapped;
@@ -3830,7 +3904,9 @@ fn paint_ocr_selection(buf: &mut Dib, pin: &Pin, g: &PinGeom) {
                 continue;
             }
             let ix = word.x + ((lo as f32 / n as f32) * word.w as f32).round() as i32;
-            let iw = (((hi - lo) as f32 / n as f32) * word.w as f32).round().max(1.0) as i32;
+            let iw = (((hi - lo) as f32 / n as f32) * word.w as f32)
+                .round()
+                .max(1.0) as i32;
             let d = pin.map_img_rect_to_disp(Rect::new(ix, word.y, iw, word.h.max(1)));
             let hx0 = g.img_x + (d.x as f32 * sc).round() as i32;
             let hy0 = g.img_y + (d.y as f32 * sc).round() as i32;
@@ -3890,8 +3966,7 @@ fn pin_toolbar_draw_active(pin: &Pin) -> bool {
 /// 贴图工具栏窗口尺寸：仅一级工具栏，或向下扩展二级设置栏并按内容所需宽度加宽。
 fn pin_toolbar_window_size(pin: &Pin) -> (i32, i32) {
     if pin_toolbar_draw_active(pin) {
-        let w = PIN_TOOLBAR_BAR_W
-            .max(paint::draw_bar_window_width(pin.tool.supports_line_style()));
+        let w = PIN_TOOLBAR_BAR_W.max(paint::draw_bar_window_width(pin.tool.supports_line_style()));
         (w, PIN_TOOLBAR_H + paint::DRAW_BAR_EXTRA_H)
     } else {
         (PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H)
@@ -3947,7 +4022,11 @@ fn pin_toolbar_sync_window(pin: &Pin, g: &PinGeom) {
     unsafe {
         SetWindowPos(
             pin.tb_hwnd,
-            if pin.topmost { HWND_TOPMOST } else { ptr::null_mut() },
+            if pin.topmost {
+                HWND_TOPMOST
+            } else {
+                ptr::null_mut()
+            },
             tb.x,
             tb.y,
             tb.w,
@@ -4137,7 +4216,8 @@ impl Engine {
         // 线程、隐藏消息窗口与基础状态开销。
         let mut bytes: u64 = 1024 * 1024;
         if let Some(ann) = &self.annotation {
-            bytes += dib_bytes(&ann.canvas) + ann.snapshot.as_ref().map_or(0, |v| v.capacity() as u64 * 4);
+            bytes += dib_bytes(&ann.canvas)
+                + ann.snapshot.as_ref().map_or(0, |v| v.capacity() as u64 * 4);
         }
         if let Some(s) = &self.session {
             bytes += image_bytes(&s.shot)
@@ -4279,7 +4359,11 @@ impl Engine {
         unsafe {
             // 在显示窗口前标记为非全屏窗口，避免 Shell 将覆盖层判定为全屏应用而自动开启“请勿打扰”
             let non_rude = wide("NonRudeHWND");
-            SetPropW(hwnd, non_rude.as_ptr(), 1 as windows_sys::Win32::Foundation::HANDLE);
+            SetPropW(
+                hwnd,
+                non_rude.as_ptr(),
+                1 as windows_sys::Win32::Foundation::HANDLE,
+            );
             ShowWindow(hwnd, SW_SHOW);
             SetWindowPos(
                 hwnd,
@@ -4568,8 +4652,11 @@ impl Engine {
                         if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
                             let ext = settings.save_format.ext();
                             dir.push(format!("{}.{ext}", timestamp_name()));
-                            match pin.save_current(&dir, settings.save_format, settings.save_quality)
-                            {
+                            match pin.save_current(
+                                &dir,
+                                settings.save_format,
+                                settings.save_quality,
+                            ) {
                                 Ok(()) => crate::engine_log(format!("pin saved {}", dir.display())),
                                 Err(e) => crate::engine_log(format!("pin save failed: {e}")),
                             }
@@ -5134,18 +5221,17 @@ impl Engine {
     }
 
     fn do_pin(&mut self, translate: bool) {
-        let Some((origin_x, origin_y, screen)) = self.session.as_ref().and_then(|s| {
-            s.editing()
-                .map(|e| (e.origin.0, e.origin.1, s.screen))
-        }) else {
+        let Some((origin_x, origin_y, screen)) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.editing().map(|e| (e.origin.0, e.origin.1, s.screen)))
+        else {
             return;
         };
         // 取走当前编辑底图与标注对象、序号及历史记录：贴图窗口接手历史，
         // 之后在贴图上仍可撤销 / 重做截图编辑阶段的绘图，关闭贴图时统一释放。
-        let Some((base, objects, next_number, history)) = self
-            .session
-            .as_mut()
-            .and_then(|s| s.take_pin_state())
+        let Some((base, objects, next_number, history)) =
+            self.session.as_mut().and_then(|s| s.take_pin_state())
         else {
             return;
         };
@@ -5231,10 +5317,7 @@ impl Engine {
                         .find_map(|p| match ImageBuf::from_file(&p) {
                             Ok(img) => Some(img),
                             Err(e) => {
-                                crate::engine_log(format!(
-                                    "pin image skip {}: {e}",
-                                    p.display()
-                                ));
+                                crate::engine_log(format!("pin image skip {}: {e}", p.display()));
                                 None
                             }
                         })
@@ -5571,12 +5654,7 @@ impl Engine {
         );
         let (penetrate_on, flip_h_on, flip_v_on, rotation) =
             (p.penetrate, p.flip_h, p.flip_v, p.rotation);
-        let mut defs = vec![
-            PinCmd::Copy,
-            PinCmd::SaveAs,
-            PinCmd::ResetSize,
-            PinCmd::Ocr,
-        ];
+        let mut defs = vec![PinCmd::Copy, PinCmd::SaveAs, PinCmd::ResetSize, PinCmd::Ocr];
         if has_translate {
             defs.push(PinCmd::Translate);
         }
@@ -6077,8 +6155,7 @@ impl Engine {
             PinDrag::Creating(oi) => {
                 if let Some(obj) = pin.objects.get_mut(oi) {
                     match &mut obj.kind {
-                        AnnoKind::Rect { p0, p1 }
-                        | AnnoKind::Ellipse { p0, p1 } => {
+                        AnnoKind::Rect { p0, p1 } | AnnoKind::Ellipse { p0, p1 } => {
                             let mut nx = px;
                             let mut ny = py;
                             if shift_down() {
@@ -6627,7 +6704,8 @@ impl Engine {
                         ScreenToClient(hwnd, &mut pt);
                     }
                     let g = pin_geometry(pin);
-                    let (ox, oy) = pin.disp_px_to_img((pt.x - g.img_x) as f32, (pt.y - g.img_y) as f32);
+                    let (ox, oy) =
+                        pin.disp_px_to_img((pt.x - g.img_x) as f32, (pt.y - g.img_y) as f32);
                     over_ocr = pin_active_ocr(pin)
                         .is_some_and(|doc| ocr_hit_strict(doc, ox as f32, oy as f32).is_some());
                 }
@@ -6801,13 +6879,7 @@ impl Engine {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             crate::gdi::fill_rect(hdc, win, rgb(0xFF00FF));
-            crate::gdi::round_rect(
-                hdc,
-                bar,
-                9,
-                Some(p.panel),
-                Some((p.border, 1)),
-            );
+            crate::gdi::round_rect(hdc, bar, 9, Some(p.panel), Some((p.border, 1)));
             let on_accent = crate::theme::ShotPalette::on_accent(accent);
             for (i, (act, icon, _)) in actions.iter().enumerate() {
                 let r = items[i];
@@ -7024,11 +7096,7 @@ impl Engine {
             WM_KEYDOWN => {
                 let vk = wp as u32;
                 if vk == 0x1B || vk == 0x0D {
-                    let owner = self
-                        .pins
-                        .iter()
-                        .find(|p| p.tb_hwnd == hwnd)
-                        .map(|p| p.hwnd);
+                    let owner = self.pins.iter().find(|p| p.tb_hwnd == hwnd).map(|p| p.hwnd);
                     if let Some(pin_hwnd) = owner {
                         if vk == 0x0D {
                             self.pin_commit_num_edit(hwnd, pin_hwnd);
@@ -7046,11 +7114,7 @@ impl Engine {
                 0
             }
             WM_RBUTTONUP => {
-                let owner = self
-                    .pins
-                    .iter()
-                    .find(|p| p.tb_hwnd == hwnd)
-                    .map(|p| p.hwnd);
+                let owner = self.pins.iter().find(|p| p.tb_hwnd == hwnd).map(|p| p.hwnd);
                 if let Some(pin_hwnd) = owner {
                     let mut pt = POINT { x: 0, y: 0 };
                     unsafe {
@@ -7677,8 +7741,7 @@ impl Engine {
             Some(s) => match &s.mode {
                 Mode::Editing(edit) if edit.long.is_some() => {
                     let sel = Rect::new(edit.origin.0, edit.origin.1, edit.base.w, edit.base.h);
-                    let area =
-                        paint::monitor_area(s.screen, sel.x + sel.w / 2, sel.y + sel.h / 2);
+                    let area = paint::monitor_area(s.screen, sel.x + sel.w / 2, sel.y + sel.h / 2);
                     match &edit.long {
                         Some(long) => {
                             let (preview, finish, cancel) = paint::long_preview_layout(
@@ -7719,12 +7782,8 @@ impl Engine {
                 DeleteObject(inner);
                 // 预览图（含随截图长度变化的边框外扩）与「取消 / 完成」按钮按各自矩形并入可见区域。
                 for i in 0..3 {
-                    let (mut rx, mut ry, mut rw, mut rh) = (
-                        k[4 + i * 4],
-                        k[5 + i * 4],
-                        k[6 + i * 4],
-                        k[7 + i * 4],
-                    );
+                    let (mut rx, mut ry, mut rw, mut rh) =
+                        (k[4 + i * 4], k[5 + i * 4], k[6 + i * 4], k[7 + i * 4]);
                     if i == 0 && rw > 0 && rh > 0 {
                         let b = paint::LONG_PREVIEW_BORDER;
                         rx -= b;
@@ -7838,10 +7897,7 @@ impl Engine {
     fn update_long_hook(&mut self) {
         let region = match self.session.as_ref() {
             Some(s) if !s.picking => match &s.mode {
-                Mode::Editing(edit) => edit
-                    .long
-                    .as_ref()
-                    .map(|l| (l.region, l.horizontal)),
+                Mode::Editing(edit) => edit.long.as_ref().map(|l| (l.region, l.horizontal)),
                 _ => None,
             },
             _ => None,
@@ -7908,10 +7964,7 @@ impl Engine {
         let pending = LONG_WHEEL_QUEUE.load(Ordering::Relaxed);
         if pending > 0 && !self.long_inflight {
             let region = self.session.as_ref().and_then(|s| match &s.mode {
-                Mode::Editing(edit) => edit
-                    .long
-                    .as_ref()
-                    .map(|l| (l.region, l.horizontal)),
+                Mode::Editing(edit) => edit.long.as_ref().map(|l| (l.region, l.horizontal)),
                 _ => None,
             });
             if let Some(((sx, sy, w, h), horizontal)) = region {
@@ -8145,10 +8198,7 @@ fn load_latest_pin_history() -> Option<ImageBuf> {
     for path in pin_history_files(&dir).into_iter().rev() {
         match ImageBuf::from_file(&path) {
             Ok(img) => return Some(img),
-            Err(e) => crate::engine_log(format!(
-                "pin history load failed {}: {e}",
-                path.display()
-            )),
+            Err(e) => crate::engine_log(format!("pin history load failed {}: {e}", path.display())),
         }
     }
     None
@@ -8410,9 +8460,10 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
                 .store(ctrl as isize, std::sync::atomic::Ordering::Release);
             CTRL_HWND.store(ctrl as isize, Ordering::Release);
             crate::set_fast_ctrl(ctrl as isize);
-            shared
-                .mem_bytes
-                .store(unsafe { (*engine).memory_estimate_bytes() }, Ordering::Release);
+            shared.mem_bytes.store(
+                unsafe { (*engine).memory_estimate_bytes() },
+                Ordering::Release,
+            );
             let _ = init_tx.send(Ok(())).ok();
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
@@ -8733,7 +8784,8 @@ mod tests {
         assert_eq!(out.px[32 * 240 + 22] & 0x00FF_FFFF, 0x0020_2020);
 
         // 成对备份命名：-s / -t 同主干，已有文件时自动递增避开冲突
-        let dir = std::env::temp_dir().join(format!("wanx_shot_backup_test_{}", crate::gdi::now_ms()));
+        let dir =
+            std::env::temp_dir().join(format!("wanx_shot_backup_test_{}", crate::gdi::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
         let base = crate::gdi::timestamp_name();
         std::fs::write(dir.join(format!("{base}-s.png")), b"x").unwrap();
@@ -8787,11 +8839,7 @@ mod tests {
         assert_eq!(show_orig.lines[0].words[0].text, "Hello");
         // 缺少译文文本层时回退原图 OCR
         assert_eq!(
-            active_ocr_doc(&orig_opt, &None, true)
-                .unwrap()
-                .lines[0]
-                .words[0]
-                .text,
+            active_ocr_doc(&orig_opt, &None, true).unwrap().lines[0].words[0].text,
             "Hello"
         );
     }
@@ -8807,8 +8855,14 @@ mod tests {
             "保存您的更改，然后关闭窗口。"
         );
         // 小数、英文域名与中英混排空格保持原样
-        assert_eq!(normalize_translation_text("版本 3.14 已发布"), "版本 3.14 已发布");
-        assert_eq!(normalize_translation_text("open example.com now"), "open example.com now");
+        assert_eq!(
+            normalize_translation_text("版本 3.14 已发布"),
+            "版本 3.14 已发布"
+        );
+        assert_eq!(
+            normalize_translation_text("open example.com now"),
+            "open example.com now"
+        );
         // 中文句末半角句点转全角
         assert_eq!(normalize_translation_text("你好."), "你好。");
         // 省略号不被误转为句号
@@ -8822,7 +8876,10 @@ mod tests {
                 ocr_sample_line(&[("Save", 10, 20, 60, 20)], &[false]),
                 ocr_sample_line(&[("before", 10, 44, 90, 20)], &[false]),
                 ocr_sample_line(&[("Click", 10, 120, 70, 20)], &[false]),
-                ocr_sample_line(&[("•", 10, 144, 10, 18), ("item", 24, 144, 50, 18)], &[false, true]),
+                ocr_sample_line(
+                    &[("•", 10, 144, 10, 18), ("item", 24, 144, 50, 18)],
+                    &[false, true],
+                ),
             ],
         };
         let texts: Vec<String> = ocr.lines.iter().map(ocr_line_text).collect();
@@ -8867,8 +8924,20 @@ mod tests {
             lines: vec![
                 crate::ocr::OcrLine {
                     words: vec![
-                        crate::ocr::OcrWord { text: "Save".into(), x: 20, y: 20, w: 50, h: 20 },
-                        crate::ocr::OcrWord { text: "your".into(), x: 80, y: 20, w: 40, h: 20 },
+                        crate::ocr::OcrWord {
+                            text: "Save".into(),
+                            x: 20,
+                            y: 20,
+                            w: 50,
+                            h: 20,
+                        },
+                        crate::ocr::OcrWord {
+                            text: "your".into(),
+                            x: 80,
+                            y: 20,
+                            w: 40,
+                            h: 20,
+                        },
                     ],
                     space_before: vec![false, true],
                 },
@@ -8915,7 +8984,12 @@ mod tests {
         assert!(l.x > 20 && l.x + l.w < 180);
         let line_center = l.x + l.w / 2;
         assert!((line_center - 100).abs() <= 2, "center = {line_center}");
-        assert!(l.y >= 30 && l.y + l.h <= 60, "single line y={} h={}", l.y, l.h);
+        assert!(
+            l.y >= 30 && l.y + l.h <= 60,
+            "single line y={} h={}",
+            l.y,
+            l.h
+        );
     }
 
     #[test]
@@ -9132,7 +9206,11 @@ mod tests {
             assert_eq!(tb.y, g.win.bottom() + 6);
 
             let win = Rect::new(0, 0, tb.w, tb.h);
-            assert_eq!((tb.x, tb.y), (primary.x, primary.y), "展开设置栏不改变工具条位置");
+            assert_eq!(
+                (tb.x, tb.y),
+                (primary.x, primary.y),
+                "展开设置栏不改变工具条位置"
+            );
             let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
             let tl = ToolbarLayout {
                 bar,
@@ -9157,7 +9235,10 @@ mod tests {
                     Some(paint::DrawHit::Color(*color))
                 );
             }
-            assert!(dl.custom.right() <= dl.bar.right(), "自定义颜色按钮完整显示");
+            assert!(
+                dl.custom.right() <= dl.bar.right(),
+                "自定义颜色按钮完整显示"
+            );
         }
     }
 }

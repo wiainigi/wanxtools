@@ -21,10 +21,10 @@ mod win {
     use std::cell::RefCell;
     use std::ptr;
     use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU8, AtomicU32, Ordering};
-    use std::time::Instant;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use std::time::Instant;
     use windows_sys::Win32::Foundation::{
         GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
@@ -86,7 +86,12 @@ mod win {
     }
 
     /// 记录一次热键按下并判断在 `window_ms` 内是否已连按达到 `need` 次（滑动时间窗）。
-    fn register_hotkey_tap(taps: &mut Vec<Instant>, now: Instant, window_ms: u128, need: u8) -> bool {
+    fn register_hotkey_tap(
+        taps: &mut Vec<Instant>,
+        now: Instant,
+        window_ms: u128,
+        need: u8,
+    ) -> bool {
         taps.retain(|t| now.saturating_duration_since(*t).as_millis() <= window_ms);
         taps.push(now);
         if taps.len() >= need.max(2) as usize {
@@ -103,8 +108,7 @@ mod win {
         FIND_HOTKEY_WINDOW_MS.store(
             settings
                 .find_hotkey_window_ms
-                .clamp(FIND_HOTKEY_WINDOW_MIN_MS, FIND_HOTKEY_WINDOW_MAX_MS)
-                as u32,
+                .clamp(FIND_HOTKEY_WINDOW_MIN_MS, FIND_HOTKEY_WINDOW_MAX_MS) as u32,
             Ordering::Relaxed,
         );
     }

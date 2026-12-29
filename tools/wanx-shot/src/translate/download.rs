@@ -3,6 +3,7 @@
 //! 下载使用系统 WinINet（HTTPS、自动跟随重定向），先写入 `.part` 临时文件，
 //! 校验大小与 SHA-256 通过后再原子重命名为正式文件；支持多个镜像源回退。
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -66,15 +67,23 @@ impl Lang {
 
     pub fn base(self) -> &'static str {
         match self {
-            Lang::EnZh => "https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh",
-            Lang::ZhEn => "https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main/zh-en",
+            Lang::EnZh => {
+                "https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh"
+            }
+            Lang::ZhEn => {
+                "https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main/zh-en"
+            }
         }
     }
 
     pub fn mirror(self) -> &'static str {
         match self {
-            Lang::EnZh => "https://hf-mirror.com/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh",
-            Lang::ZhEn => "https://hf-mirror.com/marcosremar2/firefox-translations-ucast-onnx/resolve/main/zh-en",
+            Lang::EnZh => {
+                "https://hf-mirror.com/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh"
+            }
+            Lang::ZhEn => {
+                "https://hf-mirror.com/marcosremar2/firefox-translations-ucast-onnx/resolve/main/zh-en"
+            }
         }
     }
 
@@ -110,6 +119,10 @@ pub enum DownloadStatus {
 }
 
 static STATUS: OnceLock<Mutex<DownloadStatus>> = OnceLock::new();
+/// 模型完整性校验结果缓存：SHA-256 校验耗时较长，避免设置页每次重绘都重复读取并哈希整个模型。
+/// 值为 `(文件元数据签名, 是否完整)`；每次查询仅做 5 次 `metadata` 统计，签名变化（下载完成、
+/// 文件被替换等）时才重新做 SHA-256 校验。
+static INSTALLED_CACHE: OnceLock<Mutex<HashMap<(PathBuf, u8), (u64, bool)>>> = OnceLock::new();
 static DONE_BYTES: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_LANG: OnceLock<Mutex<Option<Lang>>> = OnceLock::new();
 
@@ -184,10 +197,75 @@ pub fn installed_in(dir: &Path) -> bool {
         .all(|(name, size, sha)| file_valid(dir, name, *size, sha))
 }
 
+fn lang_index(lang: Lang) -> u8 {
+    match lang {
+        Lang::EnZh => 0,
+        Lang::ZhEn => 1,
+    }
+}
+
+fn installed_cache() -> &'static Mutex<HashMap<(PathBuf, u8), (u64, bool)>> {
+    INSTALLED_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 计算模型文件元数据签名：任一文件缺失返回 0，否则混合各文件大小与修改时间。
+/// 仅读取目录元数据，不读文件内容，开销极小。
+fn files_signature(dir: &Path, lang: Lang) -> u64 {
+    let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(name, size, _) in lang.files() {
+        let Ok(meta) = std::fs::metadata(dir.join(name)) else {
+            return 0;
+        };
+        if meta.len() != size {
+            return 0;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        sig ^= meta.len().wrapping_mul(0x100000001b3);
+        sig = sig.rotate_left(7) ^ mtime.wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    sig | 1
+}
+
+/// 清除指定方向的模型校验缓存（开始下载 / 下载状态变化后调用）。
+fn invalidate_installed_cache(lang: Lang) {
+    let dir = model_dir_for(lang);
+    let idx = lang_index(lang);
+    let mut cache = installed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(p, i), _| !(*i == idx && *p == dir));
+}
+
+/// 模型文件是否完整（含 SHA-256 校验）。校验结果按模型目录与元数据签名缓存，
+/// 避免界面重绘反复哈希大文件；只有文件大小或修改时间变化时才重新哈希。
 pub fn installed_for(lang: Lang) -> bool {
-    lang.files()
+    let dir = model_dir_for(lang);
+    let idx = lang_index(lang);
+    let sig = files_signature(&dir, lang);
+    {
+        let cache = installed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(cached_sig, ok)) = cache.get(&(dir.clone(), idx)) {
+            if cached_sig == sig && (sig != 0 || !ok) {
+                return ok;
+            }
+        }
+    }
+    if sig == 0 {
+        // 文件缺失或大小不符，无需读取内容做哈希。
+        let mut cache = installed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert((dir, idx), (0, false));
+        return false;
+    }
+    let ok = lang
+        .files()
         .iter()
-        .all(|(name, size, sha)| file_valid(&model_dir_for(lang), name, *size, sha))
+        .all(|(name, size, sha)| file_valid(&dir, name, *size, sha));
+    let mut cache = installed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert((dir, idx), (sig, ok));
+    ok
 }
 
 /// 启动后台下载；若已在下载或模型已就绪则返回 false。
@@ -212,6 +290,7 @@ pub fn start_download_lang(lang: Lang) -> bool {
             total: lang.total_bytes(),
         };
     }
+    invalidate_installed_cache(lang);
     if let Ok(mut g) = active_lang_lock().lock() {
         *g = Some(lang);
     }
@@ -229,13 +308,19 @@ pub fn start_download_lang(lang: Lang) -> bool {
             }
         });
     if let Err(e) = spawned {
-        set_status(DownloadStatus::Failed(format!("无法启动下载线程：{e}")), Some(lang));
+        set_status(
+            DownloadStatus::Failed(format!("无法启动下载线程：{e}")),
+            Some(lang),
+        );
         return false;
     }
     true
 }
 
 fn set_status(st: DownloadStatus, lang: Option<Lang>) {
+    if let Some(l) = lang {
+        invalidate_installed_cache(l);
+    }
     if let Ok(mut g) = active_lang_lock().lock() {
         *g = lang;
     }
@@ -282,10 +367,8 @@ fn download_all(dir: &Path, lang: Lang) -> Result<(), String> {
                     let meta = std::fs::metadata(&part_path)
                         .map_err(|e| format!("读取下载文件信息失败：{e}"))?;
                     if meta.len() != size {
-                        last_err = format!(
-                            "文件 {name} 大小不匹配（期望 {size}，实际 {}）",
-                            meta.len()
-                        );
+                        last_err =
+                            format!("文件 {name} 大小不匹配（期望 {size}，实际 {}）", meta.len());
                         continue;
                     }
                     if !sha.is_empty() {
@@ -327,9 +410,9 @@ fn wide(s: &str) -> Vec<u16> {
 /// 通过 WinINet 下载 URL 到文件，逐块回调已下载字节数。
 fn fetch_to_file(url: &str, path: &Path, mut progress: impl FnMut(u64)) -> Result<(), String> {
     use windows_sys::Win32::Networking::WinInet::{
-        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
         INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_NO_UI, INTERNET_FLAG_RELOAD,
-        INTERNET_OPEN_TYPE_PRECONFIG,
+        INTERNET_OPEN_TYPE_PRECONFIG, InternetCloseHandle, InternetOpenUrlW, InternetOpenW,
+        InternetReadFile,
     };
     let agent = wide("WanxTools/0.1 (Windows; local translation model download)");
     let url_w = wide(url);
@@ -426,8 +509,8 @@ impl Sha256 {
     fn new() -> Self {
         Self {
             h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
             block: [0; 64],
             used: 0,

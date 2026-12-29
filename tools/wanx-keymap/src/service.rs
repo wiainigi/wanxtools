@@ -52,10 +52,7 @@ pub fn set_keyboard_raw_input_enabled(enabled: bool) {
 
 /// 取出检测模式中被钩子捕获的系统级按键（如 `printscreen`）。
 pub fn take_captured_key() -> Option<String> {
-    CAPTURED_KEY
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
+    CAPTURED_KEY.lock().ok().and_then(|mut slot| slot.take())
 }
 
 fn clear_captured_key() {
@@ -147,7 +144,7 @@ mod platform {
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU8};
+    use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32};
     use std::sync::mpsc;
 
     use crate::settings::{normalize_vk, vk_to_key};
@@ -164,16 +161,16 @@ mod platform {
     };
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, GetRawInputDeviceInfoW, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-        RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RID_INPUT,
+        RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME,
         RIM_TYPEKEYBOARD, RegisterRawInputDevices,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetMessageW, HC_ACTION, HWND_BROADCAST, KBDLLHOOKSTRUCT, MSG, PostMessageW,
         PostThreadMessageW, RegisterClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-        WH_KEYBOARD_LL, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SETTINGCHANGE,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL,
+        WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WNDCLASSW,
     };
 
     /// LLKHF_INJECTED：本服务注入的按键不参与映射，避免递归。
@@ -433,8 +430,7 @@ mod platform {
                     let name = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
                     // 笔记本内置键盘一般挂在 ACPI / PS2 总线下（如 `\\?\ACPI#PNP0303#...`），
                     // 其余 HID / USB 等外接键盘统一归为外部键盘。
-                    if name.contains("acpi#") || name.contains("acpi\\") || name.contains("pnp03")
-                    {
+                    if name.contains("acpi#") || name.contains("acpi\\") || name.contains("pnp03") {
                         1
                     } else {
                         2
@@ -520,11 +516,7 @@ mod platform {
                 dwFlags: RIDEV_INPUTSINK,
                 hwndTarget: hwnd,
             };
-            let ok = RegisterRawInputDevices(
-                &dev,
-                1,
-                std::mem::size_of::<RAWINPUTDEVICE>() as u32,
-            );
+            let ok = RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
             if ok == 0 {
                 DestroyWindow(hwnd);
                 UnregisterClassW(class_name.as_ptr(), hmod);
@@ -700,15 +692,12 @@ mod platform {
 
     /// 本次检测期间是否改动过系统 PrtSc 截图设置：`Some(prev)` 表示已把
     /// `PrintScreenKeyForSnippingEnabled` 临时改为 0，`prev` 为原值（`None` 表示原先不存在）。
-    static PS_SNIPPING_BACKUP: std::sync::Mutex<Option<Option<u32>>> =
-        std::sync::Mutex::new(None);
+    static PS_SNIPPING_BACKUP: std::sync::Mutex<Option<Option<u32>>> = std::sync::Mutex::new(None);
 
     /// 临时关闭 / 恢复 Windows 11「使用 Print Screen 键打开屏幕截图」。
     /// 关闭时记录用户原值，检测结束后原样恢复。
     fn apply_snipping_setting(disable: bool) {
-        let mut guard = PS_SNIPPING_BACKUP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = PS_SNIPPING_BACKUP.lock().unwrap_or_else(|e| e.into_inner());
         let sub = wide("Control Panel\\Keyboard");
         let name = wide("PrintScreenKeyForSnippingEnabled");
         unsafe {
@@ -806,20 +795,13 @@ mod platform {
                 let _ = std::thread::Builder::new()
                     .name("wanx-keymap-printscreen".into())
                     .spawn(move || ps_loop(tx));
-                *guard = rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap_or(0);
+                *guard = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
             }
             *guard
         };
         if hwnd != 0 {
             unsafe {
-                PostMessageW(
-                    hwnd as HWND,
-                    WM_APP_PS_SET,
-                    if active { 1 } else { 0 },
-                    0,
-                );
+                PostMessageW(hwnd as HWND, WM_APP_PS_SET, if active { 1 } else { 0 }, 0);
             }
         }
     }
@@ -938,7 +920,13 @@ mod platform {
                 let sub = wide("Control Panel\\Keyboard");
                 let name = wide("PrintScreenKeyForSnippingEnabled");
                 let mut key: HKEY = ptr::null_mut();
-                if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0
+                if RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    sub.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE,
+                    &mut key,
+                ) != 0
                 {
                     return None;
                 }

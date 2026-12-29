@@ -6,8 +6,8 @@ use super::{
 };
 use crate::annot::{AnnoKind, Tool, draw_icon, draw_style_sample};
 use crate::gdi::{
-    Dib, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_rect, measure_text,
-    now_ms, rgb, round_rect, stretch_dib, stroke_rect, text_at, text_block, text_in_rect,
+    Dib, Rect, blend_rect, blit_between, blit_dib, draw_line, fill_rect, measure_text, now_ms, rgb,
+    round_rect, stretch_dib, stroke_rect, text_at, text_block, text_in_rect,
 };
 use crate::settings::{DrawStyle, LineStyle, PRESET_COLORS, Quality};
 use crate::theme::ShotPalette;
@@ -63,6 +63,8 @@ pub(crate) struct DrawBarLayout {
     pub bar: Rect,
     pub valid: bool,
     pub show_styles: bool,
+    pub show_opacity: bool,
+    pub show_colors: bool,
     pub width_dec: Rect,
     pub width_input: Rect,
     pub width_inc: Rect,
@@ -80,6 +82,8 @@ impl Default for DrawBarLayout {
             bar: Rect::default(),
             valid: false,
             show_styles: false,
+            show_opacity: true,
+            show_colors: true,
             width_dec: Rect::default(),
             width_input: Rect::default(),
             width_inc: Rect::default(),
@@ -113,22 +117,26 @@ pub(crate) fn draw_hit(dl: &DrawBarLayout, x: i32, y: i32) -> Option<DrawHit> {
             }
         }
     }
-    if dl.opacity_dec.contains(x, y) {
-        return Some(DrawHit::OpacityDec);
-    }
-    if dl.opacity_input.contains(x, y) {
-        return Some(DrawHit::OpacityInput);
-    }
-    if dl.opacity_inc.contains(x, y) {
-        return Some(DrawHit::OpacityInc);
-    }
-    for (c, r) in dl.colors.iter() {
-        if r.contains(x, y) {
-            return Some(DrawHit::Color(*c));
+    if dl.show_opacity {
+        if dl.opacity_dec.contains(x, y) {
+            return Some(DrawHit::OpacityDec);
+        }
+        if dl.opacity_input.contains(x, y) {
+            return Some(DrawHit::OpacityInput);
+        }
+        if dl.opacity_inc.contains(x, y) {
+            return Some(DrawHit::OpacityInc);
         }
     }
-    if dl.custom.contains(x, y) {
-        return Some(DrawHit::Custom);
+    if dl.show_colors {
+        for (c, r) in dl.colors.iter() {
+            if r.contains(x, y) {
+                return Some(DrawHit::Color(*c));
+            }
+        }
+        if dl.custom.contains(x, y) {
+            return Some(DrawHit::Custom);
+        }
     }
     None
 }
@@ -144,7 +152,7 @@ pub(crate) const DRAW_BAR_EXTRA_H: i32 = DRAW_BAR_GAP + DRAW_BAR_H + DRAW_BAR_SH
 const DRAW_BAR_PAD: i32 = 10;
 
 /// 二级设置栏内容自然宽度（不含左右内边距）：粗细 / 线条样式 / 透明度 / 7 个预设色 / 自定义色。
-fn draw_bar_content_width(show_styles: bool) -> i32 {
+fn draw_bar_content_width(show_styles: bool, show_opacity: bool, show_colors: bool) -> i32 {
     let mut cur = 0;
     cur += 28; // “粗细”标签
     cur += 24 + 2;
@@ -155,18 +163,31 @@ fn draw_bar_content_width(show_styles: bool) -> i32 {
     } else {
         cur += 12;
     }
-    cur += 28; // “透明”标签
-    cur += 24 + 2;
-    cur += 42 + 2;
-    cur += 24 + 20;
-    cur += 7 * 26; // 预设颜色
-    cur += 24; // 自定义颜色
+    if show_opacity {
+        cur += 28; // “透明”标签
+        cur += 24 + 2;
+        cur += 42 + 2;
+        cur += 24 + 20;
+    }
+    if show_colors {
+        cur += 7 * 26; // 预设颜色
+        cur += 24; // 自定义颜色
+    }
     cur
 }
 
 /// 完整显示二级设置栏（含全部颜色设置项）所需的工具栏窗口宽度。
 pub(crate) fn draw_bar_window_width(show_styles: bool) -> i32 {
-    draw_bar_content_width(show_styles) + DRAW_BAR_PAD * 2
+    draw_bar_window_width_opts(show_styles, true, true)
+}
+
+/// 按实际显示的设置项计算二级设置栏所需窗口宽度。
+pub(crate) fn draw_bar_window_width_opts(
+    show_styles: bool,
+    show_opacity: bool,
+    show_colors: bool,
+) -> i32 {
+    draw_bar_content_width(show_styles, show_opacity, show_colors) + DRAW_BAR_PAD * 2
 }
 
 fn draw_bar_layout(
@@ -176,7 +197,16 @@ fn draw_bar_layout(
     active: bool,
     show_styles: bool,
 ) -> DrawBarLayout {
-    draw_bar_layout_at(area, tb, active, show_styles, tb.bar.bottom() <= sel.y + 6)
+    let dl = draw_bar_layout_at_opts(
+        area,
+        tb,
+        active,
+        show_styles,
+        true,
+        true,
+        tb.bar.bottom() <= sel.y + 6,
+    );
+    dl
 }
 
 /// 供贴图工具栏 / 标注工具栏复用的绘制设置栏布局（坐标相对各自窗口）。
@@ -187,12 +217,25 @@ pub(crate) fn draw_bar_layout_at(
     show_styles: bool,
     prefer_above: bool,
 ) -> DrawBarLayout {
+    draw_bar_layout_at_opts(area, tb, active, show_styles, true, true, prefer_above)
+}
+
+/// 可选显示透明度 / 颜色设置项的二级设置栏布局（如标注橡皮擦仅保留擦除粗细）。
+pub(crate) fn draw_bar_layout_at_opts(
+    area: Rect,
+    tb: &ToolbarLayout,
+    active: bool,
+    show_styles: bool,
+    show_opacity: bool,
+    show_colors: bool,
+    prefer_above: bool,
+) -> DrawBarLayout {
     if !active || !tb.valid || area.w < 220 || area.h < 96 {
         return DrawBarLayout::default();
     }
     const H: i32 = DRAW_BAR_H;
     const PAD: i32 = DRAW_BAR_PAD;
-    // 先在局部坐标排布（0 为内容起点），再按实际内容宽度整体居中对齐工具栏
+    // 先在局部坐标排布（0 为内容起点），按实际显示的设置项排布
     let mut cur = 0;
     cur += 28; // “粗细”标签
     let width_dec_x = cur;
@@ -210,28 +253,34 @@ pub(crate) fn draw_bar_layout_at(
     } else {
         cur += 12;
     }
-    cur += 28; // “透明”标签
-    let opacity_dec_x = cur;
-    cur += 24 + 2;
-    let opacity_input_x = cur;
-    cur += 42 + 2;
-    let opacity_inc_x = cur;
-    cur += 24 + 20;
-    let colors_x = cur;
-    cur += 7 * 26;
-    let custom_x = cur;
-    cur += 24;
+    let mut opacity_dec_x = 0;
+    let mut opacity_input_x = 0;
+    let mut opacity_inc_x = 0;
+    if show_opacity {
+        cur += 28; // “透明”标签
+        opacity_dec_x = cur;
+        cur += 24 + 2;
+        opacity_input_x = cur;
+        cur += 42 + 2;
+        opacity_inc_x = cur;
+        cur += 24 + 20;
+    }
+    let mut colors_x = 0;
+    let mut custom_x = 0;
+    if show_colors {
+        colors_x = cur;
+        cur += 7 * 26;
+        custom_x = cur;
+        cur += 24;
+    }
 
     // 宽度按内容自然宽度显示全部设置项（仅当所在区域确实过窄时才收缩）。
     let natural = cur + PAD * 2;
     let max_bw = area.w.max(1);
-    let bw = natural.min(max_bw).max(220.min(max_bw));
+    let bw = natural.min(max_bw).max(120.min(max_bw));
     // 二级设置栏与一级工具栏左对齐（不再相对一级工具栏居中），
     // 同时限制在所在区域内，避免越出窗口。
-    let x = tb
-        .bar
-        .x
-        .clamp(area.x, (area.right() - bw).max(area.x));
+    let x = tb.bar.x.clamp(area.x, (area.right() - bw).max(area.x));
     // 优先显示在一级工具栏下方（设置栏整体放在下方，不覆盖一级工具栏）；
     // 当前面板底部空间不足时翻到上方。
     let min_y = area.y + 8;
@@ -272,22 +321,42 @@ pub(crate) fn draw_bar_layout_at(
         }
     }
     let mut colors = [(0u32, Rect::default()); 7];
-    for (i, c) in PRESET_COLORS.iter().enumerate() {
-        colors[i] = (*c, Rect::new(ox + colors_x + i as i32 * 26, cy + 2, 22, 24));
+    if show_colors {
+        for (i, c) in PRESET_COLORS.iter().enumerate() {
+            colors[i] = (*c, Rect::new(ox + colors_x + i as i32 * 26, cy + 2, 22, 24));
+        }
     }
     DrawBarLayout {
         bar,
         valid: true,
         show_styles,
+        show_opacity,
+        show_colors,
         width_dec: btn(width_dec_x),
         width_input: input(width_input_x),
         width_inc: btn(width_inc_x),
         styles,
-        opacity_dec: btn(opacity_dec_x),
-        opacity_input: input(opacity_input_x),
-        opacity_inc: btn(opacity_inc_x),
+        opacity_dec: if show_opacity {
+            btn(opacity_dec_x)
+        } else {
+            Rect::default()
+        },
+        opacity_input: if show_opacity {
+            input(opacity_input_x)
+        } else {
+            Rect::default()
+        },
+        opacity_inc: if show_opacity {
+            btn(opacity_inc_x)
+        } else {
+            Rect::default()
+        },
         colors,
-        custom: Rect::new(ox + custom_x, cy + 2, 24, 24),
+        custom: if show_colors {
+            Rect::new(ox + custom_x, cy + 2, 24, 24)
+        } else {
+            Rect::default()
+        },
     }
 }
 
@@ -394,54 +463,58 @@ pub(crate) fn draw_draw_bar(
         }
     }
 
-    // 透明度
-    let ol = dl.opacity_dec.x - 32;
-    text_at(hdc, ol, dl.opacity_dec.y + 7, "透明", 11, p.text_dim, 500);
-    draw_step_button(hdc, dl.opacity_dec, "−", is_hover(&DrawHit::OpacityDec), p);
-    let o_edit = num_edit.filter(|n| n.field == NumField::Opacity);
-    let o_text = match o_edit {
-        Some(n) => format!("{}%", n.text),
-        None => format!("{}%", style.opacity.min(100)),
-    };
-    draw_num_box(
-        hdc,
-        dl.opacity_input,
-        &o_text,
-        o_edit.is_some(),
-        is_hover(&DrawHit::OpacityInput),
-        accent,
-        p,
-    );
-    draw_step_button(hdc, dl.opacity_inc, "+", is_hover(&DrawHit::OpacityInc), p);
+    // 透明度（橡皮擦等无此属性的工具不显示）
+    if dl.show_opacity {
+        let ol = dl.opacity_dec.x - 32;
+        text_at(hdc, ol, dl.opacity_dec.y + 7, "透明", 11, p.text_dim, 500);
+        draw_step_button(hdc, dl.opacity_dec, "−", is_hover(&DrawHit::OpacityDec), p);
+        let o_edit = num_edit.filter(|n| n.field == NumField::Opacity);
+        let o_text = match o_edit {
+            Some(n) => format!("{}%", n.text),
+            None => format!("{}%", style.opacity.min(100)),
+        };
+        draw_num_box(
+            hdc,
+            dl.opacity_input,
+            &o_text,
+            o_edit.is_some(),
+            is_hover(&DrawHit::OpacityInput),
+            accent,
+            p,
+        );
+        draw_step_button(hdc, dl.opacity_inc, "+", is_hover(&DrawHit::OpacityInc), p);
+    }
 
-    // 颜色
-    let swatch_border = if p.dark { rgb(0x0F_1420) } else { p.border };
-    for (c, r) in dl.colors.iter() {
-        let active = (style.color & 0x00ff_ffff) == (*c & 0x00ff_ffff);
-        let hov = hov_color(*c);
-        if hov {
-            round_rect(hdc, r.inflate(2), 6, Some(p.chip_hover), None);
+    // 颜色（橡皮擦等无此属性的工具不显示）
+    if dl.show_colors {
+        let swatch_border = if p.dark { rgb(0x0F_1420) } else { p.border };
+        for (c, r) in dl.colors.iter() {
+            let active = (style.color & 0x00ff_ffff) == (*c & 0x00ff_ffff);
+            let hov = hov_color(*c);
+            if hov {
+                round_rect(hdc, r.inflate(2), 6, Some(p.chip_hover), None);
+            }
+            round_rect(hdc, *r, 5, Some(opaque(*c)), Some((swatch_border, 1)));
+            if active {
+                stroke_rect(hdc, r.inflate(2), 2, accent);
+            }
         }
-        round_rect(hdc, *r, 5, Some(opaque(*c)), Some((swatch_border, 1)));
-        if active {
-            stroke_rect(hdc, r.inflate(2), 2, accent);
+        // 自定义颜色（2×2 四色块）
+        let cr = dl.custom;
+        if is_hover(&DrawHit::Custom) {
+            round_rect(hdc, cr.inflate(2), 6, Some(p.chip_hover), None);
         }
-    }
-    // 自定义颜色（2×2 四色块）
-    let cr = dl.custom;
-    if is_hover(&DrawHit::Custom) {
-        round_rect(hdc, cr.inflate(2), 6, Some(p.chip_hover), None);
-    }
-    round_rect(hdc, cr, 5, Some(p.chip), Some((p.chip_border, 1)));
-    let qw = (cr.w - 8) / 2;
-    let quad = [
-        (cr.x + 3, cr.y + 3, rgb(0xF25C54)),
-        (cr.x + 4 + qw, cr.y + 3, rgb(0xF7B955)),
-        (cr.x + 3, cr.y + 4 + qw, rgb(0x5B9CF6)),
-        (cr.x + 4 + qw, cr.y + 4 + qw, rgb(0x5FD08A)),
-    ];
-    for (qx, qy, qc) in quad {
-        fill_rect(hdc, Rect::new(qx, qy, qw, qw), qc);
+        round_rect(hdc, cr, 5, Some(p.chip), Some((p.chip_border, 1)));
+        let qw = (cr.w - 8) / 2;
+        let quad = [
+            (cr.x + 3, cr.y + 3, rgb(0xF25C54)),
+            (cr.x + 4 + qw, cr.y + 3, rgb(0xF7B955)),
+            (cr.x + 3, cr.y + 4 + qw, rgb(0x5B9CF6)),
+            (cr.x + 4 + qw, cr.y + 4 + qw, rgb(0x5FD08A)),
+        ];
+        for (qx, qy, qc) in quad {
+            fill_rect(hdc, Rect::new(qx, qy, qw, qw), qc);
+        }
     }
 }
 
@@ -838,9 +911,11 @@ fn paint_edit_scene(s: &mut Session) {
 
     // 当前选区（编辑工具 / 长截图预览 / 工具栏 / 二级菜单）限制在选区中心所在显示器内。
     let area = match &s.mode {
-        Mode::Editing(e) => {
-            monitor_area(s.screen, e.origin.0 + e.base.w / 2, e.origin.1 + e.base.h / 2)
-        }
+        Mode::Editing(e) => monitor_area(
+            s.screen,
+            e.origin.0 + e.base.w / 2,
+            e.origin.1 + e.base.h / 2,
+        ),
         _ => s.screen,
     };
 
@@ -966,13 +1041,10 @@ fn paint_edit_scene(s: &mut Session) {
     // 工具栏
     let layout = toolbar_layout(area, sel, s.translate);
     let hover = if layout.valid {
-        toolbar_indices(s.translate)
-            .iter()
-            .copied()
-            .find(|&i| {
-                let r = layout.items[i];
-                r.w > 0 && r.contains(cursor.0, cursor.1)
-            })
+        toolbar_indices(s.translate).iter().copied().find(|&i| {
+            let r = layout.items[i];
+            r.w > 0 && r.contains(cursor.0, cursor.1)
+        })
     } else {
         None
     };
@@ -1046,12 +1118,7 @@ pub(crate) fn handle_points(ox: i32, oy: i32, bounds: Rect) -> [(i32, i32); 8] {
 /// 均必须限制在本显示器内，不能落到虚拟屏中的其他显示器或屏幕缝隙上）。
 pub(crate) fn monitor_area(screen: Rect, local_x: i32, local_y: i32) -> Rect {
     let m = crate::gdi::monitor_rect_at(screen.x + local_x, screen.y + local_y);
-    Rect::new(
-        m.x - screen.x,
-        m.y - screen.y,
-        m.w.max(1),
-        m.h.max(1),
-    )
+    Rect::new(m.x - screen.x, m.y - screen.y, m.w.max(1), m.h.max(1))
 }
 
 fn toolbar_layout(area: Rect, sel: Rect, translate: bool) -> ToolbarLayout {
@@ -1077,12 +1144,7 @@ fn toolbar_layout(area: Rect, sel: Rect, translate: bool) -> ToolbarLayout {
     let mut items = [Rect::default(); 18];
     for (slot_i, &idx) in indices.iter().enumerate() {
         if idx < items.len() {
-            items[idx] = Rect::new(
-                x + PAD + slot_i as i32 * (BTN + GAP),
-                y + PAD,
-                BTN,
-                BTN,
-            );
+            items[idx] = Rect::new(x + PAD + slot_i as i32 * (BTN + GAP), y + PAD, BTN, BTN);
         }
     }
     ToolbarLayout {
@@ -1185,7 +1247,10 @@ mod tests {
                 bar.bottom()
             );
             assert!(dl.bar.bottom() <= win.bottom(), "设置栏不超出窗口高度");
-            assert!(dl.bar.x >= win.x && dl.bar.right() <= win.right(), "设置栏不超出窗口宽度");
+            assert!(
+                dl.bar.x >= win.x && dl.bar.right() <= win.right(),
+                "设置栏不超出窗口宽度"
+            );
             assert_eq!(dl.bar.x, bar.x, "设置栏与一级工具栏左对齐");
             assert_eq!(dl.show_styles, show_styles);
             for (color, r) in dl.colors.iter() {
@@ -1276,8 +1341,7 @@ pub(crate) fn long_preview_layout(
     let row_w = iw.clamp(120, MAX_W).min(area.w - PAD * 2);
     let bw = ((row_w - BTN_GAP) / 2).max(30);
     let total_w = bw * 2 + BTN_GAP;
-    let row_x = (x + (iw - total_w) / 2)
-        .clamp(min_x, (area.right() - PAD - total_w).max(min_x));
+    let row_x = (x + (iw - total_w) / 2).clamp(min_x, (area.right() - PAD - total_w).max(min_x));
     let by = if buttons_above {
         (y - BTN_GAP - BTN_H).max(area.y)
     } else {
@@ -1301,16 +1365,7 @@ fn draw_long_preview(
     // 预览图直接绘制拼接结果，外侧绘制随截图长度变化的边框，按钮位于图片上方。
     if stitched.w > 0 && stitched.h > 0 && preview.w > 0 && preview.h > 0 {
         stretch_dib(
-            hdc,
-            preview.x,
-            preview.y,
-            preview.w,
-            preview.h,
-            stitched,
-            0,
-            0,
-            stitched.w,
-            stitched.h,
+            hdc, preview.x, preview.y, preview.w, preview.h, stitched, 0, 0, stitched.w, stitched.h,
         );
     }
     if preview.w > 0 && preview.h > 0 {
@@ -1563,12 +1618,7 @@ impl SimpleLayout {
 
 /// 返回覆盖层坐标 `(x, y)` 命中的弹窗控件；未命中返回 `None`（点击穿透无效，不关闭弹窗）。
 /// `area` 为弹窗所在显示器在覆盖层内的局部矩形（多显示器时按选区所在屏幕居中）。
-pub(crate) fn dialog_hit(
-    area: Rect,
-    dialog: &Dialog,
-    x: i32,
-    y: i32,
-) -> Option<super::DlgHit> {
+pub(crate) fn dialog_hit(area: Rect, dialog: &Dialog, x: i32, y: i32) -> Option<super::DlgHit> {
     use super::DlgHit;
     match dialog {
         Dialog::Gif(_) => {
@@ -1644,13 +1694,7 @@ pub(crate) fn dialog_hit(
 
 // ───────────────────────────── 弹窗绘制 ─────────────────────────────
 
-pub(crate) fn paint_dialog(
-    hdc: HDC,
-    area: Rect,
-    dialog: &Dialog,
-    accent: u32,
-    cursor: (i32, i32),
-) {
+pub(crate) fn paint_dialog(hdc: HDC, area: Rect, dialog: &Dialog, accent: u32, cursor: (i32, i32)) {
     match dialog {
         Dialog::Gif(d) => {
             let l = GifLayout::new(area);
@@ -1865,7 +1909,14 @@ pub(crate) fn paint_dialog(
 
 // ───────────────────────────── 工具栏二级菜单 ─────────────────────────────
 
-fn popup_column(anchor: Rect, item_w: i32, item_h: i32, count: i32, area: Rect, right_align: bool) -> ([Rect; 2], Rect) {
+fn popup_column(
+    anchor: Rect,
+    item_w: i32,
+    item_h: i32,
+    count: i32,
+    area: Rect,
+    right_align: bool,
+) -> ([Rect; 2], Rect) {
     let pad = 6;
     let w = item_w + pad * 2;
     let h = count * item_h + (count - 1) * 2 + pad * 2;
@@ -1887,7 +1938,6 @@ fn popup_column(anchor: Rect, item_w: i32, item_h: i32, count: i32, area: Rect, 
     let r1 = Rect::new(x + pad, y + pad + item_h + 2, item_w, item_h);
     ([r0, r1], panel)
 }
-
 
 /// 截图工具栏末尾「更多」菜单几何：基于工具栏所在显示器范围计算两个选项矩形与面板矩形。
 pub(crate) fn more_menu_geom(layout: &ToolbarLayout, area: Rect) -> ([Rect; 2], Rect) {
@@ -1918,7 +1968,13 @@ pub(crate) fn draw_two_item_menu(
 ) {
     let (items, panel) = geom;
     round_rect(hdc, panel.offset(0, 4), 10, Some(rgb(0x05070C)), None);
-    round_rect(hdc, *panel, 9, Some(rgb(0x141A26)), Some((rgb(0x2F3C54), 1)));
+    round_rect(
+        hdc,
+        *panel,
+        9,
+        Some(rgb(0x141A26)),
+        Some((rgb(0x2F3C54), 1)),
+    );
     for (i, r) in items.iter().enumerate() {
         let hov = r.contains(cursor.0, cursor.1);
         let bg = if hov {
@@ -1933,4 +1989,3 @@ pub(crate) fn draw_two_item_menu(
         text_in_rect(hdc, *r, labels[i], 13, fg, 600, 1, 1, false);
     }
 }
-

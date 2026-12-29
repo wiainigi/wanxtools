@@ -308,7 +308,8 @@ impl LauncherSettings {
         }
         self.history.truncate(HISTORY_MAX);
         // 使用统计：清理空目标并按最近使用时间倒序截断。
-        self.usage.retain(|u| !u.target.trim().is_empty() && u.count > 0);
+        self.usage
+            .retain(|u| !u.target.trim().is_empty() && u.count > 0);
         for u in &mut self.usage {
             u.target = u.target.trim().to_string();
         }

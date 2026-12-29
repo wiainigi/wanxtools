@@ -210,8 +210,8 @@ pub fn full_pinyin_matches(variants: &[String], q: &str) -> bool {
 }
 
 /// 拼音匹配临时键缓存（最多 4096 条）。
-fn pinyin_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, (String, Vec<String>)>> {
+fn pinyin_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, (String, Vec<String>)>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, (String, Vec<String>)>>,
     > = std::sync::OnceLock::new();

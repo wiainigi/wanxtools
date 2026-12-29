@@ -471,8 +471,7 @@ fn sanitize_file_part(s: &str, fallback: &str) -> String {
     let cleaned: String = s
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-            {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                 '_'
             } else {
                 c
@@ -854,8 +853,14 @@ mod tests {
         assert!(rename_group(&root, &g.id, "  ").is_err());
         assert!(rename_group(&root, &g.id, DEFAULT_GROUP_NAME).is_err());
         let gid = g.id.clone();
-        let updated = update_phrase(&root, &gid, &load_items(&root, &gid)[0].id, "签名2", "新的内容")
-            .unwrap();
+        let updated = update_phrase(
+            &root,
+            &gid,
+            &load_items(&root, &gid)[0].id,
+            "签名2",
+            "新的内容",
+        )
+        .unwrap();
         assert_eq!(updated.name, "签名2");
         assert_eq!(updated.text, "新的内容");
 
@@ -879,11 +884,13 @@ mod tests {
         assert!(group_file.exists());
         let text = std::fs::read_to_string(&group_file).unwrap();
         assert!(text.contains("签名2\t新的内容"));
-        assert!(group_file
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("办公-"));
+        assert!(
+            group_file
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("办公-")
+        );
         let item_file = export_item_txt(&root, &gid, &updated.id, &out_dir).unwrap();
         assert!(item_file.exists());
         let item_text = std::fs::read_to_string(&item_file).unwrap();

@@ -32,7 +32,7 @@ use wanx_launcher::view::{
 };
 use wanx_ui::input::{
     Backspace, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectLeft,
-    SelectRight, ShowCharacterPalette,
+    SelectRight, SelectToEnd, SelectToHome, ShowCharacterPalette,
 };
 use wanx_ui::{Palette, win32};
 
@@ -96,23 +96,23 @@ impl MainTicker {
         let thread_fast = fast.clone();
         let _ = std::thread::Builder::new()
             .name("wanx-main-ticker".into())
-            .spawn(move || loop {
-                use std::sync::atomic::Ordering;
-                let ms = if thread_fast.load(Ordering::Relaxed) {
-                    10
-                } else {
-                    16
-                };
-                std::thread::sleep(Duration::from_millis(ms));
-                let waker = {
-                    let mut st = thread_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    st.seq = st.seq.wrapping_add(1);
-                    st.waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
+            .spawn(move || {
+                loop {
+                    use std::sync::atomic::Ordering;
+                    let ms = if thread_fast.load(Ordering::Relaxed) {
+                        10
+                    } else {
+                        16
+                    };
+                    std::thread::sleep(Duration::from_millis(ms));
+                    let waker = {
+                        let mut st = thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.seq = st.seq.wrapping_add(1);
+                        st.waker.take()
+                    };
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
                 }
             });
         Self {
@@ -231,6 +231,8 @@ fn main() {
             secondary("secondary-x", Box::new(Cut)),
             KeyBinding::new("home", Home, None),
             KeyBinding::new("end", End, None),
+            KeyBinding::new("shift-home", SelectToHome, None),
+            KeyBinding::new("shift-end", SelectToEnd, None),
             KeyBinding::new("ctrl-shift-space", ShowCharacterPalette, None),
             // 启动器导航与确认；设置界面不监听这些动作
             KeyBinding::new("up", MoveUp, None),
@@ -357,9 +359,8 @@ fn main() {
         }
         if config.is_enabled(wanx_todo::TOOL_ID) {
             let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
-            let todo_settings = wanx_todo::TodoSettings::from_value(
-                &config.tool(wanx_todo::TOOL_ID).settings,
-            );
+            let todo_settings =
+                wanx_todo::TodoSettings::from_value(&config.tool(wanx_todo::TOOL_ID).settings);
             host::mount_todo(&windows, cx, todo_settings, palette);
         }
         if config.is_enabled(wanx_shot::TOOL_ID) {
@@ -441,8 +442,7 @@ fn main() {
                 // 空闲时跳过 GPUI 更新调度：仅在有事件、主题检查周期、待处理重绘、
                 // 后台文件搜索或图标更新时进入主线程更新，避免每 50ms 空转。
                 // 每约 2 秒检测一次系统深浅色切换。
-                let theme_tick =
-                    last_theme_check.elapsed() >= Duration::from_millis(2000);
+                let theme_tick = last_theme_check.elapsed() >= Duration::from_millis(2000);
                 if theme_tick {
                     last_theme_check = std::time::Instant::now();
                 }
@@ -451,8 +451,7 @@ fn main() {
                 // 待办记事全屏避让：前台出现 / 退出全屏程序时切换胶囊显隐。
                 let todo_fullscreen_changed = host::poll_todo_fullscreen(&win_loop);
                 // 子胶囊悬停：按光标位置驱动关闭按钮展开 / 折叠。
-                let todo_item_hover_changed =
-                    host::poll_todo_item_hover(&win_loop, &mut hover_ids);
+                let todo_item_hover_changed = host::poll_todo_item_hover(&win_loop, &mut hover_ids);
                 let need_update = theme_tick
                     || todo_fullscreen_changed
                     || todo_item_hover_changed

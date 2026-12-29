@@ -195,9 +195,9 @@ fn detect_shift(lp: &[u8], ln: &[u8], w: usize, h: usize, prior: i32) -> Option<
     // 否则取最小位移（宁可少追加，也不把已拼内容重复追加）。
     let tie_limit = min_cost * 1.05 + 0.05;
     let chosen = if prior > 0
-        && refined.iter().any(|&(c, d)| {
-            c <= tie_limit && (d as i32 - min_dy as i32).abs() > 2
-        })
+        && refined
+            .iter()
+            .any(|&(c, d)| c <= tie_limit && (d as i32 - min_dy as i32).abs() > 2)
     {
         let prior = prior as usize;
         refined
@@ -515,8 +515,7 @@ mod tests {
                     let mut v = 245u32;
                     if y < 50 {
                         // 固定页头纹理
-                        if y > 8 && y < 42 && x > 10 && x < 230 && ((x / 6) + (y / 4)) % 2 == 0
-                        {
+                        if y > 8 && y < 42 && x > 10 && x < 230 && ((x / 6) + (y / 4)) % 2 == 0 {
                             v = 60;
                         }
                     } else {

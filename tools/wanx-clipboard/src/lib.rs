@@ -6,8 +6,7 @@ pub mod settings;
 pub mod store;
 
 pub use service::{
-    ClipboardService, memory_estimate_bytes, take_open_settings_request,
-    take_panel_size_request,
+    ClipboardService, memory_estimate_bytes, take_open_settings_request, take_panel_size_request,
 };
 pub use settings::{
     ClipboardSettings, MAX_ITEMS_DEFAULT, MAX_ITEMS_MAX, MAX_ITEMS_MIN, PANEL_H_DEFAULT,

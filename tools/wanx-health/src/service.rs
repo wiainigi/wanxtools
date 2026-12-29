@@ -2,8 +2,8 @@
 //!
 //! 提醒卡片为屏幕右下角置顶小窗，支持手动点击「×」关闭，30 秒倒计时自动关闭。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 
 use crate::settings::{self, HealthSettings};
@@ -63,7 +63,9 @@ fn store_settings(settings: &HealthSettings) {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
-    use crate::settings::{CONTINUOUS_IDLE_RESET_SECS, REMINDER_AUTO_CLOSE_SECS, SEDENTARY_BREAK_RESET_SECS};
+    use crate::settings::{
+        CONTINUOUS_IDLE_RESET_SECS, REMINDER_AUTO_CLOSE_SECS, SEDENTARY_BREAK_RESET_SECS,
+    };
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::c_void;
@@ -75,10 +77,9 @@ mod platform {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateRoundRectRgn,
         CreateSolidBrush, DEFAULT_CHARSET, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject,
-        DrawTextW, EndPaint, FillRect, FW_SEMIBOLD, GetMonitorInfoW, GetStockObject,
-        InvalidateRect, MONITORINFO, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-        PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, HOLLOW_BRUSH,
-        TRANSPARENT,
+        DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject, HOLLOW_BRUSH,
+        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+        PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::SystemInformation::GetTickCount;
@@ -142,7 +143,11 @@ mod platform {
 
     fn theme_colors() -> ThemeColors {
         let raw_accent = THEME_ACCENT.load(AtomicOrdering::Relaxed) & 0x00ff_ffff;
-        let accent = if raw_accent == 0 { 0x60a5fa } else { raw_accent };
+        let accent = if raw_accent == 0 {
+            0x60a5fa
+        } else {
+            raw_accent
+        };
         if THEME_DARK.load(AtomicOrdering::Relaxed) {
             let bg = mix(0x1c1c24, accent, 0.10);
             ThemeColors {
@@ -256,12 +261,8 @@ mod platform {
     fn position_window(hwnd: HWND) {
         unsafe {
             let mut rc: RECT = std::mem::zeroed();
-            let ok = SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                &mut rc as *mut RECT as *mut c_void,
-                0,
-            );
+            let ok =
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0);
             let (right, bottom) = if ok != 0 {
                 (rc.right, rc.bottom)
             } else {
@@ -296,7 +297,15 @@ mod platform {
             let pen = CreatePen(PS_SOLID, 1, colors.border);
             let old_pen = SelectObject(hdc, pen);
             let old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
-            RoundRect(hdc, 1, 1, rc.right - 1, rc.bottom - 1, POPUP_ROUND, POPUP_ROUND);
+            RoundRect(
+                hdc,
+                1,
+                1,
+                rc.right - 1,
+                rc.bottom - 1,
+                POPUP_ROUND,
+                POPUP_ROUND,
+            );
             SelectObject(hdc, old_brush);
             SelectObject(hdc, old_pen);
             DeleteObject(pen);
@@ -330,7 +339,7 @@ mod platform {
                 0,
                 face.as_ptr(),
             );
-            let old =             SelectObject(hdc, title_font);
+            let old = SelectObject(hdc, title_font);
             SetTextColor(hdc, colors.title);
             let title_w = wide(&title);
             let mut title_rc = RECT {
@@ -366,7 +375,7 @@ mod platform {
                 0,
                 face.as_ptr(),
             );
-            let old =             SelectObject(hdc, body_font);
+            let old = SelectObject(hdc, body_font);
             SetTextColor(hdc, colors.body);
             let body_w = wide(&body);
             let mut body_rc = RECT {
@@ -402,7 +411,7 @@ mod platform {
                 0,
                 face.as_ptr(),
             );
-            let old =             SelectObject(hdc, close_font);
+            let old = SelectObject(hdc, close_font);
             SetTextColor(hdc, colors.close);
             let close_w = wide("×");
             let mut close_rc = RECT {
@@ -438,7 +447,7 @@ mod platform {
                 0,
                 face.as_ptr(),
             );
-            let old =             SelectObject(hdc, tip_font);
+            let old = SelectObject(hdc, tip_font);
             SetTextColor(hdc, colors.tip);
             let tip = format!("{remaining} 秒后自动关闭 · 点右上角 × 可立即关闭");
             let tip_w = wide(&tip);
@@ -699,7 +708,10 @@ mod platform {
     }
 
     fn service_loop(ready: mpsc::SyncSender<Result<(), String>>) {
-        HOOK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, AtomicOrdering::Release);
+        HOOK_TID.store(
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            AtomicOrdering::Release,
+        );
         unsafe {
             let hmod = GetModuleHandleW(ptr::null());
             let class_name = wide("WanxHealthReminderWindow");
@@ -738,14 +750,7 @@ mod platform {
                 return;
             }
             WINDOW_HWND.store(hwnd as isize, AtomicOrdering::Release);
-            let rgn = CreateRoundRectRgn(
-                0,
-                0,
-                WIN_W + 1,
-                WIN_H + 1,
-                POPUP_ROUND,
-                POPUP_ROUND,
-            );
+            let rgn = CreateRoundRectRgn(0, 0, WIN_W + 1, WIN_H + 1, POPUP_ROUND, POPUP_ROUND);
             if !rgn.is_null() {
                 SetWindowRgn(hwnd, rgn, 1);
             }

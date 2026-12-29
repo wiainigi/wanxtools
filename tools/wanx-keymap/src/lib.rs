@@ -12,13 +12,12 @@ pub use service::{
     set_keyboard_raw_input_enabled, set_printscreen_intercept, take_captured_key,
 };
 pub use settings::{
-    ComboMapping, DEVICE_ALL, DEVICE_EXTERNAL, DEVICE_INTERNAL, KeymapSettings,
-    KEY_ECHO_DURATION_DEFAULT_MS, KEY_ECHO_DURATION_MAX_MS, KEY_ECHO_DURATION_MIN_MS,
-    KEY_ECHO_DURATION_STEP_MS, KEY_ECHO_POSITIONS, KEY_ECHO_SIZE_DEFAULT, KEY_ECHO_SIZE_MAX,
-    KEY_ECHO_SIZE_MIN, KEY_ECHO_SIZE_STEP, KEY_ECHO_TRANSPARENCY_DEFAULT,
-    KEY_ECHO_TRANSPARENCY_MAX, KEY_ECHO_TRANSPARENCY_MIN, KEY_ECHO_TRANSPARENCY_STEP,
-    SingleMapping, build_combo, build_single, key_to_vk,
-    normalize_device, normalize_key, parse_combo, vk_to_key,
+    ComboMapping, DEVICE_ALL, DEVICE_EXTERNAL, DEVICE_INTERNAL, KEY_ECHO_DURATION_DEFAULT_MS,
+    KEY_ECHO_DURATION_MAX_MS, KEY_ECHO_DURATION_MIN_MS, KEY_ECHO_DURATION_STEP_MS,
+    KEY_ECHO_POSITIONS, KEY_ECHO_SIZE_DEFAULT, KEY_ECHO_SIZE_MAX, KEY_ECHO_SIZE_MIN,
+    KEY_ECHO_SIZE_STEP, KEY_ECHO_TRANSPARENCY_DEFAULT, KEY_ECHO_TRANSPARENCY_MAX,
+    KEY_ECHO_TRANSPARENCY_MIN, KEY_ECHO_TRANSPARENCY_STEP, KeymapSettings, SingleMapping,
+    build_combo, build_single, key_to_vk, normalize_device, normalize_key, parse_combo, vk_to_key,
 };
 
 /// 工具注册表 id。

@@ -9,12 +9,11 @@ use crate::host::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners,
-    DispatchPhase, Div,
-    DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Subscription, Window,
-    WindowControlArea, actions, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba,
-    size,
+    DispatchPhase, Div, DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight,
+    InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
+    Subscription, Window, WindowControlArea, actions, canvas, div, fill, img, point, prelude::*,
+    px, relative, rgb, rgba, size,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -79,30 +78,84 @@ struct QuickToggle {
 fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
     match id {
         wanx_launcher::TOOL_ID => &[
-            QuickToggle { field: "scan", label: "扫描开始菜单应用" },
-            QuickToggle { field: "hint", label: "显示底部操作提示" },
-            QuickToggle { field: "search_apps", label: "应用程序" },
-            QuickToggle { field: "search_filenames", label: "文件名" },
-            QuickToggle { field: "search_contents", label: "文件内容" },
+            QuickToggle {
+                field: "scan",
+                label: "扫描开始菜单应用",
+            },
+            QuickToggle {
+                field: "hint",
+                label: "显示底部操作提示",
+            },
+            QuickToggle {
+                field: "search_apps",
+                label: "应用程序",
+            },
+            QuickToggle {
+                field: "search_filenames",
+                label: "文件名",
+            },
+            QuickToggle {
+                field: "search_contents",
+                label: "文件内容",
+            },
         ],
         wanx_mouse::TOOL_ID => &[
-            QuickToggle { field: "brightness_at_top", label: "顶部滚轮调节亮度" },
-            QuickToggle { field: "volume_at_bottom", label: "底部滚轮调节音量" },
-            QuickToggle { field: "show_osd", label: "调节时显示 HUD 提示" },
-            QuickToggle { field: "click_effect_enabled", label: "启用点击特效" },
-            QuickToggle { field: "trail_enabled", label: "启用鼠标轨迹" },
-            QuickToggle { field: "highlighter_enabled", label: "启用荧光笔" },
+            QuickToggle {
+                field: "brightness_at_top",
+                label: "顶部滚轮调节亮度",
+            },
+            QuickToggle {
+                field: "volume_at_bottom",
+                label: "底部滚轮调节音量",
+            },
+            QuickToggle {
+                field: "show_osd",
+                label: "调节时显示 HUD 提示",
+            },
+            QuickToggle {
+                field: "click_effect_enabled",
+                label: "启用点击特效",
+            },
+            QuickToggle {
+                field: "trail_enabled",
+                label: "启用鼠标轨迹",
+            },
+            QuickToggle {
+                field: "highlighter_enabled",
+                label: "启用荧光笔",
+            },
         ],
         wanx_stats::TOOL_ID => &[
-            QuickToggle { field: "mouse", label: "统计鼠标" },
-            QuickToggle { field: "keyboard", label: "统计键盘" },
-            QuickToggle { field: "app_stats", label: "统计前台应用" },
+            QuickToggle {
+                field: "mouse",
+                label: "统计鼠标",
+            },
+            QuickToggle {
+                field: "keyboard",
+                label: "统计键盘",
+            },
+            QuickToggle {
+                field: "app_stats",
+                label: "统计前台应用",
+            },
         ],
         wanx_health::TOOL_ID => &[
-            QuickToggle { field: "sedentary", label: "启用久坐提醒" },
-            QuickToggle { field: "continuous", label: "启用连续使用提醒" },
-            QuickToggle { field: "eye", label: "启用护眼提醒" },
-            QuickToggle { field: "suppress_fullscreen", label: "全屏程序运行时暂停提醒" },
+            QuickToggle {
+                field: "sedentary",
+                label: "启用久坐提醒",
+            },
+            QuickToggle {
+                field: "continuous",
+                label: "启用连续使用提醒",
+            },
+            QuickToggle {
+                field: "eye",
+                label: "启用护眼提醒",
+            },
+            QuickToggle {
+                field: "suppress_fullscreen",
+                label: "全屏程序运行时暂停提醒",
+            },
         ],
         wanx_keymap::TOOL_ID => &[QuickToggle {
             field: KEYMAP_ECHO_FIELD,
@@ -113,13 +166,34 @@ fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
             label: "替换 Win+V 热键",
         }],
         wanx_shot::TOOL_ID => &[
-            QuickToggle { field: "capture_enabled", label: "屏幕截图" },
-            QuickToggle { field: "backup_shot", label: "备份截图" },
-            QuickToggle { field: "backup_annot", label: "备份屏幕标注" },
-            QuickToggle { field: "backup_gif", label: "备份GIF录制" },
-            QuickToggle { field: "backup_video", label: "备份视频录制" },
-            QuickToggle { field: "record_system_audio", label: "录制电脑音频" },
-            QuickToggle { field: "record_mic", label: "录制麦克风" },
+            QuickToggle {
+                field: "capture_enabled",
+                label: "屏幕截图",
+            },
+            QuickToggle {
+                field: "backup_shot",
+                label: "备份截图",
+            },
+            QuickToggle {
+                field: "backup_annot",
+                label: "备份屏幕标注",
+            },
+            QuickToggle {
+                field: "backup_gif",
+                label: "备份GIF录制",
+            },
+            QuickToggle {
+                field: "backup_video",
+                label: "备份视频录制",
+            },
+            QuickToggle {
+                field: "record_system_audio",
+                label: "录制电脑音频",
+            },
+            QuickToggle {
+                field: "record_mic",
+                label: "录制麦克风",
+            },
         ],
         _ => &[],
     }
@@ -594,9 +668,11 @@ impl SettingsView {
             let start_menu_filter = cx.new(|cx| TextInput::new(cx, "筛选开始菜单应用…"));
             let keymap_capture = None;
             let clipboard_phrase_input = cx.new(|cx| TextInput::new(cx, "输入要添加的自定义短语"));
-            let clipboard_group_input = cx.new(|cx| TextInput::new(cx, "新分组名称（留空自动命名）"));
+            let clipboard_group_input =
+                cx.new(|cx| TextInput::new(cx, "新分组名称（留空自动命名）"));
             let clipboard_rename_input = cx.new(|cx| TextInput::new(cx, "分组名称"));
-            let clipboard_phrase_name_input = cx.new(|cx| TextInput::new(cx, "快捷短语名称（可选）"));
+            let clipboard_phrase_name_input =
+                cx.new(|cx| TextInput::new(cx, "快捷短语名称（可选）"));
             let clipboard_phrase_content_input =
                 cx.new(|cx| TextInput::new_multiline(cx, "快捷短语内容", 5));
 
@@ -970,27 +1046,29 @@ impl SettingsView {
 
     /// 轮询底层钩子捕获的系统级按键（如 PrintScreen），交给按键检测流程。
     fn poll_captured_keys(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(30))
-                .await;
-            let Some(key) = wanx_keymap::take_captured_key() else {
-                let active = this
-                    .update(cx, |this, _| {
-                        this.capture_open && this.keymap_capture.is_some()
-                    })
-                    .unwrap_or(false);
-                if active {
-                    continue;
-                }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                let Some(key) = wanx_keymap::take_captured_key() else {
+                    let active = this
+                        .update(cx, |this, _| {
+                            this.capture_open && this.keymap_capture.is_some()
+                        })
+                        .unwrap_or(false);
+                    if active {
+                        continue;
+                    }
+                    break;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.capture_open && this.keymap_capture.is_some() {
+                        this.handle_keymap_capture_keys(vec![key], cx);
+                    }
+                });
                 break;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.capture_open && this.keymap_capture.is_some() {
-                    this.handle_keymap_capture_keys(vec![key], cx);
-                }
-            });
-            break;
+            }
         })
         .detach();
     }
@@ -1293,9 +1371,11 @@ impl SettingsView {
                     let same_set = |a: &[String], b: &[String]| {
                         a.len() == b.len() && a.iter().all(|k| b.contains(k))
                     };
-                    if let Some(existing) = ks.combos.iter_mut().find(|m| {
-                        same_set(&m.from, &mapping.from) && m.device == mapping.device
-                    }) {
+                    if let Some(existing) = ks
+                        .combos
+                        .iter_mut()
+                        .find(|m| same_set(&m.from, &mapping.from) && m.device == mapping.device)
+                    {
                         existing.to = mapping.to;
                         existing.enabled = true;
                     } else {
@@ -1569,13 +1649,10 @@ impl SettingsView {
         let ratio = ((x - x0 - 9.0) / (w - 18.0)).clamp(0.0, 1.0);
         let step = wanx_keymap::KEY_ECHO_TRANSPARENCY_STEP as f32;
         let raw = ratio * wanx_keymap::KEY_ECHO_TRANSPARENCY_MAX as f32;
-        Some(
-            ((raw / step).round() * step)
-                .clamp(
-                    wanx_keymap::KEY_ECHO_TRANSPARENCY_MIN as f32,
-                    wanx_keymap::KEY_ECHO_TRANSPARENCY_MAX as f32,
-                ) as u32,
-        )
+        Some(((raw / step).round() * step).clamp(
+            wanx_keymap::KEY_ECHO_TRANSPARENCY_MIN as f32,
+            wanx_keymap::KEY_ECHO_TRANSPARENCY_MAX as f32,
+        ) as u32)
     }
 
     fn set_echo_trans_preview(&mut self, value: u32, cx: &mut Context<Self>) {
@@ -1767,11 +1844,7 @@ impl SettingsView {
             (base_x, base_y),
             (
                 base_x,
-                base_y
-                    + enabled_h
-                    + TOOL_GROUP_HEADER_H
-                    + TOOL_GROUP_HEADER_GAP
-                    + TOOL_GROUP_GAP,
+                base_y + enabled_h + TOOL_GROUP_HEADER_H + TOOL_GROUP_HEADER_GAP + TOOL_GROUP_GAP,
             ),
         ];
         let groups = [(&enabled_tools, true), (&disabled_tools, false)];
@@ -1983,9 +2056,7 @@ impl SettingsView {
             "sedentary" => hs.sedentary_enabled = !hs.sedentary_enabled,
             "continuous" => hs.continuous_enabled = !hs.continuous_enabled,
             "eye" => hs.eye_enabled = !hs.eye_enabled,
-            "suppress_fullscreen" => {
-                hs.suppress_in_fullscreen = !hs.suppress_in_fullscreen
-            }
+            "suppress_fullscreen" => hs.suppress_in_fullscreen = !hs.suppress_in_fullscreen,
             _ => return,
         }
         self.commit_health(hs, cx);
@@ -2123,14 +2194,8 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let mut cs = clipboard_settings(&self.config);
-        let width = width.clamp(
-            wanx_clipboard::PANEL_W_MIN,
-            wanx_clipboard::PANEL_W_MAX,
-        );
-        let height = height.clamp(
-            wanx_clipboard::PANEL_H_MIN,
-            wanx_clipboard::PANEL_H_MAX,
-        );
+        let width = width.clamp(wanx_clipboard::PANEL_W_MIN, wanx_clipboard::PANEL_W_MAX);
+        let height = height.clamp(wanx_clipboard::PANEL_H_MIN, wanx_clipboard::PANEL_H_MAX);
         if cs.panel_width == width && cs.panel_height == height {
             return;
         }
@@ -2150,9 +2215,10 @@ impl SettingsView {
 
     fn bump_clipboard_max_items(&mut self, delta: i32, cx: &mut Context<Self>) {
         let mut cs = clipboard_settings(&self.config);
-        let next = (cs.max_items as i32 + delta)
-            .clamp(wanx_clipboard::MAX_ITEMS_MIN as i32, wanx_clipboard::MAX_ITEMS_MAX as i32)
-            as usize;
+        let next = (cs.max_items as i32 + delta).clamp(
+            wanx_clipboard::MAX_ITEMS_MIN as i32,
+            wanx_clipboard::MAX_ITEMS_MAX as i32,
+        ) as usize;
         if next == cs.max_items {
             return;
         }
@@ -2175,7 +2241,9 @@ impl SettingsView {
         let root = wanx_clipboard::data_root();
         match wanx_clipboard::clear_history(&root) {
             Ok(n) => {
-                self.clipboard_notice = Some(format!("已清除 {n} 条剪贴板记录（保留自定义短语与分组内容）"));
+                self.clipboard_notice = Some(format!(
+                    "已清除 {n} 条剪贴板记录（保留自定义短语与分组内容）"
+                ));
                 self.error = None;
             }
             Err(err) => {
@@ -2187,11 +2255,17 @@ impl SettingsView {
     }
 
     fn on_add_clipboard_phrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.clipboard_phrase_input.read(cx).text().trim().to_string();
+        let text = self
+            .clipboard_phrase_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
         let group = self.clipboard_group.clone();
         match wanx_clipboard::add_phrase(&wanx_clipboard::data_root(), &group, &text) {
             Ok(_) => {
-                self.clipboard_phrase_input.update(cx, |i, cx| i.clear(window, cx));
+                self.clipboard_phrase_input
+                    .update(cx, |i, cx| i.clear(window, cx));
                 self.error = None;
                 self.clipboard_notice = Some("已将自定义短语添加到当前分组".into());
             }
@@ -2203,10 +2277,16 @@ impl SettingsView {
     }
 
     fn on_add_clipboard_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.clipboard_group_input.read(cx).text().trim().to_string();
+        let name = self
+            .clipboard_group_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
         match wanx_clipboard::add_group(&wanx_clipboard::data_root(), &name) {
             Ok(group) => {
-                self.clipboard_group_input.update(cx, |i, cx| i.clear(window, cx));
+                self.clipboard_group_input
+                    .update(cx, |i, cx| i.clear(window, cx));
                 self.clipboard_group = group.id;
                 self.error = None;
                 self.clipboard_notice = Some(format!("已新建分组「{}」", group.name));
@@ -2359,7 +2439,12 @@ impl SettingsView {
         let Some(group_id) = self.clipboard_rename_group.clone() else {
             return;
         };
-        let name = self.clipboard_rename_input.read(cx).text().trim().to_string();
+        let name = self
+            .clipboard_rename_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
         match wanx_clipboard::rename_group(&wanx_clipboard::data_root(), &group_id, &name) {
             Ok(g) => {
                 self.clipboard_rename_group = None;
@@ -2531,7 +2616,12 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let name = self.clipboard_phrase_name_input.read(cx).text().trim().to_string();
+        let name = self
+            .clipboard_phrase_name_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
         let content = self
             .clipboard_phrase_content_input
             .read(cx)
@@ -2540,14 +2630,10 @@ impl SettingsView {
             .to_string();
         let root = wanx_clipboard::data_root();
         let result = match &edit.item_id {
-            Some(item_id) => wanx_clipboard::update_phrase(
-                &root,
-                &edit.group_id,
-                item_id,
-                &name,
-                &content,
-            )
-            .map(|_| "已保存快捷短语修改"),
+            Some(item_id) => {
+                wanx_clipboard::update_phrase(&root, &edit.group_id, item_id, &name, &content)
+                    .map(|_| "已保存快捷短语修改")
+            }
             None => wanx_clipboard::add_named_phrase(&root, &edit.group_id, &name, &content)
                 .map(|_| "已添加快捷短语"),
         };
@@ -3049,6 +3135,29 @@ impl SettingsView {
             let res = cx
                 .background_executor()
                 .spawn(async move { wanx_ui::win32::launch_target(&path) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(e);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 在后台线程打开指定目录（自动创建不存在的目录），避免 ShellExecute 阻塞 GPUI。
+    fn open_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if path.is_empty() {
+                        return Ok(());
+                    }
+                    let _ = std::fs::create_dir_all(&path);
+                    wanx_ui::win32::launch_target(&path)
+                })
                 .await;
             if let Err(e) = res {
                 let _ = this.update(cx, |this, cx| {
@@ -3959,7 +4068,6 @@ impl SettingsView {
         }
     }
 
-
     /// 剪贴板设置弹窗右侧列表的纵向滚动条：位于内容框与卡片边框之间的空白区，
     /// 仅内容高度超出视口时绘制，支持悬停高亮、拖动与点击轨道跳转。
     fn render_clip_settings_scrollbar(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -4280,8 +4388,15 @@ impl SettingsView {
                             .py(px(8.))
                             .text_size(px(11.))
                             .text_color(rgb(p.text_dim))
-                            .child(root_text),
+                            .child(root_text.clone()),
                     )
+                    .child(div().flex().items_center().child(small_button(
+                        "open-cache-dir",
+                        "打开缓存目录",
+                        &p,
+                        cx,
+                        move |this, _w, cx| this.open_folder(root_text.clone(), cx),
+                    )))
                     .child(section_label_small("工具缓存子目录", &p))
                     .child(tool_lines),
             )
@@ -4591,11 +4706,7 @@ impl SettingsView {
         } else {
             // 瀑布流：4 列等高宽，各列内卡片按自然高度纵向堆叠，换行不产生统一行高空白。
             let cols = tool_masonry_columns(&tools, group_ix == 0);
-            let mut row = div()
-                .flex()
-                .items_start()
-                .gap(px(TOOL_CARD_GAP))
-                .w_full();
+            let mut row = div().flex().items_start().gap(px(TOOL_CARD_GAP)).w_full();
             for col in cols {
                 let mut column = div()
                     .flex()
@@ -5006,9 +5117,7 @@ impl SettingsView {
                                 "保存",
                                 &p,
                                 cx,
-                                |this, window, cx| {
-                                    this.commit_clipboard_group_rename(window, cx)
-                                },
+                                |this, window, cx| this.commit_clipboard_group_rename(window, cx),
                             ))
                             .child(small_button(
                                 &format!("clip-rename-cancel-{gi}"),
@@ -5054,9 +5163,7 @@ impl SettingsView {
                         cx,
                         {
                             let gid = gid.clone();
-                            move |this, _w, cx| {
-                                this.begin_clipboard_group_delete(gid.clone(), cx)
-                            }
+                            move |this, _w, cx| this.begin_clipboard_group_delete(gid.clone(), cx)
                         },
                     ));
                 }
@@ -5126,18 +5233,14 @@ impl SettingsView {
             .flex_col()
             .gap(px(4.));
         if items.is_empty() {
-            right_list = right_list.child(
-                div()
-                    .p(px(8.))
-                    .child(empty_hint(
-                        if is_default_group {
-                            "剪切板分组内暂无记录，复制内容后会自动出现在这里。"
-                        } else {
-                            "当前分组暂无快捷短语，点击右上角「新增短语」添加。"
-                        },
-                        &p,
-                    )),
-            );
+            right_list = right_list.child(div().p(px(8.)).child(empty_hint(
+                if is_default_group {
+                    "剪切板分组内暂无记录，复制内容后会自动出现在这里。"
+                } else {
+                    "当前分组暂无快捷短语，点击右上角「新增短语」添加。"
+                },
+                &p,
+            )));
         }
         for (ii, item) in items.iter().enumerate() {
             let item_id = item.id.clone();
@@ -5195,24 +5298,18 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(small_button(
-                                    &format!("clip-edit-{ii}"),
-                                    "修改",
-                                    &p,
-                                    cx,
-                                    {
-                                        let group_id = group_id.clone();
-                                        let item_id = item_id.clone();
-                                        move |this, window, cx| {
-                                            this.on_edit_clipboard_phrase(
-                                                group_id.clone(),
-                                                item_id.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        }
-                                    },
-                                ))
+                                .child(small_button(&format!("clip-edit-{ii}"), "修改", &p, cx, {
+                                    let group_id = group_id.clone();
+                                    let item_id = item_id.clone();
+                                    move |this, window, cx| {
+                                        this.on_edit_clipboard_phrase(
+                                            group_id.clone(),
+                                            item_id.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    }
+                                }))
                                 .child(small_button(
                                     &format!("clip-del-item-{ii}"),
                                     "删除",
@@ -5264,7 +5361,10 @@ impl SettingsView {
             right_list = right_list.child(row);
         }
 
-        let footer_text = match (&self.clipboard_settings_error, &self.clipboard_settings_notice) {
+        let footer_text = match (
+            &self.clipboard_settings_error,
+            &self.clipboard_settings_notice,
+        ) {
             (Some(e), _) => e.clone(),
             (None, Some(n)) => n.clone(),
             (None, None) => format!("数据目录：{}", root.display()),
@@ -5435,7 +5535,11 @@ impl SettingsView {
 
         if let Some(edit) = &self.clipboard_phrase_edit {
             let is_new = edit.item_id.is_none();
-            let title = if is_new { "新增快捷短语" } else { "修改快捷短语" };
+            let title = if is_new {
+                "新增快捷短语"
+            } else {
+                "修改快捷短语"
+            };
             let modal = div()
                 .absolute()
                 .top(px(0.))
@@ -5505,9 +5609,7 @@ impl SettingsView {
                                     "保存",
                                     &p,
                                     cx,
-                                    |this, window, cx| {
-                                        this.save_clipboard_phrase(window, cx)
-                                    },
+                                    |this, window, cx| this.save_clipboard_phrase(window, cx),
                                 )),
                         ),
                 );
@@ -6303,19 +6405,15 @@ impl SettingsView {
             ));
 
         // ── 暂停 ──
-        let pause = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(toggle_row(
-                "mouse-pause-fullscreen",
-                "全屏应用时暂停",
-                "前台窗口覆盖整个显示器（全屏应用 / 游戏）时暂停滚轮手势与全部特效；桌面与任务栏不计入",
-                ms.pause_on_fullscreen,
-                &p,
-                cx,
-                |this, _w, cx| this.toggle_mouse_bool("pause_on_fullscreen", cx),
-            ));
+        let pause = div().flex().flex_col().gap(px(10.)).child(toggle_row(
+            "mouse-pause-fullscreen",
+            "全屏应用时暂停",
+            "前台窗口覆盖整个显示器（全屏应用 / 游戏）时暂停滚轮手势与全部特效；桌面与任务栏不计入",
+            ms.pause_on_fullscreen,
+            &p,
+            cx,
+            |this, _w, cx| this.toggle_mouse_bool("pause_on_fullscreen", cx),
+        ));
 
         div()
             .flex()
@@ -6357,12 +6455,7 @@ impl SettingsView {
                 "摇动鼠标定位光标，可配置遮罩与高亮圈",
                 find,
             ))
-            .child(card(
-                &p,
-                "暂停",
-                "全屏应用在前台时暂停手势与特效",
-                pause,
-            ))
+            .child(card(&p, "暂停", "全屏应用在前台时暂停手势与特效", pause))
     }
 
     fn render_stats(&self, cx: &mut Context<Self>) -> Div {
@@ -6654,7 +6747,10 @@ impl SettingsView {
                 .child(speed_row)
                 .child(section_label_small("按键分类（累计）", &p))
                 .child(cat_row)
-                .child(section_label_small("键盘布局热力图（颜色越深使用越多）", &p))
+                .child(section_label_small(
+                    "键盘布局热力图（颜色越深使用越多）",
+                    &p,
+                ))
                 .child(layout_map)
                 .child(
                     div()
@@ -6737,9 +6833,7 @@ impl SettingsView {
                 .daily
                 .iter()
                 .filter(|(_, secs, _)| *secs > 0)
-                .map(|(date, secs, sw)| {
-                    format!("{date} {}（切换 {}）", format_duration(*secs), sw)
-                })
+                .map(|(date, secs, sw)| format!("{date} {}（切换 {}）", format_duration(*secs), sw))
                 .collect();
             if parts.is_empty() {
                 None
@@ -6827,7 +6921,9 @@ impl SettingsView {
                 self.health_sedentary_msg.clone(),
                 &p,
             ))
-            .child(note("离开电脑超过 10 分钟视为一次起身活动，久坐计时自动清零重算。"));
+            .child(note(
+                "离开电脑超过 10 分钟视为一次起身活动，久坐计时自动清零重算。",
+            ));
 
         let continuous = div()
             .flex()
@@ -6856,7 +6952,9 @@ impl SettingsView {
                 self.health_continuous_msg.clone(),
                 &p,
             ))
-            .child(note("无键盘与鼠标输入超过 2 分钟视为一次休息，连续使用计时自动清零重算。"));
+            .child(note(
+                "无键盘与鼠标输入超过 2 分钟视为一次休息，连续使用计时自动清零重算。",
+            ));
 
         let eye = div()
             .flex()
@@ -6897,20 +6995,18 @@ impl SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("健康工作"),
             )
-            .child(
-                note("所有提醒均以温馨小卡片显示在屏幕右下角，可手动关闭，30 秒倒计时结束后自动关闭。"),
-            )
-            .child(
-                div().flex().items_center().gap(px(8.)).child(small_button(
-                    "health-preview-reminder",
-                    "查看弹窗示例",
-                    &p,
-                    cx,
-                    |_this, _w, _cx| {
-                        wanx_health::preview_reminder();
-                    },
-                )),
-            )
+            .child(note(
+                "所有提醒均以温馨小卡片显示在屏幕右下角，可手动关闭，30 秒倒计时结束后自动关闭。",
+            ))
+            .child(div().flex().items_center().gap(px(8.)).child(small_button(
+                "health-preview-reminder",
+                "查看弹窗示例",
+                &p,
+                cx,
+                |_this, _w, _cx| {
+                    wanx_health::preview_reminder();
+                },
+            )))
             .child(card(
                 &p,
                 "全屏程序",
@@ -6937,12 +7033,7 @@ impl SettingsView {
                 "检测不间断使用情况，提醒适当休息",
                 continuous,
             ))
-            .child(card(
-                &p,
-                "护眼提醒",
-                "定时提醒放松眼睛，减少视觉疲劳",
-                eye,
-            ))
+            .child(card(&p, "护眼提醒", "定时提醒放松眼睛，减少视觉疲劳", eye))
     }
 
     fn render_keymap(&self, cx: &mut Context<Self>) -> Div {
@@ -6976,12 +7067,7 @@ impl SettingsView {
                         .items_center()
                         .gap(px(6.))
                         .child(keycap_chip(&keycap_label(&item.from), &p))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(p.muted))
-                                .child("→"),
-                        )
+                        .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child("→"))
                         .child(keycap_chip(&keycap_label(&item.to), &p)),
                 )
                 .child(
@@ -6992,7 +7078,11 @@ impl SettingsView {
                         .child(keymap_device_tag(&item.device, &p))
                         .child(pill(
                             &format!("keymap-single-toggle-{ix}"),
-                            if item.enabled { "已启用" } else { "已停用" },
+                            if item.enabled {
+                                "已启用"
+                            } else {
+                                "已停用"
+                            },
                             item.enabled,
                             &p,
                             cx,
@@ -7017,24 +7107,16 @@ impl SettingsView {
             let mut from_row = div().flex().items_center().gap(px(4.));
             for (kix, key) in item.from.iter().enumerate() {
                 if kix > 0 {
-                    from_row = from_row.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(p.muted))
-                            .child("+"),
-                    );
+                    from_row = from_row
+                        .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child("+"));
                 }
                 from_row = from_row.child(keycap_chip(&keycap_label(key), &p));
             }
             let mut to_row = div().flex().items_center().gap(px(4.));
             for (kix, key) in item.to.iter().enumerate() {
                 if kix > 0 {
-                    to_row = to_row.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(p.muted))
-                            .child("+"),
-                    );
+                    to_row =
+                        to_row.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child("+"));
                 }
                 to_row = to_row.child(keycap_chip(&keycap_label(key), &p));
             }
@@ -7055,12 +7137,7 @@ impl SettingsView {
                         .flex_wrap()
                         .gap(px(6.))
                         .child(from_row)
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(p.muted))
-                                .child("→"),
-                        )
+                        .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child("→"))
                         .child(to_row),
                 )
                 .child(
@@ -7071,7 +7148,11 @@ impl SettingsView {
                         .child(keymap_device_tag(&item.device, &p))
                         .child(pill(
                             &format!("keymap-combo-toggle-{ix}"),
-                            if item.enabled { "已启用" } else { "已停用" },
+                            if item.enabled {
+                                "已启用"
+                            } else {
+                                "已停用"
+                            },
                             item.enabled,
                             &p,
                             cx,
@@ -7090,8 +7171,7 @@ impl SettingsView {
 
         let single_draft_from: Vec<String> = self.keymap_single_from.iter().cloned().collect();
         let single_draft_to: Vec<String> = self.keymap_single_to.iter().cloned().collect();
-        let single_has_draft =
-            self.keymap_single_from.is_some() || self.keymap_single_to.is_some();
+        let single_has_draft = self.keymap_single_from.is_some() || self.keymap_single_to.is_some();
         let mut single_actions = div().flex().items_center().gap(px(8.));
         if single_has_draft {
             single_actions = single_actions.child(small_button(
@@ -7241,26 +7321,27 @@ impl SettingsView {
             );
         for (id, label) in wanx_keymap::KEY_ECHO_POSITIONS {
             let active = ks.key_echo_pos == id;
-            let btn = div()
-                .id(SharedString::from(format!("keymap-echo-pos-{id}")))
-                .absolute()
-                .w(px(64.))
-                .h(px(28.))
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(rgb(if active { p.accent } else { p.border }))
-                .bg(rgb(if active { p.accent_dim } else { p.panel_3 }))
-                .text_size(px(11.))
-                .text_color(rgb(if active { p.accent } else { p.text_dim }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.border_color(rgb(p.accent)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                    this.set_keymap_echo_pos(id, cx)
-                }))
-                .child(label);
+            let btn =
+                div()
+                    .id(SharedString::from(format!("keymap-echo-pos-{id}")))
+                    .absolute()
+                    .w(px(64.))
+                    .h(px(28.))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(rgb(if active { p.accent } else { p.border }))
+                    .bg(rgb(if active { p.accent_dim } else { p.panel_3 }))
+                    .text_size(px(11.))
+                    .text_color(rgb(if active { p.accent } else { p.text_dim }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(rgb(p.accent)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.set_keymap_echo_pos(id, cx)
+                    }))
+                    .child(label);
             let btn = match id {
                 "tl" => btn.top(px(8.)).left(px(8.)),
                 "tc" => btn.top(px(8.)).left(px(158.)),
@@ -7477,11 +7558,7 @@ impl SettingsView {
                     .child(format!("当前自动记录 {history} 条")),
             )
         };
-        let clear_content = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(clear_area);
+        let clear_content = div().flex().flex_col().gap(px(10.)).child(clear_area);
         let clear_action = if self.clipboard_clear_confirm {
             None
         } else {
@@ -7604,7 +7681,9 @@ impl SettingsView {
                         |this, _w, cx| this.set_todo_dock_side(wanx_todo::DockSide::Right, cx),
                     )),
             )
-            .child(note("切换贴边位置后，胶囊、菜单与编辑窗口立即移动到对应一侧。"));
+            .child(note(
+                "切换贴边位置后，胶囊、菜单与编辑窗口立即移动到对应一侧。",
+            ));
         div()
             .flex()
             .flex_col()
@@ -7772,22 +7851,21 @@ impl SettingsView {
                 "重试下载",
             ),
         };
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(status_color))
-                    .child(status_text),
-            );
-        if matches!(status, wanx_shot::translate::ModelStatus::Downloading { .. }) {
+        let mut col = div().flex().flex_col().gap(px(2.)).child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(status_color))
+                .child(status_text),
+        );
+        if matches!(
+            status,
+            wanx_shot::translate::ModelStatus::Downloading { .. }
+        ) {
             col = col.child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(p.muted))
-                    .child("模型在后台下载，截图翻译与翻译工具中的状态实时同步。"),
+                    .child("模型在后台下载，截图翻译与查词工具中的状态实时同步。"),
             );
         }
         let mut row = div()
@@ -8132,7 +8210,7 @@ impl SettingsView {
                     "· 框选完成即自动贴图并原位翻译显示，无需点击确定或其他确认；OCR 识别后会按原文文字位置把相邻行归并成段落，再按原段落区域重新断行、左对齐并统一字号/标点，优化中文排版后显示译文。若尚未下载 en-zh 离线翻译模型（约 56 MB），贴图中央仅显示「未下载翻译模型，请到设置中下载」，请在上方下载模型后再使用。模型由应用程序按需下载到缓存目录，exe 不打包模型文件。",
                 ))
                 .child(note(
-                    "· 推理复用 Windows 11 自带的 onnxruntime.dll 与系统 OCR，无需额外安装运行库；翻译完成后可在贴图右键菜单切换「显示译文」查看原文。贴图上的 OCR 文字选择跟随当前画面：显示译文时识别译文，切回原文时识别原图文字。截图翻译与翻译工具共享同一模型下载状态。",
+                    "· 推理复用 Windows 11 自带的 onnxruntime.dll 与系统 OCR，无需额外安装运行库；翻译完成后可在贴图右键菜单切换「显示译文」查看原文。贴图上的 OCR 文字选择跟随当前画面：显示译文时识别译文，切回原文时识别原图文字。截图翻译与查词工具共享同一模型下载状态。",
                 )),
         );
 
@@ -8237,13 +8315,13 @@ impl SettingsView {
         };
         let translate_tool_card = card(
             &p,
-            "翻译工具",
-            "内置极致轻量汉英双向词典：汉译英显示英文音标并支持喇叭朗读，英译汉显示中文拼音；词典未收录时回退本地离线翻译模型",
+            "查词工具",
+            "内置汉英双向词典：双向显示英文音标并支持喇叭朗读；词典未收录时回退本地离线翻译模型",
             div()
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .child(section_label_small("翻译工具快捷键", &p))
+                .child(section_label_small("查词工具快捷键", &p))
                 .child(self.shot_shortcut_bar(
                     wanx_shot::TRANSLATE_PANEL_TOOL_ID,
                     "shot-translate-panel",
@@ -8261,11 +8339,24 @@ impl SettingsView {
                     cx,
                 ))
                 .child(note(
-                    "· 默认 Alt + A 呼出翻译面板；面板可拖动并记住位置，右下角小手柄可拖动缩放并记住尺寸。内置词典以压缩二进制内嵌于 exe（约 284 KB，1.7 万余词条，含英文音标），不占用额外磁盘文件；查词结果按「中文 / 单词 / 音标」三行显示，音标后带喇叭图标，点击使用系统语音朗读英文；英译汉按「中文 / 单词 / 拼音」三行显示。",
+                    "· 默认 Alt + A 呼出翻译面板；面板可拖动并记住位置，右下角小手柄可拖动缩放并记住尺寸。内置词典以压缩二进制内嵌于 exe（约 4.1 MB，约 12 万词条 + 英→中反查索引，含英文音标），不占用额外磁盘文件；常见英文词直接查词典出中文，无需模型；查词结果按「中文 / 单词 / 音标」三行显示，音标后带喇叭图标，点击使用系统语音朗读英文；英译汉的中文词条下同样显示英文音标与喇叭。",
                 ))
                 .child(note(
                     "· 词典未命中时直接显示离线模型的翻译全文，并在结果末尾放置喇叭图标；模型为 Bergamot int8（zh-en / en-zh 按需在线下载，由应用缓存管理，不上传任何输入内容），与截图翻译共享，切换方向时释放旧模型以控制内存。",
-                )),
+                ))
+                .child(div().flex().items_center().child(small_button(
+                    "open-translate-model-dir",
+                    "打开模型位置",
+                    &p,
+                    cx,
+                    |this, _w, cx| {
+                        let dir = wanx_core::Config::tool_cache_dir(wanx_shot::TOOL_ID)
+                            .join("models")
+                            .to_string_lossy()
+                            .to_string();
+                        this.open_folder(dir, cx)
+                    },
+                ))),
         );
         div()
             .flex()
@@ -8275,7 +8366,7 @@ impl SettingsView {
                 div()
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("翻译工具"),
+                    .child("查词工具"),
             )
             .child(translate_tool_card)
     }
@@ -9407,7 +9498,8 @@ fn keymap_device_tag(device: &str, p: &Palette) -> Div {
         .child(label)
 }
 
-fn keycap_label(key: &str) -> String {    match key {
+fn keycap_label(key: &str) -> String {
+    match key {
         "space" => "Space".into(),
         "enter" | "return" => "Enter".into(),
         "tab" => "Tab".into(),
@@ -9586,12 +9678,7 @@ fn keymap_capture_box(
     } else {
         for (ix, key) in keys.iter().enumerate() {
             if ix > 0 {
-                inner = inner.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(p.muted))
-                        .child("+"),
-                );
+                inner = inner.child(div().text_size(px(11.)).text_color(rgb(p.muted)).child("+"));
             }
             inner = inner.child(keycap_chip(&keycap_label(key), p));
         }

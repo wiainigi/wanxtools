@@ -70,7 +70,6 @@ impl ClipboardBackup {
             Some(Self { formats })
         }
     }
-
 }
 
 fn restore_formats(formats: Vec<SavedFormat>) {
@@ -179,8 +178,7 @@ unsafe fn read_clipboard_paths() -> Vec<PathBuf> {
                     while *ptr.add(len) != 0 {
                         len += 1;
                     }
-                    let text =
-                        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
                     GlobalUnlock(h);
                     for line in text.lines() {
                         // 部分管理器复制多行路径，或带引号包裹路径。

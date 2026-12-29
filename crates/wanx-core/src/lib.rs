@@ -30,7 +30,8 @@ fn now_epoch_ms() -> u64 {
 /// 在接下来 `ms` 毫秒内暂停剪贴板历史采集（仅抑制新变化，不影响已有历史）。
 pub fn suppress_clipboard_capture(ms: u64) {
     let until = now_epoch_ms().saturating_add(ms);
-    let _ = CLIPBOARD_CAPTURE_SUPPRESS_UNTIL_MS.fetch_max(until, std::sync::atomic::Ordering::AcqRel);
+    let _ =
+        CLIPBOARD_CAPTURE_SUPPRESS_UNTIL_MS.fetch_max(until, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// 当前是否处于剪贴板历史采集抑制窗口内。

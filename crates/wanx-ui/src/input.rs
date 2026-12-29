@@ -8,8 +8,8 @@ use gpui::{
     Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, canvas, div,
     fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
 };
-use unicode_segmentation::UnicodeSegmentation;
 use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     text_input,
@@ -25,6 +25,8 @@ actions!(
         SelectAll,
         Home,
         End,
+        SelectToHome,
+        SelectToEnd,
         ShowCharacterPalette,
         Paste,
         Cut,
@@ -72,6 +74,58 @@ struct ScrollbarDrag {
     start_scroll: f32,
     travel: f32,
     max_scroll: f32,
+}
+
+/// Home / Shift+Home 的目标偏移：单行到整段开头；多行到当前逻辑行行首。
+fn home_offset(content: &str, cursor: usize, multiline: bool) -> usize {
+    if !multiline {
+        return 0;
+    }
+    let cur = cursor.min(content.len());
+    content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0)
+}
+
+/// End / Shift+End 的目标偏移：单行到整段末尾；多行到当前逻辑行行尾。
+fn end_offset(content: &str, cursor: usize, multiline: bool) -> usize {
+    if !multiline {
+        return content.len();
+    }
+    let cur = cursor.min(content.len());
+    content[cur..]
+        .find('\n')
+        .map(|i| cur + i)
+        .unwrap_or(content.len())
+}
+
+/// 逻辑行内某字节索引相对所属视觉行的 x 坐标。
+///
+/// GPUI 的 `WrappedLine::position_for_index` 对恰好位于自动换行边界的索引会返回
+/// 上一视觉行的行尾；当该索引是某视觉行行首时，需要按行首 x=0 处理，否则选区
+/// 高亮 / 光标会落到上一视觉行右端，导致自动换行后的下一行看起来无法被选中。
+fn wrapped_x_at(line: &MultiLineCache, local: usize, row: usize, line_height: Pixels) -> Pixels {
+    if row > 0 && local <= line.row_breaks[row] {
+        return px(0.);
+    }
+    line.line
+        .position_for_index(local, line_height)
+        .map(|p| p.x)
+        .unwrap_or(px(0.))
+}
+
+/// 逻辑行内某字节索引的绘制坐标（相对该逻辑行左上角）：边界索引归属下一视觉行行首。
+fn wrapped_cursor_position(
+    line: &MultiLineCache,
+    local: usize,
+    line_height: Pixels,
+) -> Point<Pixels> {
+    let row = line
+        .row_breaks
+        .iter()
+        .take(line.rows)
+        .rposition(|&start| local >= start)
+        .unwrap_or(0);
+    let x = wrapped_x_at(line, local, row, line_height);
+    point(x, line_height * row as f32)
 }
 
 pub struct TextInput {
@@ -139,26 +193,25 @@ impl TextInput {
     }
 
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multiline {
-            self.move_to(0, window, cx);
-            return;
-        }
-        let cur = self.cursor_offset();
-        let start = self.content[..cur].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        self.move_to(start, window, cx);
+        let target = home_offset(&self.content, self.cursor_offset(), self.multiline);
+        self.move_to(target, window, cx);
     }
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.multiline {
-            self.move_to(self.content.len(), window, cx);
-            return;
-        }
-        let cur = self.cursor_offset();
-        let end = self.content[cur..]
-            .find('\n')
-            .map(|i| cur + i)
-            .unwrap_or(self.content.len());
-        self.move_to(end, window, cx);
+        let target = end_offset(&self.content, self.cursor_offset(), self.multiline);
+        self.move_to(target, window, cx);
+    }
+
+    /// Shift+Home：从当前光标位置选择到当前行首（单行时为整段开头）。
+    fn select_to_home(&mut self, _: &SelectToHome, window: &mut Window, cx: &mut Context<Self>) {
+        let target = home_offset(&self.content, self.cursor_offset(), self.multiline);
+        self.select_to(target, window, cx);
+    }
+
+    /// Shift+End：从当前光标位置选择到当前行尾（单行时为整段末尾）。
+    fn select_to_end(&mut self, _: &SelectToEnd, window: &mut Window, cx: &mut Context<Self>) {
+        let target = end_offset(&self.content, self.cursor_offset(), self.multiline);
+        self.select_to(target, window, cx);
     }
 
     /// 计算按上下方向键移动后的目标光标偏移；已到首/尾行时返回 None。
@@ -176,9 +229,9 @@ impl TextInput {
                 .position(|l| cur >= l.start && cur <= l.end)?;
             let line = &layout.lines[line_idx];
             let local = (cur - line.start).min(line.end - line.start);
-            if let Some(pos) = line.line.position_for_index(local, self.line_height) {
-                let row = ((pos.y / self.line_height) as usize)
-                    .min(line.rows.saturating_sub(1));
+            let pos = wrapped_cursor_position(line, local, self.line_height);
+            {
+                let row = ((pos.y / self.line_height) as usize).min(line.rows.saturating_sub(1));
                 let x = pos.x;
                 let (target_line, target_row) = if down {
                     if row + 1 < line.rows {
@@ -190,23 +243,16 @@ impl TextInput {
                 } else if row > 0 {
                     (line, row - 1)
                 } else {
-                    let prev = line_idx
-                        .checked_sub(1)
-                        .and_then(|i| layout.lines.get(i))?;
+                    let prev = line_idx.checked_sub(1).and_then(|i| layout.lines.get(i))?;
                     (prev, prev.rows.saturating_sub(1))
                 };
-                let row_start = target_line
-                    .row_breaks
-                    .get(target_row)
-                    .copied()
-                    .unwrap_or(0);
+                let row_start = target_line.row_breaks.get(target_row).copied().unwrap_or(0);
                 let row_end = target_line
                     .row_breaks
                     .get(target_row + 1)
                     .copied()
                     .unwrap_or_else(|| target_line.end - target_line.start);
-                let row_y =
-                    self.line_height * target_row as f32 + self.line_height * 0.5;
+                let row_y = self.line_height * target_row as f32 + self.line_height * 0.5;
                 let target_local = match target_line
                     .line
                     .closest_index_for_position(point(x, row_y), self.line_height)
@@ -299,12 +345,7 @@ impl TextInput {
     /// - 多行输入框上下方向键按视觉行移动光标，Shift+上下扩展选区。
     ///   （全局按键表把 up/down 绑定给启动器的 MoveUp/MoveDown，未在待办等窗口注册
     ///   处理器时事件会回落到这里处理。）
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline || self.marked_range.is_some() {
             return;
         }
@@ -336,9 +377,19 @@ impl TextInput {
         window.request_virtual_keyboard();
 
         if event.modifiers.shift {
-            self.select_to_internal(self.index_for_mouse_position(event.position), false, window, cx);
+            self.select_to_internal(
+                self.index_for_mouse_position(event.position),
+                false,
+                window,
+                cx,
+            );
         } else {
-            self.move_to_internal(self.index_for_mouse_position(event.position), false, window, cx)
+            self.move_to_internal(
+                self.index_for_mouse_position(event.position),
+                false,
+                window,
+                cx,
+            )
         }
         self.spawn_drag_autoscroll(cx);
     }
@@ -393,9 +444,7 @@ impl TextInput {
         };
         point(
             pos.x.clamp(bounds.left(), bounds.right()),
-            pos
-                .y
-                .clamp(bounds.top(), bounds.bottom() - px(1.)),
+            pos.y.clamp(bounds.top(), bounds.bottom() - px(1.)),
         )
     }
 
@@ -693,8 +742,7 @@ impl TextInput {
         }
         let dy = f32::from(event.position.y) - drag.start_y;
         let scrolled = if drag.travel > 0.0 {
-            (drag.start_scroll + dy / drag.travel * drag.max_scroll)
-                .clamp(0.0, drag.max_scroll)
+            (drag.start_scroll + dy / drag.travel * drag.max_scroll).clamp(0.0, drag.max_scroll)
         } else {
             drag.start_scroll
         };
@@ -887,8 +935,7 @@ impl EntityInputHandler for TextInput {
         let len = self.content.len();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
-        self.content =
-            (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
+        self.content = (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
         self.selected_range = start + new_text.len()..start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -923,8 +970,7 @@ impl EntityInputHandler for TextInput {
         let len = self.content.len();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
-        self.content =
-            (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
+        self.content = (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
         if !new_text.is_empty() {
             self.marked_range = Some(start..start + new_text.len());
         } else {
@@ -1005,14 +1051,8 @@ impl EntityInputHandler for TextInput {
         let line_len = line.end - line.start;
         let local_start = start.saturating_sub(line_start).min(line_len);
         let local_end = end.saturating_sub(line_start).min(line_len);
-        let p1 = line
-            .line
-            .position_for_index(local_start, self.line_height)
-            .unwrap_or(point(px(0.), px(0.)));
-        let p2 = line
-            .line
-            .position_for_index(local_end, self.line_height)
-            .unwrap_or(point(px(0.), px(0.)));
+        let p1 = wrapped_cursor_position(line, local_start, self.line_height);
+        let p2 = wrapped_cursor_position(line, local_end, self.line_height);
         Some(Bounds::from_corners(
             point(bounds.left() + p1.x, y + p1.y),
             point(bounds.left() + p2.x, y + p2.y + self.line_height),
@@ -1319,19 +1359,6 @@ impl Element for TextElement {
             }
             row_breaks.push(line_len);
 
-            // 光标定位：优先选择光标所在逻辑行（含行尾、换行符前）。
-            if cursor_xy.is_none() && cursor >= line_start && cursor <= line_end {
-                let local = (cursor - line_start).min(line_len);
-                let pos = line
-                    .position_for_index(local, line_height)
-                    .unwrap_or(point(px(0.), px(0.)));
-                cursor_xy = Some(point(
-                    bounds.left() + pos.x,
-                    bounds.top() + total_height + pos.y,
-                ));
-                cursor_line = Some((lines.len(), local));
-            }
-
             let top = total_height;
             total_height += line_height * rows as f32;
             total_rows += rows;
@@ -1343,15 +1370,20 @@ impl Element for TextElement {
                 top,
                 row_breaks,
             });
+            // 光标定位：优先选择光标所在逻辑行（含行尾、换行符前）。
+            if cursor_xy.is_none() && cursor >= line_start && cursor <= line_end {
+                let cache = lines.last().expect("just pushed");
+                let local = (cursor - line_start).min(line_len);
+                let pos = wrapped_cursor_position(cache, local, line_height);
+                cursor_xy = Some(point(bounds.left() + pos.x, bounds.top() + top + pos.y));
+                cursor_line = Some((lines.len() - 1, local));
+            }
         }
         // 光标在末尾或越界时兜底到最后一行末尾。
         if cursor_xy.is_none() {
             if let Some(last) = lines.last() {
                 let local = last.end - last.start;
-                let pos = last
-                    .line
-                    .position_for_index(local, line_height)
-                    .unwrap_or(point(px(0.), px(0.)));
+                let pos = wrapped_cursor_position(last, local, line_height);
                 cursor_xy = Some(point(
                     bounds.left() + pos.x,
                     bounds.top() + last.top + pos.y,
@@ -1406,17 +1438,9 @@ impl Element for TextElement {
                     if a >= b {
                         continue;
                     }
-                    let pa = line
-                        .line
-                        .position_for_index(a, line_height)
-                        .unwrap_or(point(px(0.), px(0.)));
-                    let pb = line
-                        .line
-                        .position_for_index(b, line_height)
-                        .unwrap_or(point(px(0.), px(0.)));
+                    let x1 = bounds.left() + wrapped_x_at(line, a, row, line_height);
+                    let x2 = bounds.left() + wrapped_x_at(line, b, row, line_height);
                     let y = bounds.top() + line.top - scroll_y + line_height * row as f32;
-                    let x1 = bounds.left() + pa.x;
-                    let x2 = bounds.left() + pb.x;
                     if x2 > x1 {
                         selection.push(fill(
                             Bounds::from_corners(point(x1, y), point(x2, y + line_height)),
@@ -1528,30 +1552,32 @@ impl Element for TextElement {
                 }
                 let mask_bounds = Bounds {
                     origin: point(bounds.left(), bounds.top() - mask_pad),
-                    size: gpui::size(
-                        bounds.size.width,
-                        bounds.size.height + mask_pad * 2.0,
-                    ),
+                    size: gpui::size(bounds.size.width, bounds.size.height + mask_pad * 2.0),
                 };
-                window.with_content_mask(Some(ContentMask { bounds: mask_bounds }), |window| {
-                    for quad in selection.drain(..) {
-                        window.paint_quad(quad);
-                    }
-                    for line in &layout.lines {
-                        let origin = point(bounds.left(), bounds.top() + line.top - scroll);
-                        let _ = line.line.paint(
-                            origin,
-                            line_height,
-                            gpui::TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                    if focused && let Some(cursor) = cursor.take() {
-                        window.paint_quad(cursor);
-                    }
-                });
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: mask_bounds,
+                    }),
+                    |window| {
+                        for quad in selection.drain(..) {
+                            window.paint_quad(quad);
+                        }
+                        for line in &layout.lines {
+                            let origin = point(bounds.left(), bounds.top() + line.top - scroll);
+                            let _ = line.line.paint(
+                                origin,
+                                line_height,
+                                gpui::TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        if focused && let Some(cursor) = cursor.take() {
+                            window.paint_quad(cursor);
+                        }
+                    },
+                );
 
                 let total_rows = layout.total_rows;
                 let scroll_y = *scroll_y;
@@ -1567,7 +1593,8 @@ impl Element for TextElement {
                     input.last_layout = None;
                     input.last_bounds = Some(bounds);
                     input.multi = Some(layout);
-                    let scroll_changed = input.scroll_y != scroll_y || input.max_scroll != max_scroll;
+                    let scroll_changed =
+                        input.scroll_y != scroll_y || input.max_scroll != max_scroll;
                     input.scroll_y = scroll_y;
                     input.max_scroll = max_scroll;
                     if scroll_changed {
@@ -1605,6 +1632,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_to_home))
+            .on_action(cx.listener(Self::select_to_end))
             .on_action(cx.listener(Self::insert_newline))
             .on_action(cx.listener(Self::show_character_palette))
             .on_action(cx.listener(Self::paste))
@@ -1669,9 +1698,8 @@ impl Render for TextInput {
                                         ),
                                     );
                                     window.paint_quad(
-                                        fill(track, rgba(0x8A929E33)).corner_radii(
-                                            Corners::all(track_w * 0.5),
-                                        ),
+                                        fill(track, rgba(0x8A929E33))
+                                            .corner_radii(Corners::all(track_w * 0.5)),
                                     );
                                 }
                                 let thumb = Bounds::new(
@@ -1684,9 +1712,8 @@ impl Render for TextInput {
                                     rgba(0x8A929E88)
                                 };
                                 window.paint_quad(
-                                    fill(thumb, color).corner_radii(Corners::all(
-                                        px(thumb_w * 0.5),
-                                    )),
+                                    fill(thumb, color)
+                                        .corner_radii(Corners::all(px(thumb_w * 0.5))),
                                 );
                             },
                         )
@@ -1839,5 +1866,31 @@ impl TextInput {
             self.placeholder = placeholder.to_string().into();
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_and_end_offsets_follow_line_in_multiline() {
+        let text = "第一行\n第二行内容\nthird";
+        let second_line_start = "第一行\n".len();
+        let second_line_end = second_line_start + "第二行内容".len();
+        let cursor = second_line_start + "第二".len();
+        assert_eq!(home_offset(text, cursor, true), second_line_start);
+        assert_eq!(end_offset(text, cursor, true), second_line_end);
+        // 光标恰在换行符处：Home 回到当前行首，End 停在换行符前。
+        assert_eq!(home_offset(text, second_line_end, true), second_line_start);
+        assert_eq!(end_offset(text, second_line_end, true), second_line_end);
+        // 末行没有换行符：End 到全文末尾。
+        let last_cursor = text.len() - 2;
+        let last_start = text.rfind('\n').unwrap() + 1;
+        assert_eq!(home_offset(text, last_cursor, true), last_start);
+        assert_eq!(end_offset(text, last_cursor, true), text.len());
+        // 单行输入：Home/End 覆盖整段内容。
+        assert_eq!(home_offset(text, cursor, false), 0);
+        assert_eq!(end_offset(text, cursor, false), text.len());
     }
 }

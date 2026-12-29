@@ -20,11 +20,10 @@ mod imp {
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CombineRgn,
-        CreateRectRgn, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW,
-        InvalidateRect, SetWindowRgn, RGN_OR,
-        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-        MonitorFromWindow, ReleaseDC, UpdateWindow,
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CombineRgn, CreateRectRgn,
+        DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW,
+        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow, RGN_OR, ReleaseDC, SetWindowRgn, UpdateWindow,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -56,15 +55,15 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, DestroyIcon, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
         GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, HICON,
-        HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible,
-        LR_DEFAULTCOLOR, LWA_ALPHA, LoadImageW, PostMessageW, PrivateExtractIconsW, SM_CXICON,
-        SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_INITDIALOG, WM_SETICON,
-        WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOP, HWND_TOPMOST, ICON_BIG,
+        ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LWA_ALPHA, LoadImageW,
+        PostMessageW, PrivateExtractIconsW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+        SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
+        WM_ACTIVATE, WM_CLOSE, WM_INITDIALOG, WM_SETICON, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
     };
     use windows_sys::core::GUID;
 
@@ -289,8 +288,18 @@ mod imp {
                 (info.rcMonitor, info.rcWork)
             } else {
                 (
-                    RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
-                    RECT { left: 0, top: 0, right: 1920, bottom: 1040 },
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1040,
+                    },
                 )
             };
             let mut dx: u32 = 0;
@@ -400,7 +409,15 @@ mod imp {
                 {
                     break;
                 }
-                SetWindowPos(hwnd, HWND_TOPMOST, outer_x, outer_y, outer_w, outer_h, flags);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    outer_x,
+                    outer_y,
+                    outer_w,
+                    outer_h,
+                    flags,
+                );
                 changed = true;
             }
             changed
@@ -523,6 +540,19 @@ mod imp {
             return false;
         }
         unsafe { GetForegroundWindow() == hwnd }
+    }
+
+    /// 当前前台窗口是否属于本进程（WanxTools 自有窗口，例如剪贴板面板、翻译面板、设置页等）。
+    pub fn foreground_is_self_process() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            pid == std::process::id()
+        }
     }
 
     /// 主显示器逻辑坐标系下的当前光标位置。
@@ -1859,14 +1889,13 @@ pub use imp::{
     acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
     app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
     clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
-    fullscreen_foreground_active, hide, is_visible,
-    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
-    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
-    pick_folder, place_hidden, place_hidden_centered, position_overlay_window, primary_layout_metrics,
+    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_target,
+    launcher_logical_size, launcher_target_rect, left_button_down, make_borderless_popup,
+    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder, place_hidden,
+    place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
-    set_overlay_tool_window, set_window_icon,
-    set_window_opacity, set_window_region, set_window_regions, show_centered,
-    show_overlay_no_activate, show_ready,
+    set_overlay_tool_window, set_window_icon, set_window_opacity, set_window_region,
+    set_window_regions, show_centered, show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
     window_rect_logical,
 };
@@ -1949,6 +1978,9 @@ mod stub {
     pub fn foreground_is(_hwnd: *mut core::ffi::c_void) -> bool {
         false
     }
+    pub fn foreground_is_self_process() -> bool {
+        false
+    }
     pub fn foreground_hwnd() -> isize {
         0
     }
@@ -1970,7 +2002,9 @@ mod stub {
     pub fn window_rect_logical(_hwnd: *mut core::ffi::c_void) -> Option<(f32, f32, f32, f32)> {
         None
     }
-    pub fn window_client_rect_logical(_hwnd: *mut core::ffi::c_void) -> Option<(f32, f32, f32, f32)> {
+    pub fn window_client_rect_logical(
+        _hwnd: *mut core::ffi::c_void,
+    ) -> Option<(f32, f32, f32, f32)> {
         None
     }
     pub fn set_high_res_timer(_on: bool) {}
@@ -1997,14 +2031,13 @@ pub use stub::{
     acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
     app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
     clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
-    fullscreen_foreground_active, hide, is_visible,
-    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
-    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
-    pick_folder, place_hidden, place_hidden_centered, position_overlay_window, primary_layout_metrics,
+    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_target,
+    launcher_logical_size, launcher_target_rect, left_button_down, make_borderless_popup,
+    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder, place_hidden,
+    place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
-    set_overlay_tool_window, set_window_icon,
-    set_window_opacity, set_window_region, set_window_regions, show_centered,
-    show_overlay_no_activate, show_ready,
+    set_overlay_tool_window, set_window_icon, set_window_opacity, set_window_region,
+    set_window_regions, show_centered, show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
     window_rect_logical,
 };

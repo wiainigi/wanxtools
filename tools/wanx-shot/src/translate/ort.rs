@@ -4,7 +4,7 @@
 //! `C:\Windows\System32\onnxruntime.dll`（OrtApi 为追加式 ABI，槽位序号跨版本稳定），
 //! 运行时通过 `LoadLibraryW` 加载，失败时返回可读错误。
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -92,10 +92,8 @@ impl OrtRuntime {
         if lib.is_null() {
             return Err("未找到系统 ONNX Runtime（C:\\Windows\\System32\\onnxruntime.dll），无法使用本地翻译".into());
         }
-        let proc = unsafe {
-            GetProcAddress(lib, c"OrtGetApiBase".as_ptr() as *const u8)
-        }
-        .ok_or_else(|| "onnxruntime.dll 缺少 OrtGetApiBase 导出".to_string())?;
+        let proc = unsafe { GetProcAddress(lib, c"OrtGetApiBase".as_ptr() as *const u8) }
+            .ok_or_else(|| "onnxruntime.dll 缺少 OrtGetApiBase 导出".to_string())?;
         let get_base: unsafe extern "system" fn() -> *const OrtApiBase =
             unsafe { std::mem::transmute(proc) };
         let base = unsafe { &*get_base() };
@@ -110,15 +108,19 @@ impl OrtRuntime {
             ));
         }
         unsafe {
-            let create_env: unsafe extern "system" fn(i32, *const c_char, *mut *mut c_void) -> Status =
-                slot(api, idx::CREATE_ENV);
+            let create_env: unsafe extern "system" fn(
+                i32,
+                *const c_char,
+                *mut *mut c_void,
+            ) -> Status = slot(api, idx::CREATE_ENV);
             let mut env = std::ptr::null_mut();
             check(api, create_env(3, c"wanxtools".as_ptr(), &mut env))?;
             let create_mem: unsafe extern "system" fn(i32, i32, *mut *mut c_void) -> Status =
                 slot(api, idx::CREATE_CPU_MEMORY_INFO);
             let mut mem = std::ptr::null_mut();
             if let Err(e) = check(api, create_mem(1, 0, &mut mem)) {
-                let release_env: unsafe extern "system" fn(*mut c_void) = slot(api, idx::RELEASE_ENV);
+                let release_env: unsafe extern "system" fn(*mut c_void) =
+                    slot(api, idx::RELEASE_ENV);
                 release_env(env);
                 return Err(e);
             }
@@ -189,10 +191,7 @@ impl Session {
                 *mut *mut c_void,
             ) -> Status = slot(rt.api, idx::CREATE_SESSION);
             let mut sess = std::ptr::null_mut();
-            let res = check(
-                rt.api,
-                create(rt.env, path_w.as_ptr(), opts, &mut sess),
-            );
+            let res = check(rt.api, create(rt.env, path_w.as_ptr(), opts, &mut sess));
             let release_opts: unsafe extern "system" fn(*mut c_void) =
                 slot(rt.api, idx::RELEASE_SESSION_OPTIONS);
             release_opts(opts);
@@ -308,15 +307,14 @@ fn run(
         )?;
         Ok(outs
             .into_iter()
-            .map(|ptr| Value {
-                api: rt.api,
-                ptr,
-            })
+            .map(|ptr| Value { api: rt.api, ptr })
             .collect())
     }
 }
 
-fn f32_data<'a>(rt: &OrtRuntime, v: &'a Value) -> Result<&'a [f32], String> {
+/// 读取 float 输出张量：返回 (数据, 形状)，保留原始维度以适配不同方向的模型
+/// （例如 en-zh 编码器输出 `[1, src, 384]`，zh-en 为 `[8, 8, src, 48]`）。
+fn f32_data(rt: &OrtRuntime, v: &Value) -> Result<(Vec<f32>, Vec<i64>), String> {
     unsafe {
         let get_data: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Status =
             slot(rt.api, idx::GET_TENSOR_MUTABLE_DATA);
@@ -333,7 +331,7 @@ fn f32_data<'a>(rt: &OrtRuntime, v: &'a Value) -> Result<&'a [f32], String> {
         let get_dims: unsafe extern "system" fn(*mut c_void, *mut i64, usize) -> Status =
             slot(rt.api, idx::GET_DIMENSIONS);
         let mut dims = [0i64; 8];
-        let res2 = if res.is_ok() && ndim <= dims.len() {
+        let res2 = if res.is_ok() && ndim > 0 && ndim <= dims.len() {
             check(rt.api, get_dims(info, dims.as_mut_ptr(), ndim))
         } else {
             Err("ONNX 输出维度异常".into())
@@ -345,9 +343,15 @@ fn f32_data<'a>(rt: &OrtRuntime, v: &'a Value) -> Result<&'a [f32], String> {
         res2?;
         let mut len = 1usize;
         for d in &dims[..ndim] {
-            len *= (*d).max(0) as usize;
+            if *d <= 0 {
+                return Err("ONNX 输出张量维度异常".into());
+            }
+            len *= *d as usize;
         }
-        Ok(std::slice::from_raw_parts(data as *const f32, len))
+        Ok((
+            std::slice::from_raw_parts(data as *const f32, len).to_vec(),
+            dims[..ndim].to_vec(),
+        ))
     }
 }
 
@@ -405,7 +409,8 @@ impl Model {
     }
 
     /// 翻译一条源语言 token 序列（末尾必须已追加 EOS=0），返回目标语言 token 序列（不含 EOS）。
-    pub fn translate_ids(&mut self, src_ids: &[i64]) -> Result<Vec<i64>, String> {
+    /// `pad_id` 为解码器首步输入（通常为目标词表中的 `<pad>` token，嵌入为零向量）。
+    pub fn translate_ids(&mut self, src_ids: &[i64], pad_id: i64) -> Result<Vec<i64>, String> {
         if src_ids.is_empty() || src_ids.len() > 1024 {
             return Err("文本长度超出翻译模型限制".into());
         }
@@ -421,16 +426,14 @@ impl Model {
             &[&v_ids, &v_mask],
             &self.enc_out,
         )?;
-        let h = f32_data(self.rt, &enc_outs[0])?.to_vec();
-        let expected = src_len * 384;
-        if h.len() < expected {
+        let (mut h, enc_shape) = f32_data(self.rt, &enc_outs[0])?;
+        if h.is_empty() || enc_shape.is_empty() {
             return Err("翻译编码器输出维度异常".into());
         }
-        let mut h = h[..expected].to_vec();
 
         let mut states: [Vec<f32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        let mut tok: i64 = 32000; // <pad>：模型首步输入，嵌入为零向量
-        let max_steps = (src_len * 3 + 16).clamp(32, 512);
+        let mut tok: i64 = pad_id;
+        let max_steps = (src_len * 4 + 16).clamp(32, 640);
         let mut out = Vec::new();
         let mut buf_mask = vec![1i64; src_len];
         let mut buf_branch = [false];
@@ -449,12 +452,7 @@ impl Model {
             let mut buf_steps = vec![1f32; step];
             let v_tok = tensor(self.rt, &mut buf_tok, &[1, 1], TY_INT64)?;
             let v_mask = tensor(self.rt, &mut buf_mask, &[1, src_len as i64], TY_INT64)?;
-            let v_h = tensor(
-                self.rt,
-                &mut buf_h,
-                &[1, src_len as i64, 384],
-                TY_FLOAT,
-            )?;
+            let v_h = tensor(self.rt, &mut buf_h, &enc_shape, TY_FLOAT)?;
             let v_branch = tensor(self.rt, &mut buf_branch, &[1], TY_BOOL)?;
             let mut past_vals = Vec::with_capacity(5);
             for data in buf_states.iter_mut() {
@@ -465,19 +463,14 @@ impl Model {
                 };
                 past_vals.push(tensor(self.rt, data, &shape, TY_FLOAT)?);
             }
-            let v_step = tensor(
-                self.rt,
-                &mut buf_steps,
-                &[1, 1, step as i64, 1],
-                TY_FLOAT,
-            )?;
+            let v_step = tensor(self.rt, &mut buf_steps, &[1, 1, step as i64, 1], TY_FLOAT)?;
             let mut inputs: Vec<&Value> = vec![&v_tok, &v_mask, &v_h, &v_branch];
             for v in &past_vals {
                 inputs.push(v);
             }
             inputs.push(&v_step);
             let outs = run(self.rt, &self.decoder, &self.dec_in, &inputs, &self.dec_out)?;
-            let logits = f32_data(self.rt, &outs[0])?;
+            let (logits, _) = f32_data(self.rt, &outs[0])?;
             let mut best = 0usize;
             let mut best_v = f32::NEG_INFINITY;
             for (i, &v) in logits.iter().enumerate() {
@@ -488,7 +481,7 @@ impl Model {
             }
             let mut new_states: Vec<Vec<f32>> = Vec::with_capacity(4);
             for l in 0..4 {
-                new_states.push(f32_data(self.rt, &outs[1 + l])?.to_vec());
+                new_states.push(f32_data(self.rt, &outs[1 + l])?.0);
             }
             drop(outs);
             drop(inputs);

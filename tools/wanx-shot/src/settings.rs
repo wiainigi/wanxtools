@@ -213,6 +213,13 @@ pub fn default_draw_style(key: &str, accent: u32) -> DrawStyle {
             opacity: 60,
             color: accent & 0x00ff_ffff,
         },
+        // 橡皮擦：宽度即擦除直径（像素）。
+        "eraser" => DrawStyle {
+            width: 24.0,
+            style: LineStyle::Solid,
+            opacity: 100,
+            color: accent & 0x00ff_ffff,
+        },
         _ => DrawStyle {
             width: 3.0,
             style: LineStyle::Solid,

@@ -141,6 +141,7 @@ fn links_push(ids: &mut Vec<i64>, id: i64) {
 /// 目标语言（中文）解码器：token id → 文本。
 pub struct TargetDecoder {
     id_to_piece: HashMap<u32, String>,
+    pad_id: i64,
 }
 
 impl TargetDecoder {
@@ -149,11 +150,20 @@ impl TargetDecoder {
             .map_err(|e| format!("读取 target_vocab.json 失败：{e}"))?;
         let map: HashMap<String, u32> =
             serde_json::from_str(&text).map_err(|e| format!("解析 target_vocab.json 失败：{e}"))?;
+        let pad_id = map.get("<pad>").copied().unwrap_or(0) as i64;
         let mut id_to_piece = HashMap::with_capacity(map.len());
         for (piece, id) in map {
             id_to_piece.insert(id, piece);
         }
-        Ok(Self { id_to_piece })
+        Ok(Self {
+            id_to_piece,
+            pad_id,
+        })
+    }
+
+    /// 目标词表中的 `<pad>` token（解码器首步输入）。
+    pub fn pad_id(&self) -> i64 {
+        self.pad_id
     }
 
     pub fn decode(&self, ids: &[i64]) -> String {
@@ -166,7 +176,7 @@ impl TargetDecoder {
             }
         };
         for &id in ids {
-            if id <= 0 || id > 32000 {
+            if id <= 0 {
                 continue;
             }
             let id = id as u32;
@@ -178,6 +188,9 @@ impl TargetDecoder {
             };
             if id == UNK_ID {
                 out.push('�');
+                continue;
+            }
+            if piece == "<pad>" {
                 continue;
             }
             if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
@@ -221,7 +234,10 @@ mod tests {
         for (p, id) in [("</s>", 0u32), ("<unk>", 1), ("▁", 264), ("设置", 1542)] {
             map.insert(id, p.to_string());
         }
-        let dec = TargetDecoder { id_to_piece: map };
+        let dec = TargetDecoder {
+            id_to_piece: map,
+            pad_id: 0,
+        };
         assert_eq!(dec.decode(&[264, 1542]), "设置");
     }
 }

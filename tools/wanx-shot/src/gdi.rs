@@ -212,6 +212,20 @@ pub fn monitor_rect_at(x: i32, y: i32) -> Rect {
     }
 }
 
+/// 光标当前所在的显示器矩形（用于多屏场景仅对当前屏幕生效；光标不可用时退回主屏 / 虚拟屏）。
+pub fn cursor_monitor_rect() -> Rect {
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        let m = monitor_rect_at(pt.x, pt.y);
+        if m.w > 0 && m.h > 0 {
+            return m;
+        }
+    }
+    let vs = virtual_screen();
+    let m = monitor_rect_at(vs.x + vs.w / 2, vs.y + vs.h / 2);
+    if m.w > 0 && m.h > 0 { m } else { vs }
+}
+
 // ───────────────────────────── 图像缓冲 ─────────────────────────────
 
 /// 32 位 BGRA 图像（内存表示为 `0xAARRGGBB`，与 DIB 位布局一致）。
@@ -1018,7 +1032,11 @@ thread_local! {
 fn cached_font(size_px: i32, weight: i32) -> *mut c_void {
     GDI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some((_, h)) = cache.fonts.iter().find(|((s, w), _)| *s == size_px && *w == weight) {
+        if let Some((_, h)) = cache
+            .fonts
+            .iter()
+            .find(|((s, w), _)| *s == size_px && *w == weight)
+        {
             return *h;
         }
         let h = make_font(size_px, weight);
@@ -1057,7 +1075,11 @@ fn cached_pen(width: i32, color: u32) -> *mut c_void {
     let key = colorref(color);
     GDI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some((_, h)) = cache.pens.iter().find(|((pw, pc), _)| *pw == w && *pc == key) {
+        if let Some((_, h)) = cache
+            .pens
+            .iter()
+            .find(|((pw, pc), _)| *pw == w && *pc == key)
+        {
             return *h;
         }
         let h = unsafe { CreatePen(PS_SOLID, w, key) };
@@ -1106,9 +1128,7 @@ pub fn round_rect(
         return;
     }
     unsafe {
-        let br = fill
-            .map(cached_brush)
-            .unwrap_or_else(|| GetStockObject(5)); // NULL_BRUSH
+        let br = fill.map(cached_brush).unwrap_or_else(|| GetStockObject(5)); // NULL_BRUSH
         let pen = match stroke {
             Some((c, t)) => cached_pen(t, c),
             None => GetStockObject(8) as *mut c_void, // NULL_PEN

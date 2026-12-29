@@ -158,14 +158,12 @@ impl KeymapSettings {
     pub fn sanitize(&mut self) {
         let mut singles: Vec<SingleMapping> = Vec::new();
         for item in self.singles.drain(..) {
-            let (Some(from), Some(to)) = (normalize_key(&item.from), normalize_key(&item.to)) else {
+            let (Some(from), Some(to)) = (normalize_key(&item.from), normalize_key(&item.to))
+            else {
                 continue;
             };
             let device = normalize_device(&item.device);
-            if singles
-                .iter()
-                .any(|m| m.from == from && m.device == device)
-            {
+            if singles.iter().any(|m| m.from == from && m.device == device) {
                 continue;
             }
             singles.push(SingleMapping {
@@ -216,13 +214,11 @@ impl KeymapSettings {
             .key_echo_size_px
             .clamp(KEY_ECHO_SIZE_MIN, KEY_ECHO_SIZE_MAX);
         // 透明度按 10% 步进取整并限制在 0%–90%。
-        let t = self
-            .key_echo_transparency
+        let t = self.key_echo_transparency.min(KEY_ECHO_TRANSPARENCY_MAX);
+        self.key_echo_transparency = ((t + KEY_ECHO_TRANSPARENCY_STEP / 2)
+            / KEY_ECHO_TRANSPARENCY_STEP
+            * KEY_ECHO_TRANSPARENCY_STEP)
             .min(KEY_ECHO_TRANSPARENCY_MAX);
-        self.key_echo_transparency =
-            ((t + KEY_ECHO_TRANSPARENCY_STEP / 2) / KEY_ECHO_TRANSPARENCY_STEP
-                * KEY_ECHO_TRANSPARENCY_STEP)
-                .min(KEY_ECHO_TRANSPARENCY_MAX);
     }
 }
 
@@ -232,11 +228,13 @@ fn same_set(a: &[String], b: &[String]) -> bool {
 
 /// 校验并构造一条单键映射（供设置页添加时给出明确错误提示）。
 pub fn build_single(from: &str, to: &str) -> Result<SingleMapping, String> {
-    let from_parts = parse_combo(from).ok_or_else(|| "源按键无效，请填写按键名称如 a / f1 / capslock".to_string())?;
+    let from_parts = parse_combo(from)
+        .ok_or_else(|| "源按键无效，请填写按键名称如 a / f1 / capslock".to_string())?;
     if from_parts.len() > 1 {
         return Err("单键映射只能填写一个按键，多个按键的组合请使用「多键映射」".into());
     }
-    let to_parts = parse_combo(to).ok_or_else(|| "目标按键无效，请填写按键名称如 b / esc / space".to_string())?;
+    let to_parts = parse_combo(to)
+        .ok_or_else(|| "目标按键无效，请填写按键名称如 b / esc / space".to_string())?;
     if to_parts.len() > 1 {
         return Err("单键映射的目标只能是一个按键，请使用「多键映射」".into());
     }
@@ -255,8 +253,8 @@ pub fn build_combo(from: &str, to: &str) -> Result<ComboMapping, String> {
     if from_parts.len() == 1 {
         return Err("源组合键仅包含一个按键，请改用「单键映射」卡片".into());
     }
-    let to_parts = parse_combo(to)
-        .ok_or_else(|| "目标组合键无效，请用 + 连接按键，如 ctrl+c".to_string())?;
+    let to_parts =
+        parse_combo(to).ok_or_else(|| "目标组合键无效，请用 + 连接按键，如 ctrl+c".to_string())?;
     Ok(ComboMapping {
         from: from_parts,
         to: to_parts,
@@ -449,7 +447,10 @@ mod tests {
         assert_eq!(normalize_key("A").as_deref(), Some("a"));
         assert_eq!(normalize_key("ESC").as_deref(), Some("esc"));
         assert_eq!(normalize_key("CapsLock").as_deref(), Some("capslock"));
-        assert_eq!(parse_combo("Ctrl + Shift + K").unwrap(), vec!["ctrl", "shift", "k"]);
+        assert_eq!(
+            parse_combo("Ctrl + Shift + K").unwrap(),
+            vec!["ctrl", "shift", "k"]
+        );
         assert_eq!(parse_combo("alt+`").unwrap(), vec!["alt", "`"]);
         assert!(parse_combo("notakey").is_none());
     }

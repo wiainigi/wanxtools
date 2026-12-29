@@ -3,16 +3,16 @@
 //! - `TodoPopupView`：右键管理菜单（新建、显示选框、删除、退出）；
 //! - `TodoEditorView`：点击小胶囊打开的对象编辑窗口（标题 + 待办列表 / 记事文件）。
 
+use crate::TodoCommand;
 use crate::interaction::WindowDragKind;
 use crate::settings::{DockSide, TodoSettings};
 use crate::store::{TodoData, TodoEntry, TodoItem, TodoKind};
-use crate::TodoCommand;
 use gpui::prelude::*;
 use gpui::{
     Bounds, ClickEvent, Context, Corners, CursorStyle, DispatchPhase, Div, Entity, Focusable, Font,
-    FontStyle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, ScrollHandle, SharedString, Subscription, TextRun, Window, canvas, div,
-    fill, point, px, rgb, size, svg,
+    FontStyle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Render, ScrollHandle, SharedString, Subscription, TextRun, Window, canvas, div, fill,
+    point, px, rgb, size, svg,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -115,8 +115,8 @@ fn list_scrollbar_geometry(
     let scrolled = (-f32::from(scroll.offset().y)).clamp(0.0, max_scroll);
     let track_h = (viewport_h - LIST_SCROLLBAR_PAD * 2.0).max(1.0);
     let content_h = viewport_h + max_scroll;
-    let thumb_h = (track_h * viewport_h / content_h)
-        .clamp(LIST_SCROLLBAR_MIN_THUMB.min(track_h), track_h);
+    let thumb_h =
+        (track_h * viewport_h / content_h).clamp(LIST_SCROLLBAR_MIN_THUMB.min(track_h), track_h);
     let travel = (track_h - thumb_h).max(0.0);
     let ratio = (scrolled / max_scroll).clamp(0.0, 1.0);
     Some((
@@ -260,10 +260,7 @@ impl TodoShared {
 
     /// 指定对象的小胶囊宽度（尚未实测时回退到最小宽度）。
     pub fn item_width(&self, id: u64) -> f32 {
-        self.item_w
-            .get(&id)
-            .copied()
-            .unwrap_or(ITEM_H + PAD_OUTER)
+        self.item_w.get(&id).copied().unwrap_or(ITEM_H + PAD_OUTER)
     }
 
     pub fn set_item_width(&mut self, id: u64, w: f32) {
@@ -315,7 +312,11 @@ impl TodoShared {
         for it in &self.data.items {
             bytes += (it.title.capacity() + it.content.capacity()) as u64;
             bytes += it.entries.capacity() as u64 * t_entry;
-            bytes += it.entries.iter().map(|e| e.text.capacity() as u64).sum::<u64>();
+            bytes += it
+                .entries
+                .iter()
+                .map(|e| e.text.capacity() as u64)
+                .sum::<u64>();
         }
         bytes += self.editors.len() as u64
             * (std::mem::size_of::<EditorWindow>() as u64 + std::mem::size_of::<u64>() as u64 + 16);
@@ -363,7 +364,11 @@ impl TodoShared {
     /// 折叠时自下而上依次渐隐。
     /// 指定子胶囊悬停展开进度（0=折叠，1=完全展开关闭按钮）。
     pub fn item_expand_t(&self, id: u64) -> f32 {
-        self.item_expand.get(&id).copied().unwrap_or(0.0).clamp(0.0, 1.0)
+        self.item_expand
+            .get(&id)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
     }
 
     /// 设置子胶囊悬停展开目标并启动动画。
@@ -484,7 +489,8 @@ impl TodoShared {
     fn step_item_expand(&mut self) -> bool {
         let visible: Vec<u64> = self.data.visible_items().map(|it| it.id).collect();
         let show = self.shows_items();
-        self.item_expand.retain(|id, _| show && visible.contains(id));
+        self.item_expand
+            .retain(|id, _| show && visible.contains(id));
         self.item_expand_target
             .retain(|id, _| show && visible.contains(id));
         let mut still = false;
@@ -494,7 +500,8 @@ impl TodoShared {
             let diff = target - cur;
             if diff.abs() > 0.012 {
                 let next = cur + diff * EXPAND_EASE;
-                self.item_expand.insert(id, (next * 1000.0).round() / 1000.0);
+                self.item_expand
+                    .insert(id, (next * 1000.0).round() / 1000.0);
                 still = true;
             } else if cur != target {
                 if target == 0.0 {
@@ -705,10 +712,9 @@ fn text_width(window: Option<&Window>, text: &str, size: f32, weight: FontWeight
             underline: None,
             strikethrough: None,
         };
-        let layout =
-            window
-                .text_system()
-                .layout_line(line.to_string(), px(size), &[run], None);
+        let layout = window
+            .text_system()
+            .layout_line(line.to_string(), px(size), &[run], None);
         return layout.width.as_f32();
     }
     estimate_text_width(line, size)
@@ -782,10 +788,7 @@ impl PixelLayout {
 
     /// 第 `index` 个小胶囊槽位顶部的物理像素 y。
     fn item_slot_top(&self, shared: &TodoShared, index: usize) -> i32 {
-        self.main_top(shared)
-            + self.main_h
-            + self.gap
-            + index as i32 * (self.item_h + self.gap)
+        self.main_top(shared) + self.main_h + self.gap + index as i32 * (self.item_h + self.gap)
     }
 
     fn to_logical(&self, px: i32) -> f32 {
@@ -968,11 +971,7 @@ fn items_overlay_regions(shared: &TodoShared) -> Vec<(i32, i32, i32, i32)> {
         } else {
             full_px
         };
-        let (x0, x1) = if side_left {
-            (0, hit_w)
-        } else {
-            (-hit_w, 0)
-        };
+        let (x0, x1) = if side_left { (0, hit_w) } else { (-hit_w, 0) };
         rects.push((x0, rel_y_px, x1, rel_y_px + h_px));
     }
     // 相对覆盖层窗口右缘的负坐标需换算为以左缘为原点（窗口宽度 = 最宽项总宽）。
@@ -1028,11 +1027,23 @@ fn display_title(item: &TodoItem) -> String {
     }
 }
 
-fn kind_color(kind: TodoKind, p: Palette) -> u32 {
-    match kind {
-        TodoKind::Todo => p.accent,
-        TodoKind::Note => p.green,
-    }
+/// 子胶囊状态配色（描边 / 背景 / 前景）：悬停或正在编辑（对应编辑窗口已打开）时
+/// 统一使用当前主题强调色，空闲时使用主题自适应前景与面板色。
+fn capsule_colors(
+    capsule_hovered: bool,
+    close_hovered: bool,
+    active: bool,
+    p: Palette,
+) -> (u32, u32, u32) {
+    let lit = capsule_hovered || active;
+    let border = if lit || close_hovered {
+        p.accent
+    } else {
+        p.border_hi
+    };
+    let bg = if lit { p.accent_dim } else { p.panel };
+    let fg = if lit { p.accent } else { capsule_fg(p) };
+    (border, bg, fg)
 }
 
 /// 胶囊左右内边距：外侧（贴屏幕边）小、内侧（圆角侧）略大。
@@ -1463,31 +1474,14 @@ impl Render for TodoItemsView {
         let (pl, pr) = capsule_padding(side_left);
         let mut root = div().id("todo-items-overlay").relative().size_full();
         for v in visuals {
-            let border_color = if v.capsule_hovered || v.close_hovered {
-                p.accent
-            } else {
-                p.border_hi
-            };
-            let capsule_bg = if v.capsule_hovered {
+            let (border_color, capsule_bg, capsule_text) =
+                capsule_colors(v.capsule_hovered, v.close_hovered, v.active, p);
+            let icon_color = capsule_text;
+            let close_bg = if v.close_hovered {
                 p.accent_dim
             } else {
                 p.panel
             };
-            let capsule_text = if v.capsule_hovered {
-                p.accent
-            } else if v.active {
-                kind_color(v.kind, p)
-            } else {
-                fg
-            };
-            let icon_color = if v.capsule_hovered {
-                p.accent
-            } else if v.active {
-                kind_color(v.kind, p)
-            } else {
-                fg
-            };
-            let close_bg = if v.close_hovered { p.accent_dim } else { p.panel };
             let close_text = if v.close_hovered { p.accent } else { fg };
             let expand = v.expand_t.clamp(0.0, 1.0);
             let reveal_w = (expand * CLOSE_BTN_W).max(0.0);
@@ -1569,9 +1563,7 @@ impl Render for TodoItemsView {
                 .top(px(v.rel_y))
                 .h(px(ITEM_H))
                 .when(!side_left, |d| {
-                    d.right_0()
-                        .rounded_l(px(ITEM_RADIUS))
-                        .border_l_1()
+                    d.right_0().rounded_l(px(ITEM_RADIUS)).border_l_1()
                 })
                 .when(side_left, |d| {
                     d.left_0().rounded_r(px(ITEM_RADIUS)).border_r_1()
@@ -1734,7 +1726,8 @@ impl TodoPopupView {
         if self.hwnd == 0 {
             return;
         }
-        let Some(rect) = win32::window_client_rect_logical(self.hwnd as *mut core::ffi::c_void) else {
+        let Some(rect) = win32::window_client_rect_logical(self.hwnd as *mut core::ffi::c_void)
+        else {
             return;
         };
         crate::begin_window_drag(WindowDragKind::PopupMove, win32::cursor_logical(), rect);
@@ -1858,7 +1851,7 @@ impl TodoPopupView {
     ) -> impl IntoElement {
         let id = item.id;
         let visible = item.visible;
-        let glyph_color = kind_color(item.kind, p);
+        let glyph_color = p.accent;
         let title = item.title.clone();
         let pending = self.pending_delete == Some(id);
 
@@ -1924,11 +1917,9 @@ impl TodoPopupView {
                 .text_color(rgb(0xffffff))
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(p.red)))
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.confirm_delete(id, window, cx)
-                    }),
-                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.confirm_delete(id, window, cx)
+                }))
                 .child("删除");
             let cancel = div()
                 .id(SharedString::from(format!("todo-menu-del-cancel-{}", id)))
@@ -1943,9 +1934,7 @@ impl TodoPopupView {
                 .text_color(rgb(p.muted))
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(p.panel_3)).text_color(rgb(p.text)))
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _w, cx| this.cancel_delete(cx)),
-                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| this.cancel_delete(cx)))
                 .child("取消");
             div()
                 .flex_none()
@@ -2027,7 +2016,10 @@ impl Render for TodoPopupView {
                     })
                     .collect::<Vec<_>>(),
             ),
-            Err(_) => (Palette::from_theme(wanx_core::ThemeMode::Dark, "60a5fa"), Vec::new()),
+            Err(_) => (
+                Palette::from_theme(wanx_core::ThemeMode::Dark, "60a5fa"),
+                Vec::new(),
+            ),
         };
 
         // 标题栏：左侧图标 + 标题（按住拖动菜单窗口），右侧两个新建图标按钮。
@@ -2070,7 +2062,13 @@ impl Render for TodoPopupView {
                     .items_center()
                     .gap(px(3.))
                     .child(self.new_item_button("todo-new-todo", "新建待办", TodoKind::Todo, p, cx))
-                    .child(self.new_item_button("todo-new-note", "新建记事", TodoKind::Note, p, cx)),
+                    .child(self.new_item_button(
+                        "todo-new-note",
+                        "新建记事",
+                        TodoKind::Note,
+                        p,
+                        cx,
+                    )),
             );
 
         let mut body = div()
@@ -2198,7 +2196,12 @@ fn editor_target_rect(
         let h = (rh as f32).clamp(EDITOR_MIN_H, max_h);
         let max_x = (wx + ww - w - EDGE_MARGIN).max(min_x);
         let max_y = (wy + wh - h - EDGE_MARGIN).max(min_y);
-        return ((rx as f32).clamp(min_x, max_x), (ry as f32).clamp(min_y, max_y), w, h);
+        return (
+            (rx as f32).clamp(min_x, max_x),
+            (ry as f32).clamp(min_y, max_y),
+            w,
+            h,
+        );
     }
     let w = EDITOR_W.min((ww - EDGE_MARGIN * 2.0 - main_w - POPUP_GAP).max(EDITOR_MIN_W));
     let h = EDITOR_H.min(max_h);
@@ -2220,7 +2223,12 @@ pub fn editor_target_rect_for(shared: &TodoShared, item_id: u64) -> Option<(f32,
     let side_left = shared.settings.dock_side == DockSide::Left;
     let main_w = shared.main_width();
     let cascade = shared.open_editor_count() as f32 * 26.0;
-    Some(editor_target_rect(item.editor_rect, side_left, main_w, cascade))
+    Some(editor_target_rect(
+        item.editor_rect,
+        side_left,
+        main_w,
+        cascade,
+    ))
 }
 
 pub struct TodoEditorView {
@@ -2621,7 +2629,13 @@ impl TodoEditorView {
         cx.notify();
     }
 
-    fn remove_entry(&mut self, item_id: u64, entry_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_entry(
+        &mut self,
+        item_id: u64,
+        entry_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         {
             let Ok(mut guard) = self.shared.lock() else {
                 return;
@@ -2655,7 +2669,9 @@ impl TodoEditorView {
             return;
         }
         let changed = if let Ok(mut guard) = self.shared.lock() {
-            let changed = guard.data.reorder_entry(self.item_id, dragged_id, target_id);
+            let changed = guard
+                .data
+                .reorder_entry(self.item_id, dragged_id, target_id);
             if changed {
                 guard.data.save();
             }
@@ -2727,10 +2743,7 @@ impl TodoEditorView {
                 },
                 move |drag, _pos, _window, cx| {
                     let text: SharedString = drag.text.clone().into();
-                    cx.new(|_| EntryDragPreview {
-                        text,
-                        palette: p,
-                    })
+                    cx.new(|_| EntryDragPreview { text, palette: p })
                 },
             )
             .child("⋮⋮");
@@ -2784,23 +2797,19 @@ impl TodoEditorView {
             .py(px(1.))
             .rounded(px(5.))
             .hover(move |s| s.bg(rgb(p.panel_2)))
-            .on_drop(cx.listener(
-                move |this, drag: &EntryDrag, window, cx| {
-                    this.reorder_entry(drag.id, entry_id, window, cx);
-                },
-            ))
-            .on_key_down(cx.listener(
-                move |this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key.eq_ignore_ascii_case("enter")
-                        && !event.keystroke.modifiers.control
-                        && !event.keystroke.modifiers.alt
-                        && !event.keystroke.modifiers.platform
-                    {
-                        this.on_entry_enter(entry_id, window, cx);
-                        cx.stop_propagation();
-                    }
-                },
-            ))
+            .on_drop(cx.listener(move |this, drag: &EntryDrag, window, cx| {
+                this.reorder_entry(drag.id, entry_id, window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key.eq_ignore_ascii_case("enter")
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.platform
+                {
+                    this.on_entry_enter(entry_id, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(grip)
             .child(check)
             .child(
@@ -2886,7 +2895,10 @@ impl TodoEditorView {
                         if show_track {
                             let track_w = px(LIST_SCROLLBAR_THUMB_W);
                             let track = Bounds::new(
-                                point(center_x - track_w * 0.5, b.origin.y + px(LIST_SCROLLBAR_PAD)),
+                                point(
+                                    center_x - track_w * 0.5,
+                                    b.origin.y + px(LIST_SCROLLBAR_PAD),
+                                ),
                                 size(
                                     track_w,
                                     px(f32::from(b.size.height) - LIST_SCROLLBAR_PAD * 2.0),
@@ -2935,7 +2947,8 @@ impl TodoEditorView {
                 0.0
             };
             let offset = self.scroll.offset();
-            self.scroll.set_offset(point(offset.x, px(-(ratio * max_scroll))));
+            self.scroll
+                .set_offset(point(offset.x, px(-(ratio * max_scroll))));
         }
         let start_scroll = (-f32::from(self.scroll.offset().y)).clamp(0.0, max_scroll);
         self.scrollbar_drag = Some(ListScrollDrag {
@@ -2958,8 +2971,7 @@ impl TodoEditorView {
         }
         let dy = f32::from(ev.position.y) - drag.start_y;
         let scrolled = if drag.travel > 0.0 {
-            (drag.start_scroll + dy / drag.travel * drag.max_scroll)
-                .clamp(0.0, drag.max_scroll)
+            (drag.start_scroll + dy / drag.travel * drag.max_scroll).clamp(0.0, drag.max_scroll)
         } else {
             drag.start_scroll
         };
@@ -3023,9 +3035,9 @@ impl Render for TodoEditorView {
                     false,
                     p,
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.add_entry(window, cx)
-                })),
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.add_entry(window, cx)),
+                ),
             );
         }
         right_icons = right_icons
@@ -3033,7 +3045,11 @@ impl Render for TodoEditorView {
                 self.icon_button(
                     SharedString::from("todo-editor-pin"),
                     "✦",
-                    if self.pinned { "取消置顶" } else { "置顶（不随失焦关闭）" },
+                    if self.pinned {
+                        "取消置顶"
+                    } else {
+                        "置顶（不随失焦关闭）"
+                    },
                     self.pinned,
                     p,
                 )
@@ -3067,7 +3083,7 @@ impl Render for TodoEditorView {
                     .flex_none()
                     .w(px(ICON_SIZE))
                     .h(px(ICON_SIZE))
-                    .text_color(rgb(kind_color(kind, p))),
+                    .text_color(rgb(p.accent)),
             )
             .child(
                 // 标题输入框占满标题栏中段；按下同样冒泡到标题栏以支持整栏拖动窗口
@@ -3092,13 +3108,7 @@ impl Render for TodoEditorView {
                     .flex()
                     .flex_col()
                     .when_some(self.note_input.clone(), |d, input| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .w_full()
-                                .child(input),
-                        )
+                        d.child(div().flex_1().min_h(px(0.)).w_full().child(input))
                     })
             }
             TodoKind::Todo => {
@@ -3255,12 +3265,8 @@ mod tests {
     #[test]
     fn main_capsule_content_fits_exact_width() {
         // 描边 1 + 内侧 8 + 箭头 8 + 间距 1 + 文字区 39 + 外侧 3 = 60，恰好等于主胶囊宽度。
-        let content = BORDER_W
-            + MAIN_PAD_INNER
-            + MAIN_ARROW
-            + MAIN_ARROW_GAP
-            + MAIN_TEXT_W
-            + MAIN_PAD_OUTER;
+        let content =
+            BORDER_W + MAIN_PAD_INNER + MAIN_ARROW + MAIN_ARROW_GAP + MAIN_TEXT_W + MAIN_PAD_OUTER;
         assert_eq!(content, MAIN_W);
         assert_eq!(MAIN_H, ITEM_H, "主胶囊高度与子胶囊统一");
         assert!(
@@ -3272,7 +3278,11 @@ mod tests {
     #[test]
     fn item_slots_keep_uniform_height_and_gap() {
         let l = layout();
-        let s = shared(vec![item(1, true), item(2, true), item(3, true)], true, Some(500.0));
+        let s = shared(
+            vec![item(1, true), item(2, true), item(3, true)],
+            true,
+            Some(500.0),
+        );
         let step = l.item_h + l.gap;
         assert_eq!(step, 57);
         let base = l.main_top(&s) + l.main_h + l.gap;
@@ -3312,7 +3322,10 @@ mod tests {
         assert_eq!(l.main_top(&bottom_collapsed), max_top);
         let default_expanded = shared(vec![item(1, true)], true, None);
         let default_collapsed = shared(vec![item(1, true)], false, None);
-        assert_eq!(l.main_top(&default_expanded), l.main_top(&default_collapsed));
+        assert_eq!(
+            l.main_top(&default_expanded),
+            l.main_top(&default_collapsed)
+        );
     }
 
     #[test]
@@ -3339,6 +3352,29 @@ mod tests {
         assert_eq!(capsule_fg(light), CAPSULE_FG_LIGHT);
         assert_eq!(CAPSULE_FG_DARK, 0x8A929E);
         assert_eq!(CAPSULE_FG_LIGHT, 0x151821);
+    }
+
+    /// 子胶囊激活（编辑窗口打开）时与悬停一样使用主题强调色，空闲时使用主题自适应前景色。
+    #[test]
+    fn active_capsule_and_editor_accent_follow_theme() {
+        let dark = Palette::from_theme(wanx_core::ThemeMode::Dark, "#F59E0B");
+        let light = Palette::from_theme(wanx_core::ThemeMode::Light, "#2563EB");
+        // 空闲：描边 border_hi、底色 panel、前景自适应暗/亮。
+        let idle_dark = capsule_colors(false, false, false, dark);
+        assert_eq!(idle_dark, (dark.border_hi, dark.panel, CAPSULE_FG_DARK));
+        let idle_light = capsule_colors(false, false, false, light);
+        assert_eq!(idle_light, (light.border_hi, light.panel, CAPSULE_FG_LIGHT));
+        // 激活（打开编辑窗口）：胶囊描边/底色/前景均跟随当前主题强调色。
+        for p in [dark, light] {
+            let active = capsule_colors(false, false, true, p);
+            assert_eq!(active, (p.accent, p.accent_dim, p.accent));
+            // 仅悬停关闭区时描边仍为强调色，本体色不随之点亮（与既有行为一致）。
+            let close_only = capsule_colors(false, true, false, p);
+            assert_eq!(close_only, (p.accent, p.panel, capsule_fg(p)));
+        }
+        // 暗 / 亮主题与强调色变化时激活色随之变化。
+        assert_eq!(dark.accent, 0xF59E0B);
+        assert_eq!(light.accent, 0x2563EB);
     }
 
     #[test]
@@ -3538,7 +3574,10 @@ mod tests {
             }
         }
         assert_eq!(finished, vec![1]);
-        assert!(t0.elapsed() < Duration::from_millis(400), "折叠动画约 200ms 完成");
+        assert!(
+            t0.elapsed() < Duration::from_millis(400),
+            "折叠动画约 200ms 完成"
+        );
         assert!(t0.elapsed() >= Duration::from_millis(180), "不应瞬间消失");
         assert!(s.editors.contains_key(&2), "另一个编辑窗口保持打开");
     }
@@ -3568,7 +3607,10 @@ mod tests {
         }
         let anim = s.editors.get(&1).unwrap().anim;
         assert!((anim - 1.0).abs() < 0.001, "展开完成：{anim}");
-        assert!(t0.elapsed() < Duration::from_millis(350), "展开动画约 200ms 完成");
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "展开动画约 200ms 完成"
+        );
     }
 
     #[test]

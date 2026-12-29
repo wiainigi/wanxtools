@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-pub use download::{DownloadStatus, Lang, installed_for, model_dir_for, start_download_lang, status_for};
+pub use download::{
+    DownloadStatus, Lang, installed_for, model_dir_for, start_download_lang, status_for,
+};
 
 use ort::Model;
 use spm::{SourceTokenizer, TargetDecoder};
@@ -142,34 +144,41 @@ fn ensure_model_reaper() {
     }
     let spawned = std::thread::Builder::new()
         .name("wanx-translate-reaper".into())
-        .spawn(|| loop {
-            std::thread::sleep(MODEL_REAPER_INTERVAL);
-            let idle_ms = crate::gdi::now_ms()
-                .saturating_sub(MODEL_LAST_USED_MS.load(Ordering::Acquire));
-            if idle_ms < MODEL_IDLE_RELEASE.as_millis() as u64 {
-                continue;
+        .spawn(|| {
+            loop {
+                std::thread::sleep(MODEL_REAPER_INTERVAL);
+                let idle_ms =
+                    crate::gdi::now_ms().saturating_sub(MODEL_LAST_USED_MS.load(Ordering::Acquire));
+                if idle_ms < MODEL_IDLE_RELEASE.as_millis() as u64 {
+                    continue;
+                }
+                let mut guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
+                // 取锁期间可能刚完成一次翻译，二次确认后再卸载。
+                let idle_ms =
+                    crate::gdi::now_ms().saturating_sub(MODEL_LAST_USED_MS.load(Ordering::Acquire));
+                if idle_ms < MODEL_IDLE_RELEASE.as_millis() as u64 {
+                    continue;
+                }
+                if guard.take().is_some() {
+                    crate::engine_log("translate model released after idle".to_string());
+                }
+                // 仍在持有引擎锁时复位标记，防止新加载线程漏建回收线程。
+                MODEL_REAPER_RUNNING.store(false, Ordering::Release);
+                drop(guard);
+                return;
             }
-            let mut guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
-            // 取锁期间可能刚完成一次翻译，二次确认后再卸载。
-            let idle_ms = crate::gdi::now_ms()
-                .saturating_sub(MODEL_LAST_USED_MS.load(Ordering::Acquire));
-            if idle_ms < MODEL_IDLE_RELEASE.as_millis() as u64 {
-                continue;
-            }
-            if guard.take().is_some() {
-                crate::engine_log("translate model released after idle".to_string());
-            }
-            // 仍在持有引擎锁时复位标记，防止新加载线程漏建回收线程。
-            MODEL_REAPER_RUNNING.store(false, Ordering::Release);
-            drop(guard);
-            return;
         });
     if spawned.is_err() {
         MODEL_REAPER_RUNNING.store(false, Ordering::Release);
     }
 }
 
+/// 单次送入模型的源语言 token 上限（含 EOS）：超过后按句 / 逗号切块分别翻译，
+/// 避免长文本被模型截断或译文质量明显下降。
+const MAX_MODEL_TOKENS: usize = 100;
+
 struct Translator {
+    lang: Lang,
     model: Model,
     src: SourceTokenizer,
     tgt: TargetDecoder,
@@ -199,7 +208,20 @@ impl Translator {
             "translate {lang:?} model loaded (onnxruntime {})",
             model.ort_version()
         ));
-        Ok(Self { model, src, tgt })
+        Ok(Self {
+            lang,
+            model,
+            src,
+            tgt,
+        })
+    }
+
+    fn translate_ids(&mut self, ids: &[i64]) -> Result<String, String> {
+        if ids.len() <= 1 {
+            return Ok(String::new());
+        }
+        let out_ids = self.model.translate_ids(ids, self.tgt.pad_id())?;
+        Ok(self.tgt.decode(&out_ids))
     }
 
     fn translate_line(&mut self, text: &str) -> Result<String, String> {
@@ -207,9 +229,169 @@ impl Translator {
         if ids.len() <= 1 {
             return Ok(String::new());
         }
-        let out_ids = self.model.translate_ids(&ids)?;
-        Ok(self.tgt.decode(&out_ids))
+        if ids.len() <= MAX_MODEL_TOKENS {
+            return self.translate_ids(&ids);
+        }
+        // 长句 / 长段：按句读切分并合并为若干不超过上限的块，逐块翻译后再拼接。
+        let chunks = self.split_chunks(text);
+        let mut parts = Vec::new();
+        for chunk in chunks {
+            let ids = self.src.encode(&chunk);
+            if ids.len() <= 1 {
+                continue;
+            }
+            let translated = self.translate_ids(&ids)?;
+            if !translated.trim().is_empty() {
+                parts.push(translated);
+            }
+        }
+        let sep = match self.lang {
+            // 中译英：译文为英文，句块之间补空格。
+            Lang::ZhEn => " ",
+            // 英译中：译文为中文，直接拼接。
+            Lang::EnZh => "",
+        };
+        Ok(parts.join(sep))
     }
+
+    /// 把过长文本切分成每块编码后不超过 `MAX_MODEL_TOKENS` 的片段。
+    fn split_chunks(&self, text: &str) -> Vec<String> {
+        let units = split_sentence_units(text);
+        // 单句仍超长时按逗号 / 顿号细分，再不行按字符硬切。
+        let mut pieces: Vec<String> = Vec::new();
+        for unit in units {
+            let ids = self.src.encode(&unit);
+            if ids.len() <= MAX_MODEL_TOKENS {
+                pieces.push(unit);
+                continue;
+            }
+            for sub in split_clause_units(&unit) {
+                let ids = self.src.encode(&sub);
+                if ids.len() <= MAX_MODEL_TOKENS {
+                    pieces.push(sub);
+                } else {
+                    pieces.extend(self.hard_split(&sub));
+                }
+            }
+        }
+        // 贪心合并相邻片段，使每块尽量接近上限，减少切块数量。
+        let mut chunks: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for piece in pieces {
+            let mut candidate = cur.clone();
+            if !candidate.is_empty()
+                && !candidate.ends_with(char::is_whitespace)
+                && !piece.starts_with(char::is_whitespace)
+            {
+                // 中文直接拼接；英文之间补空格（编码时也会按空白分词，这里补空格避免粘连）。
+                if piece
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && candidate
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                {
+                    candidate.push(' ');
+                }
+            }
+            candidate.push_str(&piece);
+            if self.src.encode(&candidate).len() <= MAX_MODEL_TOKENS {
+                cur = candidate;
+            } else {
+                if !cur.trim().is_empty() {
+                    chunks.push(std::mem::take(&mut cur));
+                }
+                cur = piece;
+            }
+        }
+        if !cur.trim().is_empty() {
+            chunks.push(cur);
+        }
+        if chunks.is_empty() {
+            chunks.push(text.to_string());
+        }
+        chunks
+    }
+
+    /// 按字符硬切超长无标点文本，直到每块不超过 token 上限。
+    fn hard_split(&self, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            // 二分找到不超过上限的最长前缀。
+            let mut lo = 1usize;
+            let mut hi = chars.len() - i;
+            let mut best = 1usize;
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let cand: String = chars[i..i + mid].iter().collect();
+                if self.src.encode(&cand).len() <= MAX_MODEL_TOKENS {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            out.push(chars[i..i + best].iter().collect());
+            i += best;
+        }
+        out
+    }
+}
+
+/// 按句末标点切句（保留标点）；英文句点仅在后面是空白 / 结尾时视作句末，避免切开小数与缩写。
+fn split_sentence_units(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        cur.push(c);
+        let end = match c {
+            '。' | '！' | '？' | '；' | '\n' => true,
+            '.' | '!' | '?' | ';' => chars.peek().map_or(true, |n| n.is_whitespace()),
+            _ => false,
+        };
+        if end {
+            if !cur.trim().is_empty() {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() && !text.trim().is_empty() {
+        out.push(text.to_string());
+    }
+    out
+}
+
+/// 按逗号 / 顿号 / 冒号等停顿标点切分（保留标点），用于细分超长单句。
+fn split_clause_units(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        cur.push(c);
+        if matches!(c, '，' | ',' | '、' | '：' | ':' | '）' | ')' | '」' | '”') {
+            if !cur.trim().is_empty() {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() && !text.trim().is_empty() {
+        out.push(text.to_string());
+    }
+    out
 }
 
 /// 翻译一组文本行（en→zh；每行独立送入模型，保持与 OCR 行一一对应）。
@@ -297,6 +479,41 @@ mod tests {
         }
         assert_eq!(out[0], "你好,你今天怎么样?");
         assert_eq!(out[1], "设置");
+    }
+
+    #[test]
+    #[ignore]
+    fn real_translation_zh_en_smoke() {
+        let lines = vec![
+            "你好".to_string(),
+            "今天天气非常好，我们一起去公园散步吧。".to_string(),
+            "人工智能正在改变我们的生活方式，越来越多的人开始使用智能助手来完成日常工作和学习任务。".to_string(),
+        ];
+        let out = super::translate_lines_lang(&lines, super::Lang::ZhEn).unwrap();
+        for (a, b) in lines.iter().zip(out.iter()) {
+            println!("{a} => {b}");
+        }
+        assert_eq!(out[0].to_ascii_lowercase(), "hello");
+        assert!(
+            out[2]
+                .to_ascii_lowercase()
+                .contains("artificial intelligence")
+        );
+    }
+
+    #[test]
+    fn splits_long_text_into_model_sized_chunks() {
+        let zh = "人工智能正在改变我们的生活方式，越来越多的人开始使用智能助手。".repeat(12);
+        let units = super::split_sentence_units(&zh);
+        assert!(units.len() >= 12, "按句号切分");
+        assert!(units.iter().all(|u| u.ends_with('。')));
+        let en = "Hello world. This is a test, with commas, and more words.";
+        let units = super::split_sentence_units(en);
+        assert_eq!(units.len(), 2, "英文句点后接空格才断句");
+        assert_eq!(
+            units[1].trim(),
+            "This is a test, with commas, and more words."
+        );
     }
 
     #[test]

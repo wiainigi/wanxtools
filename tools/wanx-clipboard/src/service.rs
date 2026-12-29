@@ -1,7 +1,7 @@
 //! 剪贴板服务：剪贴板监听、数据采集、自实现面板窗口（GDI）与 Win+V 拦截。
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use crate::settings::ClipboardSettings;
@@ -25,10 +25,10 @@ static OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
+    use crate::DEFAULT_GROUP_ID;
     use crate::store::{
         self, ClipGroup, ClipItem, ClipKind, data_root, image_full_path, load_items, push_capture,
     };
-    use crate::DEFAULT_GROUP_ID;
     use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
@@ -63,8 +63,8 @@ mod platform {
     };
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::Ime::{
-        CANDIDATEFORM, CFS_EXCLUDE, CFS_RECT, COMPOSITIONFORM, ImmGetContext,
-        ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+        CANDIDATEFORM, CFS_EXCLUDE, CFS_RECT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext,
+        ImmSetCandidateWindow, ImmSetCompositionWindow,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, ReleaseCapture,
@@ -76,19 +76,18 @@ mod platform {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-        GetMessageW, GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO, HC_ACTION,
-        HWND_TOPMOST,
-        IDC_ARROW, IDC_SIZENWSE, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW, MSG,
-        PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA,
+        GUITHREADINFO, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
+        GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION,
+        HWND_TOPMOST, IDC_ARROW, IDC_SIZENWSE, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW,
+        MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA,
         SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW,
         ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
         WH_KEYBOARD_LL, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ERASEBKGND,
         WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
-        WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+        WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -263,13 +262,19 @@ mod platform {
         Delete,
         /// 删除选择模式中选中的所有条目。
         DeleteMany(Vec<String>),
-        AddTo { group_id: String, name: String },
+        AddTo {
+            group_id: String,
+            name: String,
+        },
         Export,
     }
 
     #[derive(Clone)]
     enum ClipMenuEntry {
-        Item { label: String, action: ClipMenuAction },
+        Item {
+            label: String,
+            action: ClipMenuAction,
+        },
         Separator,
     }
 
@@ -396,7 +401,10 @@ mod platform {
         bytes += st.view.capacity() as u64 * std::mem::size_of::<usize>() as u64;
         bytes += st.query.capacity() as u64;
         bytes += st.selection.capacity() as u64 * std::mem::size_of::<String>() as u64
-            + st.selection.iter().map(|s| s.capacity() as u64).sum::<u64>();
+            + st.selection
+                .iter()
+                .map(|s| s.capacity() as u64)
+                .sum::<u64>();
         bytes += st.notice.as_ref().map_or(0, |s| s.capacity() as u64);
         if let Some(m) = &st.context_menu {
             bytes += std::mem::size_of::<ClipContextMenu>() as u64 + m.item_id.capacity() as u64;
@@ -640,7 +648,11 @@ mod platform {
                 let body = item.text.trim();
                 if body.is_empty() {
                     out.push_str(&item.display_text());
-                } else if body.starts_with("视频") || body.starts_with("目录") || body.starts_with("文件") || item.kind == ClipKind::Text {
+                } else if body.starts_with("视频")
+                    || body.starts_with("目录")
+                    || body.starts_with("文件")
+                    || item.kind == ClipKind::Text
+                {
                     out.push_str(body);
                 } else {
                     out.push_str(&item.display_text());
@@ -661,11 +673,7 @@ mod platform {
                         let title = if item.pinned && !item.name.trim().is_empty() {
                             item.name.trim().to_string()
                         } else {
-                            item.display_text()
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .to_string()
+                            item.display_text().lines().next().unwrap_or("").to_string()
                         };
                         let title: String = title.chars().take(48).collect();
                         out.push_str("\n· ");
@@ -784,7 +792,12 @@ mod platform {
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         let (work_left, work_top, work_right, work_bottom) =
             if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut mi) } != 0 {
-                (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+                (
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                )
             } else {
                 (0, 0, panel_right.max(1920), panel_bottom.max(1080))
             };
@@ -844,15 +857,7 @@ mod platform {
                     let w = rc.right - rc.left;
                     let h = rc.bottom - rc.top;
                     fill_round_rect(hdc, 0, 0, w, h, RADIUS, COL_BORDER);
-                    fill_round_rect(
-                        hdc,
-                        1,
-                        1,
-                        w - 2,
-                        h - 2,
-                        (RADIUS - 1).max(1),
-                        COL_PANEL_2,
-                    );
+                    fill_round_rect(hdc, 1, 1, w - 2, h - 2, (RADIUS - 1).max(1), COL_PANEL_2);
                     let face = wide("Microsoft YaHei UI");
                     let font = make_font(-14, 400, &face);
                     let text = TIP_DATA.with(|c| c.borrow().text.clone());
@@ -911,15 +916,7 @@ mod platform {
     }
 
     /// 圆角填充（默认 8px 圆角，用于面板内部所有元素）。
-    fn fill_round_rect(
-        hdc: *mut c_void,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        radius: i32,
-        color: u32,
-    ) {
+    fn fill_round_rect(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
         unsafe {
             let rgn = CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, radius * 2, radius * 2);
             if rgn.is_null() {
@@ -1104,15 +1101,7 @@ mod platform {
                 );
 
                 // 搜索框
-                fill_round_rect(
-                    hdc,
-                    12,
-                    SEARCH_Y,
-                    w - 24,
-                    SEARCH_H,
-                    RADIUS,
-                    COL_PANEL_2,
-                );
+                fill_round_rect(hdc, 12, SEARCH_Y, w - 24, SEARCH_H, RADIUS, COL_PANEL_2);
                 if st.query.is_empty() {
                     let mut rc = RECT {
                         left: 24,
@@ -1217,15 +1206,7 @@ mod platform {
                             );
                         }
                         if vi < 9 {
-                            fill_round_rect(
-                                hdc,
-                                20,
-                                y + 4,
-                                16,
-                                14,
-                                RADIUS,
-                                COL_ACCENT_DIM,
-                            );
+                            fill_round_rect(hdc, 20, y + 4, 16, 14, RADIUS, COL_ACCENT_DIM);
                             let mut n_rc = RECT {
                                 left: 20,
                                 top: y + 4,
@@ -1287,7 +1268,11 @@ mod platform {
                             hdc,
                             &text,
                             &mut t_rc,
-                            if selected || checked { COL_TEXT } else { COL_TEXT_DIM },
+                            if selected || checked {
+                                COL_TEXT
+                            } else {
+                                COL_TEXT_DIM
+                            },
                             font_list,
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
@@ -1313,8 +1298,7 @@ mod platform {
                         let track_y = LIST_TOP;
                         let track_h = rows as i32 * ROW_H - 8;
                         fill_round_rect(hdc, track_x, track_y, 4, track_h, 2, COL_PANEL_2);
-                        let thumb_h =
-                            (track_h as usize * rows / st.view.len()).max(24) as i32;
+                        let thumb_h = (track_h as usize * rows / st.view.len()).max(24) as i32;
                         let max_scroll = st.view.len() - rows;
                         let thumb_y = track_y
                             + (track_h - thumb_h) * st.scroll as i32 / max_scroll.max(1) as i32;
@@ -1405,7 +1389,10 @@ mod platform {
                                     &mut rc,
                                     color,
                                     font_small,
-                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
+                                    DT_LEFT
+                                        | DT_VCENTER
+                                        | DT_SINGLELINE
+                                        | DT_NOPREFIX
                                         | DT_END_ELLIPSIS,
                                 );
                             }
@@ -1454,7 +1441,8 @@ mod platform {
     fn is_video_ext(ext: &str) -> bool {
         matches!(
             ext,
-            "mp4" | "avi"
+            "mp4"
+                | "avi"
                 | "mkv"
                 | "mov"
                 | "wmv"
@@ -1798,12 +1786,7 @@ mod platform {
             let cls = String::from_utf16_lossy(&buf[..n as usize]);
             matches!(
                 cls.as_str(),
-                "Edit"
-                    | "RichEdit"
-                    | "RichEdit20A"
-                    | "RichEdit20W"
-                    | "RichEdit50W"
-                    | "Scintilla"
+                "Edit" | "RichEdit" | "RichEdit20A" | "RichEdit20W" | "RichEdit50W" | "Scintilla"
             )
         }
     }
@@ -1911,23 +1894,28 @@ mod platform {
             let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            let (left, top, right, bottom) = if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mi) != 0
-            {
-                (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
-            } else {
-                let mut wa: RECT = std::mem::zeroed();
-                let ok = SystemParametersInfoW(
-                    SPI_GETWORKAREA,
-                    0,
-                    &mut wa as *mut RECT as *mut c_void,
-                    0,
-                );
-                if ok != 0 {
-                    (wa.left, wa.top, wa.right, wa.bottom)
+            let (left, top, right, bottom) =
+                if !monitor.is_null() && GetMonitorInfoW(monitor, &mut mi) != 0 {
+                    (
+                        mi.rcWork.left,
+                        mi.rcWork.top,
+                        mi.rcWork.right,
+                        mi.rcWork.bottom,
+                    )
                 } else {
-                    (0, 0, 1920, 1080)
-                }
-            };
+                    let mut wa: RECT = std::mem::zeroed();
+                    let ok = SystemParametersInfoW(
+                        SPI_GETWORKAREA,
+                        0,
+                        &mut wa as *mut RECT as *mut c_void,
+                        0,
+                    );
+                    if ok != 0 {
+                        (wa.left, wa.top, wa.right, wa.bottom)
+                    } else {
+                        (0, 0, 1920, 1080)
+                    }
+                };
             let margin = 8;
             let gap = 10;
             // 从输入位置上方弹出时额外多留一段距离（给输入法候选窗 / 多行输入框留出空间），
@@ -2111,8 +2099,21 @@ mod platform {
                 && prev_tid != cur
                 && prev_tid != fg_tid
                 && AttachThreadInput(cur, prev_tid, 1) != 0;
+            // 目标窗口若有子焦点控件（如翻译面板的输入框），恢复焦点时应直接交还给该子控件，
+            // 否则仅聚焦顶层窗口会导致注入的 Ctrl+V 落到父窗口而被吞掉。
+            let mut focus_target = prev;
+            if prev_tid != 0 {
+                let mut gti: GUITHREADINFO = std::mem::zeroed();
+                gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+                if GetGUIThreadInfo(prev_tid, &mut gti) != 0 && !gti.hwndFocus.is_null() {
+                    let focus_tid = GetWindowThreadProcessId(gti.hwndFocus, ptr::null_mut());
+                    if focus_tid == prev_tid {
+                        focus_target = gti.hwndFocus;
+                    }
+                }
+            }
             SetForegroundWindow(prev);
-            SetFocus(prev);
+            SetFocus(focus_target);
             if a_prev {
                 AttachThreadInput(cur, prev_tid, 0);
             }
@@ -2140,10 +2141,7 @@ mod platform {
         let (item, root, prev, text_input) = STATE.with(|c| {
             let st = c.borrow();
             (
-                st.view
-                    .get(pos)
-                    .and_then(|&i| st.items.get(i))
-                    .cloned(),
+                st.view.get(pos).and_then(|&i| st.items.get(i)).cloned(),
                 st.root.clone(),
                 st.prev_fg,
                 st.prev_text_input,
@@ -2619,13 +2617,7 @@ mod platform {
                 .collect();
             let in_selection =
                 !st.selection.is_empty() && st.selection.iter().any(|id| id == &item.id);
-            Some((
-                pos,
-                item,
-                others,
-                in_selection,
-                st.selection.clone(),
-            ))
+            Some((pos, item, others, in_selection, st.selection.clone()))
         });
         let Some((pos, item, others, in_selection, selection_ids)) = info else {
             STATE.with(|c| c.borrow_mut().context_menu = None);
@@ -2704,12 +2696,10 @@ mod platform {
         let root = STATE.with(|c| c.borrow().root.clone());
         let mut notice: Option<String> = None;
         match action {
-            ClipMenuAction::Delete => {
-                match store::remove_item(&root, DEFAULT_GROUP_ID, item_id) {
-                    Ok(()) => notice = Some("已删除该条记录".into()),
-                    Err(e) => notice = Some(format!("删除失败：{e}")),
-                }
-            }
+            ClipMenuAction::Delete => match store::remove_item(&root, DEFAULT_GROUP_ID, item_id) {
+                Ok(()) => notice = Some("已删除该条记录".into()),
+                Err(e) => notice = Some(format!("删除失败：{e}")),
+            },
             ClipMenuAction::DeleteMany(ids) => {
                 match store::remove_items(&root, DEFAULT_GROUP_ID, &ids) {
                     Ok(n) if n > 1 => notice = Some(format!("已删除选中的 {n} 条记录")),
@@ -2717,24 +2707,19 @@ mod platform {
                     Err(e) => notice = Some(format!("删除失败：{e}")),
                 }
             }
-            ClipMenuAction::AddTo {
-                group_id,
-                name,
-            } => match store::add_item_copy(&root, DEFAULT_GROUP_ID, item_id, &group_id) {
-                Ok(_) => notice = Some(format!("已添加到分组「{name}」")),
-                Err(e) => notice = Some(format!("添加失败：{e}")),
-            },
+            ClipMenuAction::AddTo { group_id, name } => {
+                match store::add_item_copy(&root, DEFAULT_GROUP_ID, item_id, &group_id) {
+                    Ok(_) => notice = Some(format!("已添加到分组「{name}」")),
+                    Err(e) => notice = Some(format!("添加失败：{e}")),
+                }
+            }
             ClipMenuAction::Export => {
                 STATE.with(|c| c.borrow_mut().modal_open = true);
                 let dir = pick_directory(hwnd, "选择导出目录");
                 STATE.with(|c| c.borrow_mut().modal_open = false);
                 if let Some(dir) = dir {
-                    match store::export_item_txt(
-                        &root,
-                        DEFAULT_GROUP_ID,
-                        item_id,
-                        Path::new(&dir),
-                    ) {
+                    match store::export_item_txt(&root, DEFAULT_GROUP_ID, item_id, Path::new(&dir))
+                    {
                         Ok(p) => notice = Some(format!("已导出：{}", p.display())),
                         Err(e) => notice = Some(format!("导出失败：{e}")),
                     }
@@ -2771,10 +2756,7 @@ mod platform {
                     if inactive {
                         let should_hide = STATE.with(|c| {
                             let st = c.borrow();
-                            st.visible
-                                && !st.modal_open
-                                && st.drag.is_none()
-                                && st.resize.is_none()
+                            st.visible && !st.modal_open && st.drag.is_none() && st.resize.is_none()
                         });
                         if should_hide {
                             hide_panel(hwnd);
@@ -2857,10 +2839,11 @@ mod platform {
                     let menu_click = STATE.with(|c| {
                         let mut st = c.borrow_mut();
                         if let Some(menu) = st.context_menu.clone() {
-                            let action = menu_hit(&menu, x, y).and_then(|ix| match &menu.entries[ix] {
-                                ClipMenuEntry::Item { action, .. } => Some(action.clone()),
-                                ClipMenuEntry::Separator => None,
-                            });
+                            let action =
+                                menu_hit(&menu, x, y).and_then(|ix| match &menu.entries[ix] {
+                                    ClipMenuEntry::Item { action, .. } => Some(action.clone()),
+                                    ClipMenuEntry::Separator => None,
+                                });
                             st.context_menu = None;
                             Some((action, menu.item_id.clone()))
                         } else {
@@ -3256,7 +3239,9 @@ mod platform {
                 let hmod = GetModuleHandleW(ptr::null());
                 let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard), hmod, 0);
                 if hook.is_null() {
-                    eprintln!("[WanxTools] 剪贴板工具：Win+V 键盘钩子安装失败，替换 Win+V 功能不可用");
+                    eprintln!(
+                        "[WanxTools] 剪贴板工具：Win+V 键盘钩子安装失败，替换 Win+V 功能不可用"
+                    );
                     let _ = tx.send(0);
                     return;
                 }

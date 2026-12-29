@@ -404,10 +404,13 @@ impl LauncherView {
             .extend(history_items(&self.settings).into_iter().map(Arc::new));
         // 即时计算与命令执行：仅在搜索 / 命令相关页签生效。
         let trimmed = query.trim();
-        if !trimmed.is_empty()
-            && matches!(self.active_tab.as_str(), "search" | "all" | "commands")
+        if !trimmed.is_empty() && matches!(self.active_tab.as_str(), "search" | "all" | "commands")
         {
-            if let Some(rest) = trimmed.strip_prefix('>').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(rest) = trimmed
+                .strip_prefix('>')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let item = Arc::new(LauncherItem {
                     id: "dyn-command".into(),
                     title: rest.to_string(),
@@ -1683,9 +1686,9 @@ fn star_icon(filled: bool, p: Palette) -> impl IntoElement {
 fn item_icon(item: &LauncherItem) -> Option<String> {
     match &item.action {
         LauncherAction::Open(target) => icon_for_render(target),
-        LauncherAction::Builtin(_) | LauncherAction::CopyText(_) | LauncherAction::RunCommand(_) => {
-            None
-        }
+        LauncherAction::Builtin(_)
+        | LauncherAction::CopyText(_)
+        | LauncherAction::RunCommand(_) => None,
     }
 }
 
