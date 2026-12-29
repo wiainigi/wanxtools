@@ -229,10 +229,11 @@ pub enum HostEvent {
     SyncStats {
         settings: StatsSettings,
     },
-    /// 截图工具配置变化：更新已挂载服务的开关、颜色模式、录制默认值与主题色。
+    /// 截图工具配置变化：更新已挂载服务的开关、颜色模式、录制默认值、主题色与深浅主题。
     SyncShot {
         settings: ShotSettings,
         accent: Option<u32>,
+        dark: Option<bool>,
     },
     /// 截图覆盖层内切换颜色模式（Shift）后请求主程序写盘。
     PersistShot {
@@ -700,6 +701,7 @@ pub fn mount_shot(
     windows: &HostWindows,
     settings: ShotSettings,
     accent: u32,
+    dark: bool,
     tx: mpsc::Sender<HostEvent>,
 ) {
     let Ok(mut guard) = windows.shot_service.lock() else {
@@ -711,7 +713,7 @@ pub fn mount_shot(
     let persist: wanx_shot::PersistHook = Box::new(move |next| {
         let _ = tx.send(HostEvent::PersistShot { settings: next });
     });
-    match ShotService::start(settings, accent, persist) {
+    match ShotService::start(settings, accent, dark, persist) {
         Ok(service) => *guard = Some(service),
         Err(e) => eprintln!("[WanxTools] 截图工具启动失败：{e}"),
     }
@@ -726,11 +728,16 @@ pub fn unmount_shot(windows: &HostWindows) {
     }
 }
 
-/// 截图工具配置变化：同步到已挂载服务（含主题强调色）。
-pub fn sync_shot(windows: &HostWindows, settings: ShotSettings, accent: Option<u32>) {
+/// 截图工具配置变化：同步到已挂载服务（含主题强调色与深浅主题）。
+pub fn sync_shot(
+    windows: &HostWindows,
+    settings: ShotSettings,
+    accent: Option<u32>,
+    dark: Option<bool>,
+) {
     if let Ok(guard) = windows.shot_service.lock() {
         if let Some(service) = guard.as_ref() {
-            service.update(settings, accent);
+            service.update(settings, accent, dark);
         }
     }
 }
@@ -776,6 +783,24 @@ pub fn trigger_shot_last_pin(windows: &HostWindows) {
     if let Ok(guard) = windows.shot_service.lock() {
         if let Some(service) = guard.as_ref() {
             service.trigger_last_pin();
+        }
+    }
+}
+
+/// 全局快捷键切换屏幕标注；未挂载时忽略。
+pub fn trigger_shot_annotation(windows: &HostWindows) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.trigger_annotation();
+        }
+    }
+}
+
+/// 全局快捷键呼出翻译工具面板；未挂载时忽略。
+pub fn trigger_shot_translate_panel(windows: &HostWindows) {
+    if let Ok(guard) = windows.shot_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.trigger_translate_panel();
         }
     }
 }

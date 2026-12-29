@@ -188,6 +188,12 @@ fn main() {
         } else if tool_id == wanx_shot::LAST_PIN_TOOL_ID {
             wanx_shot::trigger_fast_last_pin();
             true
+        } else if tool_id == wanx_shot::ANNOTATION_TOOL_ID {
+            wanx_shot::trigger_fast_annotation();
+            true
+        } else if tool_id == wanx_shot::TRANSLATE_PANEL_TOOL_ID {
+            wanx_shot::trigger_fast_translate_panel();
+            true
         } else {
             false
         }
@@ -360,7 +366,13 @@ fn main() {
             let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
             let shot_settings =
                 wanx_shot::ShotSettings::from_value(&config.tool(wanx_shot::TOOL_ID).settings);
-            host::mount_shot(&windows, shot_settings, palette.accent, tx.clone());
+            host::mount_shot(
+                &windows,
+                shot_settings,
+                palette.accent,
+                palette.bg < 0x800000,
+                tx.clone(),
+            );
         }
 
         // ── 登记窗口句柄并应用初始显隐 ──
@@ -498,6 +510,10 @@ fn main() {
                                     host::trigger_shot_file_pin(&win_loop);
                                 } else if tool_id == wanx_shot::LAST_PIN_TOOL_ID {
                                     host::trigger_shot_last_pin(&win_loop);
+                                } else if tool_id == wanx_shot::ANNOTATION_TOOL_ID {
+                                    host::trigger_shot_annotation(&win_loop);
+                                } else if tool_id == wanx_shot::TRANSLATE_PANEL_TOOL_ID {
+                                    host::trigger_shot_translate_panel(&win_loop);
                                 } else if tool_id == wanx_clipboard::TOOL_ID {
                                     host::toggle_clipboard(&win_loop);
                                 }
@@ -590,8 +606,12 @@ fn main() {
                             HostEvent::SyncStats { settings } => {
                                 host::sync_stats(&win_loop, settings);
                             }
-                            HostEvent::SyncShot { settings, accent } => {
-                                host::sync_shot(&win_loop, settings, accent);
+                            HostEvent::SyncShot {
+                                settings,
+                                accent,
+                                dark,
+                            } => {
+                                host::sync_shot(&win_loop, settings, accent, dark);
                             }
                             HostEvent::PersistShot { settings } => {
                                 host::persist_shot(&win_loop, cx, settings);

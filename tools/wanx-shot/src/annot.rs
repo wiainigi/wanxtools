@@ -16,6 +16,7 @@ const TEXT_LINE_FACTOR: f32 = 1.35;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Pointer,
+    Brush,
     Rect,
     Ellipse,
     Line,
@@ -36,14 +37,15 @@ impl Tool {
         }
     }
 
-    /// 是否需要在绘制设置栏中显示线条样式选择（文字 / 序号 / 荧光笔不需要）。
+    /// 是否需要在绘制设置栏中显示线条样式选择（文字 / 序号 / 荧光笔 / 画笔不需要）。
     pub fn supports_line_style(self) -> bool {
         matches!(self, Tool::Rect | Tool::Ellipse | Tool::Line | Tool::Arrow)
     }
 
-    /// 拥有独立绘制设置栏的工具键名（除马赛克与橡皮擦外的 7 种绘制工具）。
+    /// 拥有独立绘制设置栏的工具键名（矩形 / 圆形 / 直线 / 荧光笔 / 箭头 / 文字 / 序号 / 画笔）。
     pub fn key(self) -> Option<&'static str> {
         match self {
+            Tool::Brush => Some("brush"),
             Tool::Rect => Some("rect"),
             Tool::Ellipse => Some("ellipse"),
             Tool::Line => Some("line"),
@@ -996,6 +998,7 @@ pub fn compose_into(dib: &mut Dib, base: &ImageBuf, objects: &[Anno]) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    Brush,
     Rect,
     Ellipse,
     Line,
@@ -1007,6 +1010,7 @@ pub enum Icon {
     Eraser,
     LongShot,
     Pin,
+    Whiteboard,
     Gif,
     Video,
     Qr,
@@ -1014,6 +1018,7 @@ pub enum Icon {
     Close,
     Confirm,
     More,
+    Clear,
 }
 
 /// 在 `(cx, cy)` 附近绘制 18×18 的矢量图标（所有图标视觉重心统一对齐画布中心）。
@@ -1023,6 +1028,32 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
     let y0 = cy - 9;
     let rect = |x: i32, y: i32, w: i32, h: i32| Rect::new(x0 + x, y0 + y, w, h);
     match icon {
+        Icon::Brush => {
+            // 斜向画笔（笔杆 + 笔尖）：指向左下的铅笔造型
+            let pts = [
+                POINT {
+                    x: x0 + 12,
+                    y: y0 + 2,
+                },
+                POINT {
+                    x: x0 + 15,
+                    y: y0 + 5,
+                },
+                POINT {
+                    x: x0 + 8,
+                    y: y0 + 12,
+                },
+                POINT {
+                    x: x0 + 3,
+                    y: y0 + 15,
+                },
+                POINT {
+                    x: x0 + 5,
+                    y: y0 + 9,
+                },
+            ];
+            fill_polygon(hdc, &pts, color);
+        }
         Icon::Rect => stroke_rect(hdc, rect(2, 3, 14, 12), lw, color),
         Icon::Ellipse => stroke_ellipse(hdc, rect(2, 3, 14, 12), lw, color),
         Icon::Line => draw_line(hdc, x0 + 3, y0 + 14, x0 + 15, y0 + 4, lw, color),
@@ -1189,6 +1220,24 @@ pub fn draw_icon(hdc: HDC, cx: i32, cy: i32, icon: Icon, color: u32) {
                 ],
                 color,
             );
+        }
+        Icon::Whiteboard => {
+            // 白板：带边框的板面 + 板面内容线 + 底部支架
+            stroke_rect(hdc, rect(1, 2, 16, 11), lw, color);
+            draw_line(hdc, x0 + 4, y0 + 6, x0 + 12, y0 + 6, 2, color);
+            draw_line(hdc, x0 + 4, y0 + 9, x0 + 9, y0 + 9, 2, color);
+            draw_line(hdc, x0 + 9, y0 + 13, x0 + 9, y0 + 15, 2, color);
+            draw_line(hdc, x0 + 5, y0 + 17, x0 + 13, y0 + 17, lw, color);
+        }
+        Icon::Clear => {
+            // 清屏（清空）：垃圾桶造型——桶盖 + 提手 + 桶身 + 内部竖线
+            draw_line(hdc, x0 + 2, y0 + 5, x0 + 16, y0 + 5, lw, color);
+            draw_line(hdc, x0 + 6, y0 + 2, x0 + 12, y0 + 2, lw, color);
+            draw_line(hdc, x0 + 4, y0 + 5, x0 + 5, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 14, y0 + 5, x0 + 13, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 5, y0 + 16, x0 + 13, y0 + 16, lw, color);
+            draw_line(hdc, x0 + 8, y0 + 8, x0 + 8, y0 + 13, 1, color);
+            draw_line(hdc, x0 + 11, y0 + 8, x0 + 11, y0 + 13, 1, color);
         }
         Icon::Gif => {
             // 用加粗几何笔画直接绘制 GIF 三个字母，避免小字号在 18px 画布上糊成一团

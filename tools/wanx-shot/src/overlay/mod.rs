@@ -1,6 +1,8 @@
 //! 截图覆盖层引擎：覆盖层窗口（选区 / 标注 / 工具栏 / 弹窗）、钉图窗口、录制工具栏与录制控制。
 
+mod annotation;
 mod paint;
+mod translate_panel;
 
 use crate::annot::{
     Anno, AnnoKind, Icon, Tool, compose, draw_icon, text_caret_offset, text_size_for_width,
@@ -14,13 +16,14 @@ use crate::record::{GifRecorder, VideoRecorder};
 use crate::settings::{ColorMode, DrawStyle, LineStyle, Quality, SaveFormat, ShotSettings};
 use crate::{
     Shared, WM_APP_FOLDER_DONE, WM_APP_PIN_FILE, WM_APP_PIN_FOLDER_DONE, WM_APP_PIN_LAST,
-    WM_APP_SETTINGS, WM_APP_SHUTDOWN, WM_APP_STOP_REC, WM_APP_TRIGGER,
+    WM_APP_ANNOT_SAVE_DONE, WM_APP_ANNOT_TEXT_COMMIT, WM_APP_SETTINGS, WM_APP_SHUTDOWN,
+    WM_APP_STOP_REC, WM_APP_TRANSLATE_CLOSE, WM_APP_TRANSLATE_DONE, WM_APP_TRIGGER,
 };
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -2599,6 +2602,10 @@ struct Pin {
     text_edit: Option<usize>,
     next_number: u32,
     hover_tb: Option<usize>,
+    /// 贴图工具栏选中绘制工具时显示的二级设置栏（与截图工具栏共享样式配置）。
+    draw_bar: paint::DrawBarLayout,
+    draw_hover: Option<paint::DrawHit>,
+    num_edit: Option<NumEdit>,
     /// 系统 OCR 识别结果（贴图创建后后台自动执行）。
     ocr: Option<crate::ocr::OcrDoc>,
     /// 是否启用 OCR 文字选择（右键菜单可切换；不改动图像显示）。
@@ -3875,19 +3882,37 @@ fn pin_geometry(pin: &Pin) -> PinGeom {
     }
 }
 
+/// 贴图工具栏当前是否展开绘制二级设置栏（由选中的绘制工具决定，窗口尺寸与绘制保持一致）。
+fn pin_toolbar_draw_active(pin: &Pin) -> bool {
+    pin.tool.key().is_some()
+}
+
+/// 贴图工具栏窗口尺寸：仅一级工具栏，或向下扩展二级设置栏并按内容所需宽度加宽。
+fn pin_toolbar_window_size(pin: &Pin) -> (i32, i32) {
+    if pin_toolbar_draw_active(pin) {
+        let w = PIN_TOOLBAR_BAR_W
+            .max(paint::draw_bar_window_width(pin.tool.supports_line_style()));
+        (w, PIN_TOOLBAR_H + paint::DRAW_BAR_EXTRA_H)
+    } else {
+        (PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H)
+    }
+}
+
 /// 贴图工具栏窗口的屏幕位置：优先显示在贴图下方 6px，贴底时翻到贴图上方并夹在显示器范围内。
-fn pin_toolbar_geom(g: &PinGeom) -> Rect {
-    let bar_w = PIN_TOOLBAR_BAR_W;
+fn pin_toolbar_geom(g: &PinGeom, size: (i32, i32)) -> Rect {
+    let (win_w, win_h) = size;
     let monitor = crate::gdi::monitor_rect_at(g.win.x + g.win.w / 2, g.win.y + g.win.h / 2);
-    let max_x = (monitor.right() - bar_w - 6).max(monitor.x + 6);
-    let x = (g.win.x + (g.win.w - bar_w) / 2).clamp(monitor.x + 6, max_x);
+    // 位置始终按一级工具栏尺寸计算：展开二级设置栏时窗口向右/向下扩展，
+    // 不改变工具条本身的位置。
+    let max_x = (monitor.right() - PIN_TOOLBAR_BAR_W - 6).max(monitor.x + 6);
+    let x = (g.win.x + (g.win.w - PIN_TOOLBAR_BAR_W) / 2).clamp(monitor.x + 6, max_x);
     let max_y = (monitor.bottom() - PIN_TOOLBAR_H - 6).max(monitor.y + 6);
     let mut y = g.win.y + g.win.h + 6;
     if y > max_y {
         y = g.win.y - PIN_TOOLBAR_H - 6;
     }
     let y = y.clamp(monitor.y + 6, max_y);
-    Rect::new(x, y, bar_w, PIN_TOOLBAR_H)
+    Rect::new(x, y, win_w, win_h)
 }
 
 /// 仅同步大小/位置（不改变 Z 序，避免缩放/拖动时因重排层级产生闪烁）。
@@ -3918,7 +3943,7 @@ fn pin_toolbar_sync_window(pin: &Pin, g: &PinGeom) {
         }
         return;
     }
-    let tb = pin_toolbar_geom(g);
+    let tb = pin_toolbar_geom(g, pin_toolbar_window_size(pin));
     unsafe {
         SetWindowPos(
             pin.tb_hwnd,
@@ -4049,6 +4074,8 @@ pub(crate) struct Engine {
     pin_menu: Option<PinMenuState>,
     rec: Option<RecState>,
     pending: Option<PendingSave>,
+    translate_panel: Option<translate_panel::TranslatePanel>,
+    annotation: Option<annotation::Annotation>,
     accent: u32,
     shutting_down: bool,
     /// 右键退出进行中：等到右键抬起再关闭，并吞掉本次右键避免传递给下层窗口。
@@ -4079,6 +4106,8 @@ impl Engine {
             pin_menu: None,
             rec: None,
             pending: None,
+            translate_panel: None,
+            annotation: None,
             accent,
             shutting_down: false,
             right_exit: false,
@@ -4107,6 +4136,9 @@ impl Engine {
         }
         // 线程、隐藏消息窗口与基础状态开销。
         let mut bytes: u64 = 1024 * 1024;
+        if let Some(ann) = &self.annotation {
+            bytes += dib_bytes(&ann.canvas) + ann.snapshot.as_ref().map_or(0, |v| v.capacity() as u64 * 4);
+        }
         if let Some(s) = &self.session {
             bytes += image_bytes(&s.shot)
                 + dib_bytes(&s.shot_dib)
@@ -4354,9 +4386,95 @@ impl Engine {
                 invalidate(pin.tb_hwnd);
             }
         }
+        // 已打开的标注工具栏 / 翻译面板跟随主题切换深浅配色。
+        if let Some(ann) = self.annotation.as_mut() {
+            ann.refresh_theme(&self.shared);
+        }
+        if let Some(panel) = self.translate_panel.as_mut() {
+            panel.refresh_theme(&self.shared);
+        }
     }
 
     // ── 消息处理 ──
+
+    // ── 翻译工具面板 / 屏幕标注 ──
+
+    fn toggle_translate_panel(&mut self) {
+        if let Some(hwnd) = self.translate_panel.as_ref().map(|p| p.hwnd) {
+            // 保留状态直到 WM_DESTROY 回调完成（负责保存面板几何），销毁后再清除。
+            unsafe { DestroyWindow(hwnd) };
+            self.translate_panel = None;
+            return;
+        }
+        let eng_ptr = self as *mut Engine as *mut c_void;
+        self.translate_panel = translate_panel::TranslatePanel::create(eng_ptr, &self.shared);
+    }
+
+    fn toggle_annotation(&mut self) {
+        if let Some(hwnd) = self.annotation.as_ref().map(|a| a.hwnd) {
+            // 先保留状态再销毁：WM_DESTROY 需要经由 engine 清理工具栏、保存标注备份并持久化位置，
+            // 提前 take() 会导致工具栏窗口泄漏成无响应孤儿窗口。
+            unsafe { DestroyWindow(hwnd) };
+            self.annotation = None;
+            return;
+        }
+        let eng_ptr = self as *mut Engine as *mut c_void;
+        self.annotation = annotation::Annotation::create(eng_ptr, &self.shared);
+    }
+
+    fn on_translate_panel_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let res = if let Some(panel) = self.translate_panel.as_mut() {
+            if panel.hwnd == hwnd {
+                panel.on_msg(hwnd, msg, wp, lp, &self.shared)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match res {
+            Some(r) => r,
+            None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
+    fn on_annotation_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let res = if let Some(ann) = self.annotation.as_mut() {
+            if ann.hwnd == hwnd {
+                ann.on_overlay_msg(hwnd, msg, wp, lp, &self.shared)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        match res {
+            Some(r) => r,
+            None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
+    fn on_annot_toolbar_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if let Some(ann) = self.annotation.as_mut() {
+            if ann.tb_hwnd == hwnd {
+                if let Some(res) = ann.on_toolbar_msg(hwnd, msg, wp, lp, &self.shared) {
+                    return res;
+                }
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    fn on_annot_tip_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if let Some(ann) = self.annotation.as_mut() {
+            if ann.tip_hwnd == hwnd {
+                if let Some(res) = ann.on_tip_msg(hwnd, msg, wp, lp) {
+                    return res;
+                }
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
 
     fn on_ctrl_msg(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
@@ -4364,7 +4482,34 @@ impl Engine {
                 match wp {
                     1 => self.start_capture(true, false),
                     2 => self.start_capture(false, true),
+                    3 => self.toggle_annotation(),
+                    4 => self.toggle_translate_panel(),
                     _ => self.start_capture(false, false),
+                }
+                0
+            }
+            WM_APP_TRANSLATE_DONE => {
+                let boxed = lp as *mut (u64, Result<Vec<String>, String>);
+                if !boxed.is_null() {
+                    let (seq, res) = unsafe { *Box::from_raw(boxed) };
+                    if let Some(panel) = self.translate_panel.as_mut() {
+                        panel.on_fallback_done(seq, res);
+                    }
+                }
+                0
+            }
+            WM_APP_ANNOT_TEXT_COMMIT => {
+                if let Some(ann) = self.annotation.as_mut() {
+                    ann.commit_text(wp as u32 == 0x0D, &self.shared);
+                }
+                0
+            }
+            WM_APP_ANNOT_SAVE_DONE => 0,
+            WM_APP_TRANSLATE_CLOSE => {
+                let target = self.translate_panel.as_ref().map(|p| p.hwnd);
+                if target == Some(wp as HWND) {
+                    unsafe { DestroyWindow(wp as HWND) };
+                    self.translate_panel = None;
                 }
                 0
             }
@@ -5203,6 +5348,9 @@ impl Engine {
             text_edit: None,
             next_number,
             hover_tb: None,
+            draw_bar: paint::DrawBarLayout::default(),
+            draw_hover: None,
+            num_edit: None,
             ocr: None,
             ocr_visible: !translate || ready,
             ocr_sel: None,
@@ -5878,6 +6026,8 @@ impl Engine {
                     SetCapture(hwnd);
                 }
             }
+            // 画笔仅用于屏幕标注工具栏，贴图工具栏未提供该入口
+            Tool::Brush => {}
             Tool::Pointer => {}
         }
         invalidate(hwnd);
@@ -6081,7 +6231,14 @@ impl Engine {
                     pin.drag_obj = None;
                     pin.ocr_sel = None;
                     pin.ocr_dragging = false;
+                    pin.num_edit = None;
+                    pin.draw_hover = None;
+                    let g = pin_geometry(pin);
+                    pin_toolbar_sync_window(pin, &g);
                     invalidate(hwnd);
+                    if !pin.tb_hwnd.is_null() {
+                        invalidate(pin.tb_hwnd);
+                    }
                 }
             }
             TbAction::Confirm => self.pin_command(hwnd, PinCmd::Copy),
@@ -6602,26 +6759,56 @@ impl Engine {
         }
     }
 
+    /// 贴图工具栏窗口本地布局：主工具栏 + 可选的绘制二级设置栏（显示在主工具栏下方）。
+    fn pin_toolbar_layout(&self, pin: &Pin) -> (Rect, Rect, paint::DrawBarLayout) {
+        let (win_w, win_h) = pin_toolbar_window_size(pin);
+        let win = Rect::new(0, 0, win_w, win_h);
+        // 一级工具栏靠左，二级设置栏与之一并左对齐（窗口向右加宽）。
+        let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+        let dl = match pin.tool.key() {
+            Some(_) => {
+                let tb = ToolbarLayout {
+                    bar,
+                    items: [Rect::default(); 18],
+                    valid: true,
+                };
+                paint::draw_bar_layout_at(win, &tb, true, pin.tool.supports_line_style(), false)
+            }
+            None => paint::DrawBarLayout::default(),
+        };
+        (win, bar, dl)
+    }
+
     /// 绘制独立悬浮的贴图工具栏窗口（本地坐标 0,0 为窗口左上角）。
     fn paint_pin_toolbar(&mut self, hwnd: HWND) {
         let Some(pin) = self.pins.iter().find(|p| p.tb_hwnd == hwnd) else {
             return;
         };
-        let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+        let (win, bar, dl) = self.pin_toolbar_layout(pin);
         let items = pin_toolbar_items(bar);
         let actions = pin_toolbar_actions();
         let accent = pin.accent | 0xFF00_0000;
+        let style = pin
+            .tool
+            .key()
+            .map(|k| self.shared.settings().draw_style(k, accent))
+            .unwrap_or_default();
+        let hover = pin.draw_hover.clone();
+        let num_edit = pin.num_edit.clone();
+        let pin_idx = self.pins.iter().position(|p| p.tb_hwnd == hwnd);
+        let p = self.shared.palette();
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            crate::gdi::fill_rect(hdc, bar, rgb(0xFF00FF));
+            crate::gdi::fill_rect(hdc, win, rgb(0xFF00FF));
             crate::gdi::round_rect(
                 hdc,
-                Rect::new(0, 0, bar.w, bar.h),
+                bar,
                 9,
-                Some(rgb(0x161C28)),
-                Some((rgb(0x2F3C54), 1)),
+                Some(p.panel),
+                Some((p.border, 1)),
             );
+            let on_accent = crate::theme::ShotPalette::on_accent(accent);
             for (i, (act, icon, _)) in actions.iter().enumerate() {
                 let r = items[i];
                 let active =
@@ -6629,45 +6816,191 @@ impl Engine {
                 let hov = pin.hover_tb == Some(i);
                 if active {
                     crate::gdi::round_rect(hdc, r, 7, Some(accent), None);
-                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0x0B0E14));
+                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, on_accent);
                 } else if hov {
-                    crate::gdi::round_rect(hdc, r, 7, Some(rgb(0x2C374D)), None);
-                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xFFFFFF));
+                    crate::gdi::round_rect(hdc, r, 7, Some(p.chip_hover), None);
+                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, p.text);
                 } else {
-                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, rgb(0xD5DBE7));
+                    draw_icon(hdc, r.x + r.w / 2, r.y + r.h / 2, *icon, p.icon);
                 }
             }
+            paint::draw_draw_bar(
+                hdc,
+                &dl,
+                &style,
+                num_edit.as_ref(),
+                hover.as_ref(),
+                accent,
+                &p,
+            );
             EndPaint(hwnd, &ps);
+        }
+        if let Some(idx) = pin_idx {
+            self.pins[idx].draw_bar = dl;
         }
     }
 
     fn pin_toolbar_hover(&mut self, hwnd: HWND, x: i32, y: i32) {
-        let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+        let Some(pin) = self.pins.iter().find(|p| p.tb_hwnd == hwnd) else {
+            return;
+        };
+        let (_, bar, dl) = self.pin_toolbar_layout(pin);
         let items = pin_toolbar_items(bar);
         let hov = items.iter().position(|r| r.contains(x, y));
+        let dh = paint::draw_hit(&dl, x, y);
         let Some(pin) = self.pins.iter_mut().find(|p| p.tb_hwnd == hwnd) else {
             return;
         };
-        if pin.hover_tb != hov {
+        if pin.hover_tb != hov || pin.draw_hover != dh {
             pin.hover_tb = hov;
+            pin.draw_hover = dh;
             invalidate(hwnd);
         }
     }
 
     fn pin_toolbar_click_at(&mut self, hwnd: HWND, x: i32, y: i32) {
-        let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+        let Some(pin) = self.pins.iter().find(|p| p.tb_hwnd == hwnd) else {
+            return;
+        };
+        let (_, bar, dl) = self.pin_toolbar_layout(pin);
         let items = pin_toolbar_items(bar);
         let actions = pin_toolbar_actions();
-        let Some(pin_hwnd) = self
+        let pin_hwnd = pin.hwnd;
+        if let Some(hit) = paint::draw_hit(&dl, x, y) {
+            self.pin_handle_draw_hit(hwnd, pin_hwnd, hit);
+            return;
+        }
+        if let Some(i) = items.iter().position(|r| r.contains(x, y)) {
+            self.pin_toolbar_click(pin_hwnd, actions[i].0);
+        }
+    }
+
+    /// 贴图工具栏绘制设置栏点击（与截图工具栏共享样式配置，无需另建配置）。
+    fn pin_handle_draw_hit(&mut self, tb_hwnd: HWND, pin_hwnd: HWND, hit: paint::DrawHit) {
+        use paint::DrawHit as H;
+        let Some(key) = self
             .pins
             .iter()
-            .find(|p| p.tb_hwnd == hwnd)
-            .map(|p| p.hwnd)
+            .find(|p| p.hwnd == pin_hwnd)
+            .and_then(|p| p.tool.key())
         else {
             return;
         };
-        if let Some(i) = items.iter().position(|r| r.contains(x, y)) {
-            self.pin_toolbar_click(pin_hwnd, actions[i].0);
+        let mut settings = self.shared.settings();
+        let accent = self.accent;
+        let mut style = settings.draw_style(key, accent);
+        match hit {
+            H::WidthDec => style.width = (style.width - 1.0).clamp(1.0, 60.0),
+            H::WidthInc => style.width = (style.width + 1.0).clamp(1.0, 60.0),
+            H::OpacityDec => style.opacity = style.opacity.saturating_sub(5),
+            H::OpacityInc => style.opacity = (style.opacity + 5).min(100),
+            H::Style(s) => style.style = s,
+            H::Color(c) => style.color = c,
+            H::WidthInput => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.num_edit = Some(NumEdit {
+                        field: NumField::Width,
+                        text: format!("{}", style.width.round().max(1.0) as i32),
+                        fresh: true,
+                    });
+                }
+                unsafe {
+                    SetFocus(tb_hwnd);
+                }
+                invalidate(tb_hwnd);
+                return;
+            }
+            H::OpacityInput => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+                    pin.num_edit = Some(NumEdit {
+                        field: NumField::Opacity,
+                        text: format!("{}", style.opacity.min(100)),
+                        fresh: true,
+                    });
+                }
+                unsafe {
+                    SetFocus(tb_hwnd);
+                }
+                invalidate(tb_hwnd);
+                return;
+            }
+            H::Custom => {
+                let initial = style.color;
+                if let Some(color) = crate::gdi::choose_color(tb_hwnd, initial) {
+                    style.color = color;
+                } else {
+                    return;
+                }
+            }
+        }
+        settings.set_draw_style(key, style, accent);
+        self.shared.update_settings(settings.clone());
+        if let Some(s) = self.session.as_mut() {
+            s.settings = settings;
+        }
+        invalidate(tb_hwnd);
+    }
+
+    /// 提交贴图二级设置栏中的手动数值输入。
+    fn pin_commit_num_edit(&mut self, tb_hwnd: HWND, pin_hwnd: HWND) {
+        let Some((key, edit)) = self
+            .pins
+            .iter()
+            .find(|p| p.hwnd == pin_hwnd)
+            .and_then(|p| p.tool.key().map(|k| (k, p.num_edit.clone())))
+        else {
+            return;
+        };
+        let Some(edit) = edit else {
+            return;
+        };
+        if let Ok(v) = edit.text.parse::<f32>() {
+            let mut settings = self.shared.settings();
+            let mut style = settings.draw_style(key, self.accent);
+            match edit.field {
+                NumField::Width => style.width = v.clamp(1.0, 60.0),
+                NumField::Opacity => style.opacity = v.clamp(0.0, 100.0) as u32,
+            }
+            settings.set_draw_style(key, style, self.accent);
+            self.shared.update_settings(settings.clone());
+            if let Some(s) = self.session.as_mut() {
+                s.settings = settings;
+            }
+        }
+        if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
+            pin.num_edit = None;
+        }
+        invalidate(tb_hwnd);
+    }
+
+    fn pin_toolbar_on_char(&mut self, hwnd: HWND, code: u32) {
+        let Some(pin) = self.pins.iter_mut().find(|p| p.tb_hwnd == hwnd) else {
+            return;
+        };
+        if let Some(edit) = pin.num_edit.as_mut() {
+            match code {
+                8 => {
+                    edit.text.pop();
+                }
+                27 => {
+                    pin.num_edit = None;
+                }
+                c if c < 32 => {}
+                c => {
+                    if let Some(ch) = char::from_u32(c) {
+                        if ch.is_ascii_digit() || ch == '.' {
+                            if edit.fresh {
+                                edit.text.clear();
+                                edit.fresh = false;
+                            }
+                            if edit.text.len() < 4 {
+                                edit.text.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+            invalidate(hwnd);
         }
     }
 
@@ -6686,6 +7019,30 @@ impl Engine {
             }
             WM_LBUTTONDOWN => {
                 self.pin_toolbar_click_at(hwnd, lxor(lp), lyor(lp));
+                0
+            }
+            WM_KEYDOWN => {
+                let vk = wp as u32;
+                if vk == 0x1B || vk == 0x0D {
+                    let owner = self
+                        .pins
+                        .iter()
+                        .find(|p| p.tb_hwnd == hwnd)
+                        .map(|p| p.hwnd);
+                    if let Some(pin_hwnd) = owner {
+                        if vk == 0x0D {
+                            self.pin_commit_num_edit(hwnd, pin_hwnd);
+                        } else if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd)
+                        {
+                            pin.num_edit = None;
+                            invalidate(hwnd);
+                        }
+                    }
+                }
+                0
+            }
+            WM_CHAR => {
+                self.pin_toolbar_on_char(hwnd, wp as u32);
                 0
             }
             WM_RBUTTONUP => {
@@ -7600,6 +7957,20 @@ impl Engine {
             self.overlay = ptr::null_mut();
         }
         self.session = None;
+        if let Some(panel) = self.translate_panel.take() {
+            unsafe { DestroyWindow(panel.hwnd) };
+        }
+        if let Some(ann) = self.annotation.take() {
+            unsafe {
+                if !ann.tb_hwnd.is_null() {
+                    DestroyWindow(ann.tb_hwnd);
+                }
+                if !ann.tip_hwnd.is_null() {
+                    DestroyWindow(ann.tip_hwnd);
+                }
+                DestroyWindow(ann.hwnd);
+            }
+        }
         let mut pins: Vec<Pin> = self.pins.drain(..).collect();
         for p in pins.iter_mut() {
             p.history.clear();
@@ -7620,6 +7991,13 @@ fn rect_stop() -> Rect {
 
 fn rect_cancel() -> Rect {
     Rect::new(236, 9, 56, 28)
+}
+
+/// 引擎控制器窗口句柄（供翻译面板 / 标注后台线程回传结果）。
+static CTRL_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub(crate) fn engine_ctrl_hwnd() -> HWND {
+    CTRL_HWND.load(Ordering::Acquire) as HWND
 }
 
 fn lxor(lp: LPARAM) -> i32 {
@@ -7981,6 +8359,26 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
             register_class(PIN_CLASS, pin_proc, CS_DBLCLKS);
             register_class(PINTOOL_CLASS, pintool_proc, 0);
             register_class(PINMENU_CLASS, pinmenu_proc, 0);
+            register_class(
+                translate_panel::TRANSLATE_PANEL_CLASS,
+                translate_panel::translate_panel_proc,
+                0,
+            );
+            register_class(
+                annotation::ANNOT_CLASS,
+                annotation::annotation_overlay_proc,
+                0,
+            );
+            register_class(
+                annotation::ANNOT_TOOLBAR_CLASS,
+                annotation::annotation_toolbar_proc,
+                0,
+            );
+            register_class(
+                annotation::ANNOT_TIP_CLASS,
+                annotation::annotation_tip_proc,
+                0,
+            );
             let class = wide(CTRL_CLASS);
             let title = wide("WanxTools Shot Engine");
             let ctrl = unsafe {
@@ -8010,6 +8408,7 @@ pub(crate) fn spawn_engine(shared: Arc<Shared>) -> Result<std::thread::JoinHandl
             shared
                 .ctrl_hwnd
                 .store(ctrl as isize, std::sync::atomic::Ordering::Release);
+            CTRL_HWND.store(ctrl as isize, Ordering::Release);
             crate::set_fast_ctrl(ctrl as isize);
             shared
                 .mem_bytes
@@ -8629,6 +9028,9 @@ mod tests {
             text_edit: None,
             next_number: 1,
             hover_tb: None,
+            draw_bar: paint::DrawBarLayout::default(),
+            draw_hover: None,
+            num_edit: None,
             ocr: Some(doc),
             ocr_visible: true,
             ocr_sel: sel,
@@ -8701,5 +9103,61 @@ mod tests {
         assert_eq!(out.get(10, 40), magenta, "outside selection untouched");
         assert_eq!(out.get(90, 40), magenta, "outside image clip untouched");
         assert_eq!(out.get(50, 70), magenta, "below word untouched");
+    }
+
+    /// 贴图工具栏：选中绘制工具后窗口按二级设置栏内容加宽并向下扩展，
+    /// 设置栏显示在主工具栏下方且包含全部颜色设置项；贴底时整体翻到贴图上方。
+    #[test]
+    fn pin_toolbar_expands_below_primary_for_draw_bar() {
+        let g = PinGeom {
+            win: Rect::new(300, 200, 360, 220),
+            img_x: 0,
+            img_y: 0,
+            disp_w: 360,
+            disp_h: 220,
+            bw: 0,
+        };
+        let primary = pin_toolbar_geom(&g, (PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H));
+        assert_eq!(primary.w, PIN_TOOLBAR_BAR_W);
+        assert_eq!(primary.h, PIN_TOOLBAR_H);
+        assert_eq!(primary.y, g.win.bottom() + 6, "一级工具栏位于贴图下方");
+
+        // 有线型样式的工具（矩形）与无线型样式的工具（文字）分别按所需宽度加宽
+        for (show_styles, expect_w) in [(true, 676), (false, 510)] {
+            let w = PIN_TOOLBAR_BAR_W.max(paint::draw_bar_window_width(show_styles));
+            assert_eq!(w, expect_w);
+            let tb = pin_toolbar_geom(&g, (w, PIN_TOOLBAR_H + paint::DRAW_BAR_EXTRA_H));
+            assert_eq!(tb.w, expect_w);
+            assert_eq!(tb.h, 50 + paint::DRAW_BAR_EXTRA_H);
+            assert_eq!(tb.y, g.win.bottom() + 6);
+
+            let win = Rect::new(0, 0, tb.w, tb.h);
+            assert_eq!((tb.x, tb.y), (primary.x, primary.y), "展开设置栏不改变工具条位置");
+            let bar = Rect::new(0, 0, PIN_TOOLBAR_BAR_W, PIN_TOOLBAR_H);
+            let tl = ToolbarLayout {
+                bar,
+                items: [Rect::default(); 18],
+                valid: true,
+            };
+            let dl = paint::draw_bar_layout_at(win, &tl, true, show_styles, false);
+            assert!(dl.valid);
+            assert!(
+                dl.bar.y >= bar.bottom(),
+                "二级设置栏在主工具栏下方，不遮挡一级工具栏"
+            );
+            assert_eq!(dl.bar.x, bar.x, "二级设置栏与一级工具栏左对齐");
+            assert!(dl.bar.bottom() <= win.bottom(), "二级设置栏在窗口内");
+            for (color, r) in dl.colors.iter() {
+                assert!(
+                    r.x >= dl.bar.x && r.right() <= dl.bar.right(),
+                    "颜色项 {color:#x} 完整显示在设置栏内"
+                );
+                assert_eq!(
+                    paint::draw_hit(&dl, r.x + 2, r.y + 2),
+                    Some(paint::DrawHit::Color(*color))
+                );
+            }
+            assert!(dl.custom.right() <= dl.bar.right(), "自定义颜色按钮完整显示");
+        }
     }
 }

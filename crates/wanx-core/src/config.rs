@@ -254,6 +254,26 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         cache_dir: "wanx-shot",
         hidden: true,
     },
+    ToolMeta {
+        id: "screen_annotation",
+        name: "屏幕标注",
+        group: "工具设置",
+        description: "在屏幕上直接绘制（内容穿透），支持矩形、圆形、直线、荧光笔、箭头、马赛克、文字、序号、局部橡皮擦与白板",
+        default_shortcut: Some("alt-q"),
+        default_enabled: true,
+        cache_dir: "wanx-shot",
+        hidden: true,
+    },
+    ToolMeta {
+        id: "translate_tool",
+        name: "翻译工具",
+        group: "工具设置",
+        description: "内置汉英双向轻量词典：汉译英显示音标并支持英文朗读，英译汉显示拼音；未收录时回退本地离线翻译模型",
+        default_shortcut: Some("alt-a"),
+        default_enabled: true,
+        cache_dir: "wanx-translate",
+        hidden: false,
+    },
 ];
 
 pub fn tool_meta(id: &str) -> Option<&'static ToolMeta> {
@@ -872,5 +892,19 @@ mod tests {
             custom.tool("screenshot_translate").shortcut.as_deref(),
             Some("alt-t")
         );
+    }
+
+    #[test]
+    fn new_tools_receive_default_shortcuts_on_normalize() {
+        let mut cfg: Config = serde_json::from_str(r#"{"tools":{}}"#).unwrap();
+        cfg.normalize();
+        let annot = cfg.tool("screen_annotation");
+        assert_eq!(annot.shortcut.as_deref(), Some("alt-q"));
+        assert!(annot.enabled);
+        let translate = cfg.tool("translate_tool");
+        assert_eq!(translate.shortcut.as_deref(), Some("alt-a"));
+        assert!(translate.enabled);
+        assert!(cfg.active_shortcuts().iter().any(|(_, id)| id == "screen_annotation"));
+        assert!(cfg.active_shortcuts().iter().any(|(_, id)| id == "translate_tool"));
     }
 }

@@ -9,13 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const BASES: [&str; 2] = [
-    "https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh",
-    "https://hf-mirror.com/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh",
-];
-
-/// 下载文件清单：(文件名, 字节数, SHA-256 十六进制)。
-pub const MODEL_FILES: [(&str, u64, &str); 5] = [
+/// 下载文件清单：(文件名, 字节数, SHA-256 十六进制；空串表示仅按大小校验)。
+pub const EN_ZH_FILES: [(&str, u64, &str); 5] = [
     (
         "encoder_model.int8.onnx",
         23_135_745,
@@ -43,8 +38,67 @@ pub const MODEL_FILES: [(&str, u64, &str); 5] = [
     ),
 ];
 
+/// zh→en（Bergamot int8）文件清单，与 en-zh 同结构，复用同一套 ORT / SentencePiece 引擎。
+pub const ZH_EN_FILES: [(&str, u64, &str); 5] = [
+    ("encoder_model.int8.onnx", 36_593_790, ""),
+    ("decoder_model_merged.int8.onnx", 56_645_463, ""),
+    ("source.tsv", 1_869_525, ""),
+    ("vocab.json", 1_238_174, ""),
+    ("target_vocab.json", 1_238_190, ""),
+];
+
+/// 翻译方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    EnZh,
+    ZhEn,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 2] = [Lang::EnZh, Lang::ZhEn];
+
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Lang::EnZh => "en-zh",
+            Lang::ZhEn => "zh-en",
+        }
+    }
+
+    pub fn base(self) -> &'static str {
+        match self {
+            Lang::EnZh => "https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh",
+            Lang::ZhEn => "https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx/resolve/main/zh-en",
+        }
+    }
+
+    pub fn mirror(self) -> &'static str {
+        match self {
+            Lang::EnZh => "https://hf-mirror.com/marcosremar2/firefox-translations-ucast-onnx/resolve/main/en-zh",
+            Lang::ZhEn => "https://hf-mirror.com/marcosremar2/firefox-translations-ucast-onnx/resolve/main/zh-en",
+        }
+    }
+
+    pub fn files(self) -> &'static [(&'static str, u64, &'static str); 5] {
+        match self {
+            Lang::EnZh => &EN_ZH_FILES,
+            Lang::ZhEn => &ZH_EN_FILES,
+        }
+    }
+
+    pub fn total_bytes(self) -> u64 {
+        self.files().iter().map(|f| f.1).sum()
+    }
+
+    pub fn size_mb(self) -> u64 {
+        (self.total_bytes() + 1_048_576 - 1) / 1_048_576
+    }
+}
+
+/// 兼容旧调用的 en-zh 文件清单。
+pub const MODEL_FILES: [(&str, u64, &str); 5] = EN_ZH_FILES;
+
 pub fn total_bytes() -> u64 {
-    MODEL_FILES.iter().map(|f| f.1).sum()
+    Lang::EnZh.total_bytes()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,23 +111,53 @@ pub enum DownloadStatus {
 
 static STATUS: OnceLock<Mutex<DownloadStatus>> = OnceLock::new();
 static DONE_BYTES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_LANG: OnceLock<Mutex<Option<Lang>>> = OnceLock::new();
 
 fn status_lock() -> &'static Mutex<DownloadStatus> {
     STATUS.get_or_init(|| Mutex::new(DownloadStatus::Idle))
 }
 
-pub fn status() -> DownloadStatus {
-    status_lock()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or(DownloadStatus::Idle)
+fn active_lang_lock() -> &'static Mutex<Option<Lang>> {
+    ACTIVE_LANG.get_or_init(|| Mutex::new(None))
 }
 
-/// 模型目录：`<缓存根目录>/wanx-shot/models/en-zh`。
-pub fn model_dir() -> PathBuf {
+/// 查询指定方向的下载状态（设置页与翻译工具共享同一进程内状态，天然同步）。
+pub fn status_for(lang: Lang) -> DownloadStatus {
+    let active = active_lang_lock().lock().map(|g| *g).unwrap_or(None);
+    let st = status_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or(DownloadStatus::Idle);
+    match st {
+        DownloadStatus::Running { done, total } if active == Some(lang) => {
+            DownloadStatus::Running { done, total }
+        }
+        DownloadStatus::Failed(e) if active == Some(lang) => DownloadStatus::Failed(e),
+        DownloadStatus::Done if active == Some(lang) => DownloadStatus::Done,
+        _ => {
+            if installed_for(lang) {
+                DownloadStatus::Done
+            } else {
+                DownloadStatus::Idle
+            }
+        }
+    }
+}
+
+/// 兼容旧调用的 en-zh 状态。
+pub fn status() -> DownloadStatus {
+    status_for(Lang::EnZh)
+}
+
+/// 模型目录：`<缓存根目录>/wanx-shot/models/{en-zh|zh-en}`。
+pub fn model_dir_for(lang: Lang) -> PathBuf {
     wanx_core::Config::tool_cache_dir(crate::TOOL_ID)
         .join("models")
-        .join("en-zh")
+        .join(lang.dir_name())
+}
+
+pub fn model_dir() -> PathBuf {
+    model_dir_for(Lang::EnZh)
 }
 
 pub fn file_valid(dir: &Path, name: &str, size: u64, sha: &str) -> bool {
@@ -84,6 +168,9 @@ pub fn file_valid(dir: &Path, name: &str, size: u64, sha: &str) -> bool {
     if meta.len() != size {
         return false;
     }
+    if sha.is_empty() {
+        return true;
+    }
     match sha256_file(&path) {
         Ok(digest) => hex(&digest) == sha,
         Err(_) => false,
@@ -92,16 +179,27 @@ pub fn file_valid(dir: &Path, name: &str, size: u64, sha: &str) -> bool {
 
 /// 所有模型文件均已存在且通过大小/SHA-256 校验。
 pub fn installed_in(dir: &Path) -> bool {
-    MODEL_FILES
+    EN_ZH_FILES
         .iter()
         .all(|(name, size, sha)| file_valid(dir, name, *size, sha))
 }
 
+pub fn installed_for(lang: Lang) -> bool {
+    lang.files()
+        .iter()
+        .all(|(name, size, sha)| file_valid(&model_dir_for(lang), name, *size, sha))
+}
+
 /// 启动后台下载；若已在下载或模型已就绪则返回 false。
 pub fn start_download() -> bool {
-    let dir = model_dir();
-    if installed_in(&dir) {
-        set_status(DownloadStatus::Done);
+    start_download_lang(Lang::EnZh)
+}
+
+/// 启动指定方向的后台模型下载；两方向共享同一状态机，任一处触发另一处同步显示进度。
+pub fn start_download_lang(lang: Lang) -> bool {
+    let dir = model_dir_for(lang);
+    if installed_for(lang) {
+        set_status(DownloadStatus::Done, Some(lang));
         return false;
     }
     {
@@ -111,69 +209,74 @@ pub fn start_download() -> bool {
         }
         *st = DownloadStatus::Running {
             done: 0,
-            total: total_bytes(),
+            total: lang.total_bytes(),
         };
+    }
+    if let Ok(mut g) = active_lang_lock().lock() {
+        *g = Some(lang);
     }
     DONE_BYTES.store(0, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("wanx-translate-dl".into())
         .spawn(move || {
-            let res = download_all(&dir);
+            let res = download_all(&dir, lang);
             match res {
-                Ok(()) => set_status(DownloadStatus::Done),
+                Ok(()) => set_status(DownloadStatus::Done, Some(lang)),
                 Err(e) => {
-                    crate::engine_log(format!("translate model download failed: {e}"));
-                    set_status(DownloadStatus::Failed(e));
+                    crate::engine_log(format!("translate {lang:?} model download failed: {e}"));
+                    set_status(DownloadStatus::Failed(e), Some(lang));
                 }
             }
         });
     if let Err(e) = spawned {
-        set_status(DownloadStatus::Failed(format!("无法启动下载线程：{e}")));
+        set_status(DownloadStatus::Failed(format!("无法启动下载线程：{e}")), Some(lang));
         return false;
     }
     true
 }
 
-fn set_status(st: DownloadStatus) {
+fn set_status(st: DownloadStatus, lang: Option<Lang>) {
+    if let Ok(mut g) = active_lang_lock().lock() {
+        *g = lang;
+    }
     if let Ok(mut g) = status_lock().lock() {
         *g = st;
     }
 }
 
-fn update_progress() {
+fn update_progress(total: u64) {
     let done = DONE_BYTES.load(Ordering::Relaxed);
     if let Ok(mut g) = status_lock().lock() {
         if let DownloadStatus::Running { done: d, .. } = &mut *g {
-            // 仅在进度变化至少 0.1% 时更新共享状态，减少锁竞争
-            let step = (total_bytes() / 1000).max(1);
-            if done >= *d + step || done == total_bytes() {
+            let step = (total / 1000).max(1);
+            if done >= *d + step || done >= total {
                 *d = done;
             }
         }
     }
 }
 
-fn download_all(dir: &Path) -> Result<(), String> {
+fn download_all(dir: &Path, lang: Lang) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
-    let total = total_bytes();
+    let total = lang.total_bytes();
     let mut base_done: u64 = 0;
-    for (name, size, sha) in MODEL_FILES {
+    for &(name, size, sha) in lang.files() {
         let final_path = dir.join(name);
         if file_valid(dir, name, size, sha) {
             base_done += size;
             DONE_BYTES.store(base_done, Ordering::Relaxed);
-            update_progress();
+            update_progress(total);
             continue;
         }
         let part_path = dir.join(format!("{name}.part"));
         let mut last_err = String::new();
         let mut ok = false;
-        for base in BASES {
+        for base in [lang.base(), lang.mirror()] {
             let url = format!("{base}/{name}");
             let _ = std::fs::remove_file(&part_path);
             match fetch_to_file(&url, &part_path, |got| {
                 DONE_BYTES.store(base_done + got, Ordering::Relaxed);
-                update_progress();
+                update_progress(total);
             }) {
                 Ok(()) => {
                     let meta = std::fs::metadata(&part_path)
@@ -185,10 +288,12 @@ fn download_all(dir: &Path) -> Result<(), String> {
                         );
                         continue;
                     }
-                    let digest = sha256_file(&part_path)?;
-                    if hex(&digest) != sha {
-                        last_err = format!("文件 {name} 校验失败（SHA-256 不匹配）");
-                        continue;
+                    if !sha.is_empty() {
+                        let digest = sha256_file(&part_path)?;
+                        if hex(&digest) != sha {
+                            last_err = format!("文件 {name} 校验失败（SHA-256 不匹配）");
+                            continue;
+                        }
                     }
                     std::fs::rename(&part_path, &final_path)
                         .map_err(|e| format!("保存模型文件 {name} 失败：{e}"))?;
@@ -210,7 +315,7 @@ fn download_all(dir: &Path) -> Result<(), String> {
         }
         base_done += size;
         DONE_BYTES.store(base_done.min(total), Ordering::Relaxed);
-        update_progress();
+        update_progress(total);
     }
     Ok(())
 }

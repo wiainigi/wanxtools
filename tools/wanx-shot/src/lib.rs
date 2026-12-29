@@ -7,11 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 use std::sync::{Arc, Mutex};
 
 mod annot;
+pub mod dict;
 mod gdi;
 mod ocr;
 mod settings;
 mod stitch;
+mod theme;
 pub mod translate;
+pub mod tts;
 
 #[cfg(target_os = "windows")]
 mod audio;
@@ -42,6 +45,10 @@ pub const QUICK_PIN_TOOL_ID: &str = "screenshot_quick_pin";
 pub const FILE_PIN_TOOL_ID: &str = "screenshot_file_pin";
 /// 上一个贴图快捷键路由项：再次贴出贴图历史中的最后一张图片。
 pub const LAST_PIN_TOOL_ID: &str = "screenshot_last_pin";
+/// 屏幕标注快捷键路由项（设置页在屏幕工具内展示）。
+pub const ANNOTATION_TOOL_ID: &str = "screen_annotation";
+/// 翻译工具快捷键路由项（独立工具，Alt+A 呼出面板）。
+pub const TRANSLATE_PANEL_TOOL_ID: &str = "translate_tool";
 
 /// 主进程 → 截图线程消息。
 pub(crate) const WM_APP_TRIGGER: u32 = 0x8000 + 0x310;
@@ -54,6 +61,14 @@ pub(crate) const WM_APP_PIN_FOLDER_DONE: u32 = 0x8000 + 0x315;
 pub(crate) const WM_APP_PIN_FILE: u32 = 0x8000 + 0x316;
 /// 上一个贴图触发：贴出贴图历史中的最后一张图片。
 pub(crate) const WM_APP_PIN_LAST: u32 = 0x8000 + 0x317;
+/// 翻译面板后台模型推理完成：`wparam` = 面板窗口句柄，`lparam` = `Box<(u64, Result<Vec<String>, String>)>`。
+pub(crate) const WM_APP_TRANSLATE_DONE: u32 = 0x8000 + 0x326;
+/// 屏幕标注文字编辑提交：wp = 13 提交 / 27 取消。
+pub(crate) const WM_APP_ANNOT_TEXT_COMMIT: u32 = 0x8000 + 0x327;
+/// 屏幕标注保存对话框结束。
+pub(crate) const WM_APP_ANNOT_SAVE_DONE: u32 = 0x8000 + 0x328;
+/// 翻译面板输入框按 Esc 请求关闭面板：`wparam` = 面板窗口句柄。
+pub(crate) const WM_APP_TRANSLATE_CLOSE: u32 = 0x8000 + 0x329;
 
 /// 截图引擎控制器窗口句柄（供全局快捷键钩子线程低延迟直接投递触发消息）。
 static FAST_CTRL: AtomicIsize = AtomicIsize::new(0);
@@ -85,6 +100,16 @@ pub fn trigger_fast_file_pin() {
 /// 供全局键盘钩子回调直接调用：贴出贴图历史中的最后一张图片。
 pub fn trigger_fast_last_pin() {
     post_ctrl(WM_APP_PIN_LAST, 0);
+}
+
+/// 供全局键盘钩子回调直接调用：切换屏幕标注工具栏。
+pub fn trigger_fast_annotation() {
+    post_ctrl(WM_APP_TRIGGER, 3);
+}
+
+/// 供全局键盘钩子回调直接调用：呼出 / 隐藏翻译工具面板。
+pub fn trigger_fast_translate_panel() {
+    post_ctrl(WM_APP_TRIGGER, 4);
 }
 
 fn post_ctrl(msg: u32, wp: usize) {
@@ -136,6 +161,8 @@ pub(crate) struct Shared {
     pub settings: Mutex<ShotSettings>,
     /// 主题强调色（0xRRGGBB）。
     pub accent: AtomicU32,
+    /// 当前是否为深色主题（false 表示浅色主题），用于标注工具栏与翻译面板配色。
+    pub theme_dark: AtomicBool,
     /// 截图线程控制器窗口句柄。
     pub ctrl_hwnd: AtomicIsize,
     /// 是否正在录制 GIF / 视频（供托盘单击停止录制判断）。
@@ -152,6 +179,15 @@ impl Shared {
 
     pub fn accent(&self) -> u32 {
         self.accent.load(Ordering::Relaxed)
+    }
+
+    pub fn theme_dark(&self) -> bool {
+        self.theme_dark.load(Ordering::Relaxed)
+    }
+
+    /// 当前主题色板（深色 / 浅色 + 强调色）。
+    pub fn palette(&self) -> theme::ShotPalette {
+        theme::ShotPalette::for_dark(self.theme_dark())
     }
 
     pub fn recording(&self) -> bool {
@@ -192,11 +228,13 @@ impl ShotService {
     ///
     /// - `settings`：初始配置；
     /// - `accent`：当前主题强调色（0xRRGGBB）；
+    /// - `dark`：当前是否为深色主题（false 为浅色）；
     /// - `persist`：配置变化（如 Shift 切换颜色模式）时回调，用于写回 config.json。
     #[cfg(target_os = "windows")]
     pub fn start(
         settings: ShotSettings,
         accent: u32,
+        dark: bool,
         persist: PersistHook,
     ) -> Result<Self, String> {
         let mut settings = settings;
@@ -204,6 +242,7 @@ impl ShotService {
         let shared = Arc::new(Shared {
             settings: Mutex::new(settings),
             accent: AtomicU32::new(accent & 0x00ff_ffff),
+            theme_dark: AtomicBool::new(dark),
             ctrl_hwnd: AtomicIsize::new(0),
             recording: AtomicBool::new(false),
             mem_bytes: AtomicU64::new(0),
@@ -220,6 +259,7 @@ impl ShotService {
     pub fn start(
         _settings: ShotSettings,
         _accent: u32,
+        _dark: bool,
         _persist: PersistHook,
     ) -> Result<Self, String> {
         Ok(Self { _marker: () })
@@ -295,6 +335,24 @@ impl ShotService {
     #[cfg(not(target_os = "windows"))]
     pub fn trigger_last_pin(&self) {}
 
+    /// 全局快捷键切换屏幕标注；未挂载时忽略。
+    #[cfg(target_os = "windows")]
+    pub fn trigger_annotation(&self) {
+        self.trigger_mode(3, WM_APP_TRIGGER);
+    }
+
+    /// 全局快捷键呼出翻译工具面板；未挂载时忽略。
+    #[cfg(target_os = "windows")]
+    pub fn trigger_translate_panel(&self) {
+        self.trigger_mode(4, WM_APP_TRIGGER);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn trigger_annotation(&self) {}
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn trigger_translate_panel(&self) {}
+
     /// 托盘单击：若正在录制（且工具栏隐藏时）则停止录制，返回是否已处理。
     #[cfg(target_os = "windows")]
     pub fn stop_recording_from_tray(&self) -> bool {
@@ -320,9 +378,9 @@ impl ShotService {
         false
     }
 
-    /// 配置变化：更新截图开关 / 录制默认值 / 颜色模式 / 主题色。
+    /// 配置变化：更新截图开关 / 录制默认值 / 颜色模式 / 主题色与深浅主题。
     #[cfg(target_os = "windows")]
-    pub fn update(&self, settings: ShotSettings, accent: Option<u32>) {
+    pub fn update(&self, settings: ShotSettings, accent: Option<u32>, dark: Option<bool>) {
         let mut settings = settings;
         settings.clamp();
         if let Ok(mut g) = self.shared.settings.lock() {
@@ -330,6 +388,9 @@ impl ShotService {
         }
         if let Some(a) = accent {
             self.shared.accent.store(a & 0x00ff_ffff, Ordering::Relaxed);
+        }
+        if let Some(d) = dark {
+            self.shared.theme_dark.store(d, Ordering::Relaxed);
         }
         let hwnd = self.shared.ctrl_hwnd.load(Ordering::Acquire);
         if hwnd != 0 {
@@ -345,7 +406,7 @@ impl ShotService {
     }
 
     #[cfg(not(target_os = "windows"))]
-    pub fn update(&self, _settings: ShotSettings, _accent: Option<u32>) {}
+    pub fn update(&self, _settings: ShotSettings, _accent: Option<u32>, _dark: Option<bool>) {}
 }
 
 impl Drop for ShotService {

@@ -13,9 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-pub use download::DownloadStatus;
+pub use download::{DownloadStatus, Lang, installed_for, model_dir_for, start_download_lang, status_for};
 
-use download::MODEL_FILES;
 use ort::Model;
 use spm::{SourceTokenizer, TargetDecoder};
 
@@ -52,7 +51,7 @@ impl ModelStatus {
 
 /// 快速判断模型文件是否齐全（仅检查存在与大小，不做哈希）。
 pub fn model_files_present(dir: &std::path::Path) -> bool {
-    MODEL_FILES.iter().all(|(name, size, _)| {
+    Lang::EnZh.files().iter().all(|(name, size, _)| {
         std::fs::metadata(dir.join(name))
             .map(|m| m.len() == *size)
             .unwrap_or(false)
@@ -64,15 +63,15 @@ pub fn model_ready() -> bool {
     model_files_present(&download::model_dir())
 }
 
-/// 查询模型状态（结合后台下载状态）。
-pub fn model_status() -> ModelStatus {
-    let st = download::status();
+/// 查询指定方向模型状态（结合后台下载状态，设置页与翻译工具共享）。
+pub fn model_status_for(lang: Lang) -> ModelStatus {
+    let st = download::status_for(lang);
     match st {
         DownloadStatus::Running { done, total } => ModelStatus::Downloading { done, total },
         DownloadStatus::Failed(e) => ModelStatus::Failed(e),
         DownloadStatus::Done => ModelStatus::Ready,
         DownloadStatus::Idle => {
-            if model_ready() {
+            if download::installed_for(lang) {
                 ModelStatus::Ready
             } else {
                 ModelStatus::Missing
@@ -81,25 +80,42 @@ pub fn model_status() -> ModelStatus {
     }
 }
 
-/// 启动后台模型下载；已在下载或已就绪时返回 false。
-pub fn start_download() -> bool {
-    if model_ready() {
-        return false;
-    }
-    download::start_download()
+/// 查询 en-zh 模型状态（兼容旧调用）。
+pub fn model_status() -> ModelStatus {
+    model_status_for(Lang::EnZh)
 }
 
-fn engine_lock() -> &'static Mutex<Option<Translator>> {
-    static ENGINE: OnceLock<Mutex<Option<Translator>>> = OnceLock::new();
+/// 启动指定方向后台模型下载；已在下载或已就绪时返回 false。
+pub fn start_download_for(lang: Lang) -> bool {
+    if download::installed_for(lang) {
+        return false;
+    }
+    download::start_download_lang(lang)
+}
+
+/// 启动 en-zh 后台模型下载（兼容旧调用）。
+pub fn start_download() -> bool {
+    start_download_for(Lang::EnZh)
+}
+
+pub fn model_size_mb(lang: Lang) -> u64 {
+    lang.size_mb()
+}
+
+fn engine_lock() -> &'static Mutex<Option<(Lang, Translator)>> {
+    static ENGINE: OnceLock<Mutex<Option<(Lang, Translator)>>> = OnceLock::new();
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
 /// 估算翻译模型加载后的常驻内存（字节）；未加载时为 0。
 pub(crate) fn memory_estimate_bytes() -> u64 {
     // 引擎锁被占用说明正在加载或推理，此时模型必然已加载（按已加载估算）。
-    let loaded = engine_lock().try_lock().map(|g| g.is_some()).unwrap_or(true);
-    if loaded {
-        (MODEL_SIZE_MB + 64) * 1024 * 1024
+    let loaded = engine_lock()
+        .try_lock()
+        .map(|g| g.as_ref().map(|(l, _)| l.size_mb()).unwrap_or(0))
+        .unwrap_or(MODEL_SIZE_MB + 64);
+    if loaded > 0 {
+        (loaded + 64) * 1024 * 1024
     } else {
         0
     }
@@ -113,7 +129,7 @@ const MODEL_REAPER_INTERVAL: Duration = Duration::from_secs(30);
 static MODEL_LAST_USED_MS: AtomicU64 = AtomicU64::new(0);
 static MODEL_REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
 /// 进程内已通过 SHA-256 校验的模型目录，避免模型卸载后重新加载时重复哈希数十 MB 文件。
-static MODEL_VALIDATED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static MODEL_VALIDATED_DIR: Mutex<Option<(Lang, PathBuf)>> = Mutex::new(None);
 
 fn mark_model_used() {
     MODEL_LAST_USED_MS.store(crate::gdi::now_ms(), Ordering::Release);
@@ -160,27 +176,27 @@ struct Translator {
 }
 
 impl Translator {
-    fn load() -> Result<Self, String> {
-        let dir = download::model_dir();
+    fn load(lang: Lang) -> Result<Self, String> {
+        let dir = download::model_dir_for(lang);
         let need_verify = MODEL_VALIDATED_DIR
             .lock()
-            .map(|g| g.as_ref() != Some(&dir))
+            .map(|g| g.as_ref() != Some(&(lang, dir.clone())))
             .unwrap_or(true);
         if need_verify {
-            for (name, size, sha) in MODEL_FILES {
+            for &(name, size, sha) in lang.files() {
                 if !download::file_valid(&dir, name, size, sha) {
                     return Err(format!("翻译模型文件缺失或校验失败：{name}"));
                 }
             }
             if let Ok(mut g) = MODEL_VALIDATED_DIR.lock() {
-                *g = Some(dir.clone());
+                *g = Some((lang, dir.clone()));
             }
         }
         let model = Model::load(&dir)?;
         let src = SourceTokenizer::load(&dir)?;
         let tgt = TargetDecoder::load(&dir)?;
         crate::engine_log(format!(
-            "translate model loaded (onnxruntime {})",
+            "translate {lang:?} model loaded (onnxruntime {})",
             model.ort_version()
         ));
         Ok(Self { model, src, tgt })
@@ -196,20 +212,34 @@ impl Translator {
     }
 }
 
-/// 翻译一组文本行（每行独立送入模型，保持与 OCR 行一一对应）。
-/// 纯中文/无英文的行原样返回。
+/// 翻译一组文本行（en→zh；每行独立送入模型，保持与 OCR 行一一对应）。
+/// 无英文字母的行原样返回。
 pub fn translate_lines(lines: &[String]) -> Result<Vec<String>, String> {
+    translate_lines_lang(lines, Lang::EnZh)
+}
+
+/// 按指定方向翻译一组文本行。单会话常驻，切换方向时释放旧模型以控制内存。
+pub fn translate_lines_lang(lines: &[String], lang: Lang) -> Result<Vec<String>, String> {
     let mut guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Some(Translator::load()?);
+    let replace = match guard.as_ref() {
+        Some((cur, _)) if *cur == lang => false,
+        _ => true,
+    };
+    if replace {
+        *guard = None;
+        *guard = Some((lang, Translator::load(lang)?));
     }
     mark_model_used();
     ensure_model_reaper();
-    let tr = guard.as_mut().unwrap();
+    let tr = &mut guard.as_mut().unwrap().1;
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+        let has_source = match lang {
+            Lang::EnZh => trimmed.chars().any(|c| c.is_ascii_alphabetic()),
+            Lang::ZhEn => trimmed.chars().any(|c| is_cjk_char(c)),
+        };
+        if trimmed.is_empty() || !has_source {
             out.push(line.clone());
             continue;
         }
@@ -222,16 +252,28 @@ pub fn translate_lines(lines: &[String]) -> Result<Vec<String>, String> {
             }
         }
     }
-    // 空闲计时从整批翻译结束时开始。
     mark_model_used();
     Ok(out)
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
 /// 模型是否已加载到内存（预热用）。
 pub fn preload() -> Result<(), String> {
+    preload_lang(Lang::EnZh)
+}
+
+pub fn preload_lang(lang: Lang) -> Result<(), String> {
     let mut guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Some(Translator::load()?);
+    let replace = match guard.as_ref() {
+        Some((cur, _)) if *cur == lang => false,
+        _ => true,
+    };
+    if replace {
+        *guard = None;
+        *guard = Some((lang, Translator::load(lang)?));
     }
     mark_model_used();
     ensure_model_reaper();

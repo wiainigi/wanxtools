@@ -257,6 +257,14 @@ pub struct ShotSettings {
     pub backup_gif: bool,
     /// 备份视频录制：每次录制完成后额外保存一份到 `data/screenshot/video`。
     pub backup_video: bool,
+    /// 备份屏幕标注：每次保存标注时额外保存一份到 `data/screenshot/annot`（默认开启）。
+    pub backup_annot: bool,
+    /// 屏幕标注工具栏位置（屏幕坐标，记住拖动后的位置）。
+    #[serde(default)]
+    pub annot_bar_pos: Option<(i32, i32)>,
+    /// 翻译工具面板位置与尺寸（x, y, w, h；记住拖动与缩放后的几何）。
+    #[serde(default)]
+    pub translate_panel_geom: Option<(i32, i32, i32, i32)>,
     /// 各绘制工具的样式参数（键：rect / ellipse / line / highlighter / arrow / text / number）。
     pub draw_tools: BTreeMap<String, DrawStyle>,
 }
@@ -280,6 +288,9 @@ impl Default for ShotSettings {
             backup_shot: false,
             backup_gif: false,
             backup_video: false,
+            backup_annot: true,
+            annot_bar_pos: None,
+            translate_panel_geom: None,
             draw_tools: BTreeMap::new(),
         }
     }
