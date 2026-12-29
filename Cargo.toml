@@ -45,6 +45,11 @@ wanx-todo = { path = "tools/wanx-todo" }
 [profile.dev]
 debug = "line-tables-only"
 
+# 第三方依赖不生成调试信息：大幅减小 debug 构建缓存与链接开销，
+# 项目自身仍保留行号表以便调试，不影响任何运行期功能。
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 opt-level = 3
 lto = "fat"

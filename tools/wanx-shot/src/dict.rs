@@ -35,6 +35,12 @@ pub struct Dictionary {
     rev_text: String,
     /// 反向索引每行在 `rev_text` 中的起始偏移与长度。
     rev_lines: Vec<(u32, u32)>,
+    /// 英文近似词候选按字节长度分桶（仅收录全 ASCII 字母 / ' / - 的 en_key），
+    /// 避免 similar_en 每次扫描 12 万条主表。
+    en_word_buckets: Vec<Vec<u32>>,
+    /// 中文近似词候选按字节长度分桶（仅收录全 CJK 的 zh_key），
+    /// 避免 similar_zh 每次扫描 12 万条主表。
+    zh_word_buckets: Vec<Vec<u32>>,
 }
 
 impl Dictionary {
@@ -57,6 +63,8 @@ impl Dictionary {
             ipa_lines: Vec::new(),
             rev_text: String::new(),
             rev_lines: Vec::new(),
+            en_word_buckets: Vec::new(),
+            zh_word_buckets: Vec::new(),
         }
     }
 
@@ -186,7 +194,7 @@ impl Dictionary {
             let p = en_pos + i * 4;
             en_sorted.push(u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()));
         }
-        Ok(Self {
+        let mut dict = Self {
             text,
             lines,
             zh_sorted,
@@ -195,7 +203,43 @@ impl Dictionary {
             ipa_lines,
             rev_text,
             rev_lines,
-        })
+            en_word_buckets: Vec::new(),
+            zh_word_buckets: Vec::new(),
+        };
+        dict.build_word_buckets();
+        Ok(dict)
+    }
+
+    /// 一次性建立近似词候选的长度分桶索引。
+    /// 收录条件与 `similar_en` / `similar_zh` 的候选过滤条件完全一致，
+    /// 因此查询结果与全表遍历严格一致，仅缩小扫描范围。
+    fn build_word_buckets(&mut self) {
+        let mut en_buckets: Vec<Vec<u32>> = Vec::new();
+        let mut zh_buckets: Vec<Vec<u32>> = Vec::new();
+        for i in 0..self.lines.len() {
+            let raw = self.en_key(i);
+            if !raw.is_empty()
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b'-')
+            {
+                let len = raw.len();
+                if en_buckets.len() <= len {
+                    en_buckets.resize_with(len + 1, Vec::new);
+                }
+                en_buckets[len].push(i as u32);
+            }
+            let cand = self.zh_key(i);
+            if !cand.is_empty() && cand.chars().all(is_cjk) {
+                let len = cand.len();
+                if zh_buckets.len() <= len {
+                    zh_buckets.resize_with(len + 1, Vec::new);
+                }
+                zh_buckets[len].push(i as u32);
+            }
+        }
+        self.en_word_buckets = en_buckets;
+        self.zh_word_buckets = zh_buckets;
     }
 
     pub fn len(&self) -> usize {
@@ -241,19 +285,25 @@ impl Dictionary {
         if s.is_empty() || !s.chars().any(is_cjk) {
             return None;
         }
-        let chars: Vec<char> = s.chars().collect();
+        // 记录字符字节偏移：最大匹配时直接切片借用原串，避免每轮组装临时 String。
+        let chars: Vec<(usize, char)> = s.char_indices().collect();
         let mut found: Vec<Entry> = Vec::new();
         let mut i = 0;
         while i < chars.len() {
-            if !is_cjk(chars[i]) {
+            if !is_cjk(chars[i].1) {
                 i += 1;
                 continue;
             }
             let max_len = 8.min(chars.len() - i);
             let mut hit = None;
             for l in (1..=max_len).rev() {
-                let word: String = chars[i..i + l].iter().collect();
-                let rows = self.zh_equals(&word);
+                let start = chars[i].0;
+                let stop = if i + l < chars.len() {
+                    chars[i + l].0
+                } else {
+                    s.len()
+                };
+                let rows = self.zh_equals(&s[start..stop]);
                 if !rows.is_empty() {
                     hit = Some((l, rows));
                     break;
@@ -436,10 +486,9 @@ impl Dictionary {
     }
 
     fn en_equals(&self, key: &str) -> Vec<u32> {
-        let idx = self.en_sorted.binary_search_by(|&r| {
-            let k = self.en_key(r as usize).to_ascii_lowercase();
-            k.as_str().cmp(key)
-        });
+        let idx = self
+            .en_sorted
+            .binary_search_by(|&r| cmp_ascii_lower(self.en_key(r as usize), key));
         match idx {
             Ok(i) => {
                 let mut lo = i;
@@ -447,16 +496,14 @@ impl Dictionary {
                 while lo > 0
                     && self
                         .en_key(self.en_sorted[lo - 1] as usize)
-                        .to_ascii_lowercase()
-                        == key
+                        .eq_ignore_ascii_case(key)
                 {
                     lo -= 1;
                 }
                 while hi + 1 < self.en_sorted.len()
                     && self
                         .en_key(self.en_sorted[hi + 1] as usize)
-                        .to_ascii_lowercase()
-                        == key
+                        .eq_ignore_ascii_case(key)
                 {
                     hi += 1;
                 }
@@ -480,44 +527,51 @@ impl Dictionary {
         {
             return Vec::new();
         }
-        let key_len = key.chars().count();
+        let key_len = key.len(); // key 已校验全为 ASCII，字节数即字符数
         let exclude_lower: Vec<String> = exclude
             .iter()
             .map(|s| s.trim().to_ascii_lowercase())
             .collect();
         let mut seen = std::collections::HashSet::new();
         let mut scored: Vec<(u32, String)> = Vec::new();
-        for i in 0..self.lines.len() {
-            let raw = self.en_key(i);
-            if raw.is_empty()
-                || raw.contains(' ')
-                || !raw
-                    .chars()
-                    .all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-')
-            {
-                continue;
+        // 仅扫描长度差 ≤2 的候选桶（桶内候选与原全表遍历的收录条件一致）。
+        let lo = key_len.saturating_sub(2);
+        let hi = key_len.saturating_add(2).min(self.en_word_buckets.len());
+        for bucket in self.en_word_buckets.iter().take(hi + 1).skip(lo) {
+            for &idx in bucket {
+                let raw = self.en_key(idx as usize);
+                // 小写化不改变字符数；先用字节长度廉价排除长度差 > 2 的释义，
+                // 避免对候选逐条构造小写 String 与字符计数。
+                if raw.is_empty() || raw.len().abs_diff(key_len) > 2 {
+                    continue;
+                }
+                if !raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b'-')
+                {
+                    continue;
+                }
+                if raw.eq_ignore_ascii_case(&key)
+                    || exclude_lower.iter().any(|e| raw.eq_ignore_ascii_case(e))
+                {
+                    continue;
+                }
+                let lower = raw.to_ascii_lowercase();
+                let cand_len = lower.len();
+                let len_diff = cand_len.abs_diff(key_len);
+                let dist = ascii_edit_distance(&lower, &key);
+                let max_dist = if key_len <= 3 { 1 } else { 2 };
+                let prefix = lower.starts_with(&key) || key.starts_with(&lower);
+                if dist > max_dist && !(prefix && len_diff <= 2) {
+                    continue;
+                }
+                if !seen.insert(lower.clone()) {
+                    continue;
+                }
+                // 编辑距离优先，其次长度差；前缀匹配略加权，避免近形词被无关词挤掉。
+                let score = dist * 10 + len_diff as u32 + if prefix { 0 } else { 4 };
+                scored.push((score, lower));
             }
-            let lower = raw.to_ascii_lowercase();
-            if lower == key || exclude_lower.iter().any(|e| e == &lower) {
-                continue;
-            }
-            let cand_len = lower.chars().count();
-            let len_diff = cand_len.abs_diff(key_len);
-            if len_diff > 2 {
-                continue;
-            }
-            let dist = edit_distance(&lower, &key);
-            let max_dist = if key_len <= 3 { 1 } else { 2 };
-            let prefix = lower.starts_with(&key) || key.starts_with(&lower);
-            if dist > max_dist && !(prefix && len_diff <= 2) {
-                continue;
-            }
-            if !seen.insert(lower.clone()) {
-                continue;
-            }
-            // 编辑距离优先，其次长度差；前缀匹配略加权，避免近形词被无关词挤掉。
-            let score = dist * 10 + len_diff as u32 + if prefix { 0 } else { 4 };
-            scored.push((score, lower));
         }
         scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         scored.into_iter().take(limit).map(|(_, w)| w).collect()
@@ -534,39 +588,116 @@ impl Dictionary {
         if key.is_empty() || key_len > 6 || !key.chars().all(is_cjk) {
             return Vec::new();
         }
+        let key_bytes = key.len();
         let exclude_set: std::collections::HashSet<&str> =
             exclude.iter().map(|s| s.trim()).collect();
-        let mut seen = std::collections::HashSet::new();
-        let mut scored: Vec<(u32, String)> = Vec::new();
-        for i in 0..self.lines.len() {
-            let cand = self.zh_key(i);
-            let cand_len = cand.chars().count();
-            if cand_len == 0 || cand_len.abs_diff(key_len) > 1 {
-                continue;
+        // 候选直接借用主表文本切片，排序去重后再对最多 limit 项构造 String，
+        // 避免为全表同首字候选逐条分配 String。
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut scored: Vec<(u32, &str)> = Vec::new();
+        // 仅扫描字节长度差 ≤3 的 CJK 候选桶（全 CJK 时等价于字符数差 ≤1）。
+        let lo = key_bytes.saturating_sub(3);
+        let hi = key_bytes.saturating_add(3).min(self.zh_word_buckets.len());
+        for bucket in self.zh_word_buckets.iter().take(hi + 1).skip(lo) {
+            for &idx in bucket {
+                let cand = self.zh_key(idx as usize);
+                // 桶内候选已保证全 CJK 且非空（3 字节 UTF-8），字符数即字节数 / 3。
+                let cand_len = cand.len() / 3;
+                if cand_len.abs_diff(key_len) > 1 || cand == key || exclude_set.contains(cand) {
+                    continue;
+                }
+                let same_first = cand.as_bytes()[..3] == key.as_bytes()[..3];
+                let dist = cjk_edit_distance(cand, key);
+                if dist > 1 && !same_first {
+                    continue;
+                }
+                if !seen.insert(cand) {
+                    continue;
+                }
+                let score = dist * 10 + cand_len.abs_diff(key_len) as u32;
+                scored.push((score, cand));
             }
-            if cand == key || exclude_set.contains(cand) {
-                continue;
-            }
-            if !cand.chars().all(is_cjk) {
-                continue;
-            }
-            let same_first = cand.chars().next() == key.chars().next();
-            let dist = edit_distance(cand, key);
-            if dist > 1 && !same_first {
-                continue;
-            }
-            if !seen.insert(cand.to_string()) {
-                continue;
-            }
-            let score = dist * 10 + cand_len.abs_diff(key_len) as u32;
-            scored.push((score, cand.to_string()));
         }
-        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        scored.into_iter().take(limit).map(|(_, w)| w).collect()
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, w)| w.to_string())
+            .collect()
     }
 }
 
-/// 按 Unicode 字符计算的编辑距离（用于近似单词 / 近似词匹配）。
+/// 逐字节 ASCII 小写化比较，与 `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())` 等价，
+/// 但无需构造临时 String（UTF-8 多字节序列均 >= 0x80，不受 ASCII 小写化影响）。
+#[inline]
+fn cmp_ascii_lower(a: &str, b: &str) -> std::cmp::Ordering {
+    a.as_bytes()
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.as_bytes().iter().copied())
+}
+
+/// 全 ASCII 字符串的编辑距离：单数组滚动 DP，零堆分配、零字符解码。
+/// 对 ASCII 字符串与 Unicode 字符级 `edit_distance` 严格等价。
+fn ascii_edit_distance(a: &str, b: &str) -> u32 {
+    const STACK_CAP: usize = 64;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() <= STACK_CAP && bb.len() <= STACK_CAP {
+        let mut row = [0u32; STACK_CAP + 1];
+        for j in 0..=bb.len() {
+            row[j] = j as u32;
+        }
+        for i in 0..ab.len() {
+            let mut left = i as u32 + 1;
+            for j in 0..bb.len() {
+                let up = row[j + 1];
+                let cost = u32::from(ab[i] != bb[j]);
+                let val = (up + 1).min(left + 1).min(row[j] + cost);
+                row[j] = left;
+                left = val;
+            }
+            row[bb.len()] = left;
+        }
+        return row[bb.len()];
+    }
+    edit_distance(a, b)
+}
+
+/// 全 CJK（3 字节 UTF-8 定长字符）字符串的编辑距离：以 3 字节块为单位做
+/// 单数组滚动 DP，与 Unicode 字符级 `edit_distance` 严格等价，零堆分配。
+fn cjk_edit_distance(a: &str, b: &str) -> u32 {
+    const STACK_CAP: usize = 8;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() % 3 != 0 || bb.len() % 3 != 0 {
+        return edit_distance(a, b);
+    }
+    let a_len = ab.len() / 3;
+    let b_len = bb.len() / 3;
+    if a_len <= STACK_CAP && b_len <= STACK_CAP {
+        let mut row = [0u32; STACK_CAP + 1];
+        for j in 0..=b_len {
+            row[j] = j as u32;
+        }
+        for i in 0..a_len {
+            let mut left = i as u32 + 1;
+            let ai = &ab[i * 3..i * 3 + 3];
+            for j in 0..b_len {
+                let up = row[j + 1];
+                let cost = u32::from(ai != &bb[j * 3..j * 3 + 3]);
+                let val = (up + 1).min(left + 1).min(row[j] + cost);
+                row[j] = left;
+                left = val;
+            }
+            row[b_len] = left;
+        }
+        return row[b_len];
+    }
+    edit_distance(a, b)
+}
+
+/// 通用按 Unicode 字符计算的编辑距离（用于特殊/超长输入的回退路径）。
 fn edit_distance(a: &str, b: &str) -> u32 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();

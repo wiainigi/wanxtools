@@ -8,7 +8,6 @@ description = "Sedentary, continuous-use and eye-care reminders for WanX"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-wanx-core.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [

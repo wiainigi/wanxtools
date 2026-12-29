@@ -969,6 +969,52 @@ mod platform {
         }
     }
 
+    /// 面板绘制固定使用 5 个字体；按面板线程缓存 GDI 字体句柄，
+    /// 避免每次 WM_PAINT 重复 CreateFontW / DeleteObject 与字体名 UTF-16 转换。
+    struct PanelFonts {
+        item: *mut c_void,
+        list: *mut c_void,
+        small: *mut c_void,
+        tab: *mut c_void,
+        symbol: *mut c_void,
+    }
+
+    impl Drop for PanelFonts {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteObject(self.item);
+                DeleteObject(self.list);
+                DeleteObject(self.small);
+                DeleteObject(self.tab);
+                DeleteObject(self.symbol);
+            }
+        }
+    }
+
+    thread_local! {
+        static PANEL_FONTS: RefCell<Option<PanelFonts>> = const { RefCell::new(None) };
+    }
+
+    fn panel_fonts() -> (*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void) {
+        PANEL_FONTS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let fonts = slot.get_or_insert_with(|| {
+                let face = wide("Microsoft YaHei UI");
+                let symbol_face = wide("Segoe UI Symbol");
+                unsafe {
+                    PanelFonts {
+                        item: make_font(-17, 400, &face),
+                        list: make_font(-15, 400, &face),
+                        small: make_font(-14, 400, &face),
+                        tab: make_font(TAB_FONT_H, FW_SEMIBOLD, &face),
+                        symbol: make_font(-18, 400, &symbol_face),
+                    }
+                }
+            });
+            (fonts.item, fonts.list, fonts.small, fonts.tab, fonts.symbol)
+        })
+    }
+
     fn kind_color(kind: ClipKind) -> u32 {
         match kind {
             ClipKind::Text => 0x0099_D334,
@@ -1041,14 +1087,7 @@ mod platform {
             };
             let hdc = if use_mem { memdc } else { wdc };
             fill_rect(hdc, 0, 0, w, h, COL_BG);
-            let face = wide("Microsoft YaHei UI");
-            let symbol_face = wide("Segoe UI Symbol");
-            let font_item = make_font(-17, 400, &face);
-            // 列表条目字号比搜索框 / 普通文本小一号。
-            let font_list = make_font(-15, 400, &face);
-            let font_small = make_font(-14, 400, &face);
-            let font_tab = make_font(TAB_FONT_H, FW_SEMIBOLD, &face);
-            let font_symbol = make_font(-18, 400, &symbol_face);
+            let (font_item, font_list, font_small, font_tab, font_symbol) = panel_fonts();
 
             STATE.with(|cell| {
                 let st = cell.borrow();
@@ -1413,11 +1452,6 @@ mod platform {
                 draw_line(hdc, gx - 2, gy, gx, gy - 2, 2, grip_color);
             });
 
-            DeleteObject(font_item);
-            DeleteObject(font_list);
-            DeleteObject(font_small);
-            DeleteObject(font_tab);
-            DeleteObject(font_symbol);
             if use_mem {
                 BitBlt(wdc, 0, 0, w, h, memdc, 0, 0, SRCCOPY);
                 SelectObject(memdc, old_bmp);
