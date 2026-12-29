@@ -9,6 +9,7 @@ target
 
 # 项目/工作区本地记录
 /.workbuddy/
+/任务报告-*.md
 
 # 编辑器与系统噪声
 /.idea/
