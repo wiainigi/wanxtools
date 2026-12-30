@@ -5109,6 +5109,7 @@ impl SettingsView {
             let renaming = self.clipboard_rename_group.as_deref() == Some(gid.as_str());
             let deleting = self.clipboard_confirm_delete_group.as_deref() == Some(gid.as_str());
             let mut row = div()
+                .id(SharedString::from(format!("clip-group-row-{gi}")))
                 .w_full()
                 .rounded(px(RADIUS))
                 .bg(rgb(if is_active { p.accent_dim } else { p.panel }))
@@ -5142,11 +5143,22 @@ impl SettingsView {
                             )),
                     );
             } else {
+                // 整张分组卡片均可点击切换，而不限于名称文字。
                 let gid_click = gid.clone();
+                row = row
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.select_clipboard_settings_group(gid_click.clone(), cx);
+                    }));
+                // 卡片内操作按钮独立处理点击，不触发父级分组切换。
+                let stop_bubble = |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                    cx.stop_propagation()
+                };
                 let mut buttons = div()
                     .flex()
                     .items_center()
                     .gap(px(4.))
+                    .on_mouse_down(MouseButton::Left, stop_bubble)
                     .child(small_button(
                         &format!("clip-rename-{gi}"),
                         "重命名",
@@ -5196,11 +5208,7 @@ impl SettingsView {
                                 .text_ellipsis()
                                 .text_size(px(12.))
                                 .text_color(rgb(if is_active { p.accent } else { p.text }))
-                                .cursor_pointer()
-                                .child(g.name.clone())
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                    this.select_clipboard_settings_group(gid_click.clone(), cx);
-                                })),
+                                .child(g.name.clone()),
                         )
                         .child(buttons),
                 );
@@ -5211,6 +5219,12 @@ impl SettingsView {
                             .items_center()
                             .flex_wrap()
                             .gap(px(6.))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
+                                    cx.stop_propagation()
+                                },
+                            )
                             .child(
                                 div()
                                     .text_size(px(11.))

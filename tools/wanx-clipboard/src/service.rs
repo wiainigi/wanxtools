@@ -27,27 +27,46 @@ mod platform {
     use super::*;
     use crate::DEFAULT_GROUP_ID;
     use crate::store::{
-        self, ClipGroup, ClipItem, ClipKind, data_root, image_full_path, load_items, push_capture,
+        self, ClipGroup, ClipItem, ClipKind, ClipMediaMeta, data_root, image_full_path, load_items,
+        push_capture,
     };
     use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU64};
     use std::sync::mpsc;
 
+    use windows::Win32::Foundation as WinFoundation;
+    use windows::Win32::Storage::EnhancedStorage::{
+        PKEY_Image_HorizontalSize, PKEY_Image_VerticalSize, PKEY_Media_Duration,
+        PKEY_Video_FrameHeight, PKEY_Video_FrameWidth,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        PropVariantClear, PropVariantGetUInt32Elem, PropVariantGetUInt64Elem,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::{
+        GPS_BESTEFFORT, GPS_DELAYCREATION, IPropertyStore, SHGetPropertyStoreFromParsingName,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_SCALEUP,
+        SIIGBF_THUMBNAILONLY,
+    };
+
     use windows_sys::Win32::Foundation::{
         GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap,
+        BITMAP, BeginPaint, BitBlt, CLEARTYPE_QUALITY, ClientToScreen, CreateCompatibleBitmap,
         CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
         DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT,
         DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FillRgn, GetDC, GetMonitorInfoW,
-        GetTextExtentPoint32W, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromPoint, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, SRCCOPY, ScreenToClient,
-        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT, UpdateWindow,
+        DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FillRgn, GetDC, GetMonitorInfoW, GetObjectW,
+        GetTextExtentPoint32W, HALFTONE, InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromPoint, MoveToEx, PAINTSTRUCT, PS_SOLID, ReleaseDC, SRCCOPY,
+        ScreenToClient, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
+        SetWindowRgn, StretchBlt, TRANSPARENT, UpdateWindow,
     };
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -78,16 +97,17 @@ mod platform {
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GUITHREADINFO, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
         GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION,
-        HWND_TOPMOST, IDC_ARROW, IDC_SIZENWSE, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LoadCursorW,
-        MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA,
-        SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW,
-        ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-        WH_KEYBOARD_LL, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_ERASEBKGND,
-        WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENWSE, IMAGE_BITMAP, IsWindow, KBDLLHOOKSTRUCT,
+        KillTimer, LR_LOADFROMFILE, LoadCursorW, LoadImageW, MSG, PostMessageW, PostQuitMessage,
+        PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+        SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
+        WH_KEYBOARD_LL, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY,
+        WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+        WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT,
+        WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -135,8 +155,14 @@ mod platform {
     const DIVIDER_Y: i32 = 82;
     const LIST_TOP: i32 = 88;
     const ROW_H: i32 = 40;
+    /// 图片 / 视频条目行高（含左侧缩略图与右侧名称、长宽 / 时长两行信息）。
+    const MEDIA_ROW_H: i32 = 76;
     const ROW_GAP: i32 = 4;
-    // 列表行数根据窗口高度动态计算（见 list_rows_for_height）。
+    /// 条目左侧缩略图框尺寸与位置。
+    const THUMB_X: i32 = 90;
+    const THUMB_W: i32 = 64;
+    const THUMB_H: i32 = 56;
+    // 列表行高与行数按条目类型和窗口高度动态计算（见 row_layout）。
     const MAX_QUERY_CHARS: usize = 60;
     const RADIUS: i32 = 8;
     const MENU_W: i32 = 220;
@@ -152,8 +178,17 @@ mod platform {
     const TIP_W: i32 = 360;
     const TIP_LINE_H: i32 = 19;
     const TIP_MAX_LINES: i32 = 15;
+    const TIP_FILE_MAX_LINES: i32 = 40;
     const TIP_PAD_X: i32 = 12;
     const TIP_PAD_Y: i32 = 10;
+    /// 图片 / 视频悬停大图预览的最大尺寸（保持纵横比）。
+    const TIP_IMAGE_MAX_W: i32 = 480;
+    const TIP_IMAGE_MAX_H: i32 = 360;
+    /// 缩略图缓存上限（LRU）。
+    const THUMB_CACHE_MAX: usize = 64;
+    /// 纵向滚动条轨道宽度与鼠标命中宽度（命中区向两侧扩展，便于抓握拖动）。
+    const SCROLLBAR_TRACK_W: i32 = 4;
+    const SCROLLBAR_HIT_W: i32 = 14;
 
     // COLORREF 为 0x00BBGGRR。
     const COL_BG: u32 = 0x0026_1E1E;
@@ -200,13 +235,89 @@ mod platform {
         (w, h)
     }
 
-    fn list_rows_for_height(h: i32) -> usize {
-        let avail = (h - LIST_TOP - LIST_FOOTER_H).max(ROW_H);
-        ((avail / ROW_H) as usize).max(1)
+    /// 单条记录占用的行距：图片 / 视频更高，以容纳左侧缩略图和右侧两行信息。
+    fn row_stride(kind: ClipKind) -> i32 {
+        match kind {
+            ClipKind::Image | ClipKind::Video => MEDIA_ROW_H,
+            _ => ROW_H,
+        }
     }
 
-    fn list_rows() -> usize {
-        list_rows_for_height(panel_h())
+    /// 当前视图中实际可见行的布局 `(view_pos, y, stride, row_h)`。
+    fn row_layout(st: &PanelState, h: i32) -> Vec<(usize, i32, i32, i32)> {
+        let limit = h - LIST_FOOTER_H;
+        let mut y = LIST_TOP;
+        let mut out = Vec::new();
+        for r in 0..st.view.len().saturating_sub(st.scroll) {
+            let vi = st.scroll + r;
+            let Some(item) = st.items.get(st.view[vi]) else {
+                continue;
+            };
+            let stride = row_stride(item.kind);
+            if y + stride - ROW_GAP > limit {
+                break;
+            }
+            out.push((vi, y, stride, stride - ROW_GAP));
+            y += stride;
+        }
+        out
+    }
+
+    fn list_rows(st: &PanelState) -> usize {
+        row_layout(st, panel_h()).len()
+    }
+
+    /// 坐标命中的列表视图位置（`view_pos`）。右侧为滚动条预留命中区。
+    fn row_hit(st: &PanelState, x: i32, y: i32) -> Option<usize> {
+        if x < 12 || x > panel_w() - 16 {
+            return None;
+        }
+        for &(vi, ry, stride, _) in &row_layout(st, panel_h()) {
+            if y >= ry && y < ry + stride {
+                return Some(vi);
+            }
+        }
+        None
+    }
+
+    /// 纵向滚动条几何 `(track_x, track_y, track_h, thumb_y, thumb_h, max_scroll)`；
+    /// 内容无需滚动时返回 `None`。轨道高度固定，拖动过程中不会随可见行变化而跳动。
+    fn scrollbar_geometry(st: &PanelState, h: i32) -> Option<(i32, i32, i32, i32, i32, usize)> {
+        let rows = row_layout(st, h).len();
+        if rows == 0 || st.view.len() <= rows {
+            return None;
+        }
+        let track_x = panel_w() - 10;
+        let track_y = LIST_TOP;
+        let track_h = (h - LIST_FOOTER_H - 8 - track_y).max(24);
+        let total = st.view.len() as i64;
+        let thumb_h = ((track_h as i64 * rows as i64 / total).max(24) as i32).min(track_h);
+        let max_scroll = st.view.len() - rows;
+        let thumb_y =
+            track_y + (track_h - thumb_h) * st.scroll.min(max_scroll) as i32 / max_scroll as i32;
+        Some((track_x, track_y, track_h, thumb_y, thumb_h, max_scroll))
+    }
+
+    /// 坐标是否命中纵向滚动条（含滑块与扩展命中区）。
+    fn in_scrollbar(x: i32, y: i32) -> bool {
+        let (_, h) = panel_size();
+        let geom = STATE.with(|c| scrollbar_geometry(&c.borrow(), h));
+        let Some((track_x, track_y, track_h, _, _, _)) = geom else {
+            return false;
+        };
+        let hit_left = track_x + SCROLLBAR_TRACK_W / 2 - SCROLLBAR_HIT_W / 2;
+        x >= hit_left && x < hit_left + SCROLLBAR_HIT_W && y >= track_y && y < track_y + track_h
+    }
+
+    /// 由滑块顶部客户区 y 坐标反算 `scroll`（视图位置索引）。
+    fn scroll_from_thumb_y(st: &PanelState, h: i32, thumb_y: i32) -> Option<usize> {
+        let (_, track_y, track_h, _, thumb_h, max_scroll) = scrollbar_geometry(st, h)?;
+        let span = track_h - thumb_h;
+        if span <= 0 {
+            return Some(0);
+        }
+        let ratio = (thumb_y - track_y).clamp(0, span) as f32 / span as f32;
+        Some((ratio * max_scroll as f32).round() as usize)
     }
 
     /// 坐标是否位于面板右下角缩放手柄区域。
@@ -312,6 +423,8 @@ mod platform {
         prev_fg: HWND,
         /// 拖动中：起点光标坐标 + 窗口左上角坐标。
         drag: Option<(POINT, i32, i32)>,
+        /// 纵向滚动条拖动中：按下时光标 y 相对滑块顶部的抓取偏移。
+        scroll_drag: Option<i32>,
         /// 右下角缩放中：起点光标坐标 + 起始宽高。
         resize: Option<(POINT, i32, i32)>,
         /// 鼠标当前是否悬停在右下角缩放手柄上。
@@ -350,6 +463,7 @@ mod platform {
                 skip_seq: None,
                 prev_fg: ptr::null_mut(),
                 drag: None,
+                scroll_drag: None,
                 resize: None,
                 resize_hover: false,
                 modal_open: false,
@@ -367,9 +481,28 @@ mod platform {
         }
     }
 
-    /// 详情浮窗文本内容（独立小窗口绘制）。
+    /// 详情浮窗内容（独立小窗口绘制；图片条目附带大图路径）。
+    #[derive(Clone)]
     struct TipData {
         text: String,
+        image: Option<PathBuf>,
+    }
+
+    /// 缩略图 / 封面位图缓存：键为文件路径，值为 HBITMAP（失败时缓存 None 避免重复解析）。
+    #[derive(Default)]
+    struct ThumbCache {
+        entries: HashMap<String, Option<*mut c_void>>,
+        lru: VecDeque<String>,
+    }
+
+    impl Drop for ThumbCache {
+        fn drop(&mut self) {
+            for bmp in self.entries.values().flatten() {
+                unsafe {
+                    DeleteObject(*bmp);
+                }
+            }
+        }
     }
 
     static TIP_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -381,7 +514,239 @@ mod platform {
         /// IME 定位重入保护：`ImmSetCompositionWindow` 等调用可能同步触发
         /// `WM_IME_*` 消息，若处理函数再次定位会无限递归导致线程栈溢出。
         static IME_PLACING: Cell<bool> = const { Cell::new(false) };
-        static TIP_DATA: RefCell<TipData> = RefCell::new(TipData { text: String::new() });
+        static TIP_DATA: RefCell<TipData> = RefCell::new(TipData {
+            text: String::new(),
+            image: None,
+        });
+        static THUMB_CACHE: RefCell<ThumbCache> = RefCell::new(ThumbCache::default());
+    }
+
+    ///  Shell 属性系统读取图片 / 视频宽高与时长（Explorer 使用的元数据，无需解码媒体）。
+    fn read_media_meta(path: &Path, is_video: bool) -> Option<ClipMediaMeta> {
+        let wide_path: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let store: IPropertyStore = SHGetPropertyStoreFromParsingName(
+                windows::core::PCWSTR(wide_path.as_ptr()),
+                None,
+                GPS_BESTEFFORT | GPS_DELAYCREATION,
+            )
+            .ok()?;
+            let get_u32 = |key: *const WinFoundation::PROPERTYKEY| -> Option<u32> {
+                let mut pv: windows::Win32::System::Com::StructuredStorage::PROPVARIANT =
+                    std::mem::zeroed();
+                let ok = store.GetValue(key).ok().and_then(|v| {
+                    pv = v;
+                    PropVariantGetUInt32Elem(&pv, 0).ok()
+                });
+                let _ = PropVariantClear(&mut pv);
+                ok
+            };
+            let mut meta = ClipMediaMeta {
+                file_name: path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+                ..Default::default()
+            };
+            if is_video {
+                meta.width = get_u32(&PKEY_Video_FrameWidth).unwrap_or(0);
+                meta.height = get_u32(&PKEY_Video_FrameHeight).unwrap_or(0);
+                let mut pv: windows::Win32::System::Com::StructuredStorage::PROPVARIANT =
+                    std::mem::zeroed();
+                let duration = store.GetValue(&PKEY_Media_Duration).ok().and_then(|v| {
+                    pv = v;
+                    PropVariantGetUInt64Elem(&pv, 0).ok()
+                });
+                let _ = PropVariantClear(&mut pv);
+                // PKEY_Media_Duration 单位为 100 纳秒。
+                meta.duration_secs = duration.map(|v| (v / 10_000_000) as u32).unwrap_or(0);
+            } else {
+                meta.width = get_u32(&PKEY_Image_HorizontalSize).unwrap_or(0);
+                meta.height = get_u32(&PKEY_Image_VerticalSize).unwrap_or(0);
+            }
+            Some(meta)
+        }
+    }
+
+    /// 格式化时长为 `mm:ss` / `hh:mm:ss`。
+    fn format_duration(secs: u32) -> String {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        if h > 0 {
+            format!("{h:02}:{m:02}:{s:02}")
+        } else {
+            format!("{m:02}:{s:02}")
+        }
+    }
+
+    /// 组合图片 / 视频右侧信息行（长宽 · 时长）。
+    fn media_detail_text(meta: &ClipMediaMeta, is_video: bool) -> String {
+        let mut out = String::new();
+        if meta.width > 0 && meta.height > 0 {
+            out.push_str(&format!("{} × {}", meta.width, meta.height));
+        }
+        if is_video && meta.duration_secs > 0 {
+            if !out.is_empty() {
+                out.push_str("  ·  ");
+            }
+            out.push_str(&format_duration(meta.duration_secs));
+        }
+        if out.is_empty() {
+            out.push_str(if is_video { "视频" } else { "图片" });
+        }
+        out
+    }
+
+    /// 通过 Shell 缩略图提供程序或 BMP 直接加载获取缩略图 / 封面（HBITMAP）。
+    fn extract_thumb(path: &Path) -> Option<*mut c_void> {
+        let wide_path: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(windows::core::PCWSTR(wide_path.as_ptr()), None)
+                    .ok()?;
+            let size = WinFoundation::SIZE {
+                cx: TIP_IMAGE_MAX_W,
+                cy: TIP_IMAGE_MAX_H,
+            };
+            let flags = SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_SCALEUP;
+            if let Ok(bmp) = factory.GetImage(size, flags) {
+                if !bmp.0.is_null() {
+                    return Some(bmp.0);
+                }
+            }
+            // BMP 截图回退：Shell 未安装缩略图提供程序时直接从文件加载。
+            if path.extension().and_then(|e| e.to_str()) == Some("bmp") {
+                let h = LoadImageW(
+                    ptr::null_mut(),
+                    wide_path.as_ptr(),
+                    IMAGE_BITMAP,
+                    0,
+                    0,
+                    LR_LOADFROMFILE,
+                );
+                if !h.is_null() {
+                    return Some(h as *mut c_void);
+                }
+            }
+            None
+        }
+    }
+
+    // 防止 Shell COM 缩略图提供程序在 STA 中泵送消息时重入解码。
+    thread_local! {
+        static THUMB_BUSY: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// 获取并缓存路径对应的缩略图 HBITMAP；缓存命中不重复解码。
+    fn cached_thumb(path: &Path) -> Option<*mut c_void> {
+        if THUMB_BUSY.with(|c| c.get()) {
+            return None;
+        }
+        let key = path.to_string_lossy().into_owned();
+        THUMB_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(&hit) = cache.entries.get(&key) {
+                // 更新 LRU 顺序。
+                if let Some(pos) = cache.lru.iter().position(|k| k == &key) {
+                    cache.lru.remove(pos);
+                }
+                cache.lru.push_back(key.clone());
+                return hit;
+            }
+            THUMB_BUSY.with(|c| c.set(true));
+            let bmp = extract_thumb(path);
+            THUMB_BUSY.with(|c| c.set(false));
+            cache.entries.insert(key.clone(), bmp);
+            cache.lru.push_back(key);
+            while cache.entries.len() > THUMB_CACHE_MAX {
+                if let Some(old) = cache.lru.pop_front() {
+                    if let Some(Some(h)) = cache.entries.remove(&old) {
+                        unsafe {
+                            DeleteObject(h);
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            bmp
+        })
+    }
+
+    /// 按纵横比将 HBITMAP 缩放绘制到目标矩形内（居中留边），用于条目缩略图与悬停大图。
+    unsafe fn draw_hbitmap_fit(hdc: *mut c_void, bmp: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            let mut obj: BITMAP = std::mem::zeroed();
+            if GetObjectW(
+                bmp as _,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut obj as *mut _ as _,
+            ) == 0
+                || obj.bmWidth <= 0
+                || obj.bmHeight <= 0
+            {
+                return;
+            }
+            let src = CreateCompatibleDC(hdc);
+            if src.is_null() {
+                return;
+            }
+            let old = SelectObject(src, bmp as _);
+            let scale = (w as f32 / obj.bmWidth as f32).min(h as f32 / obj.bmHeight as f32);
+            let dw = (obj.bmWidth as f32 * scale).round().max(1.0) as i32;
+            let dh = (obj.bmHeight as f32 * scale).round().max(1.0) as i32;
+            let dx = x + (w - dw) / 2;
+            let dy = y + (h - dh) / 2;
+            SetStretchBltMode(hdc, HALFTONE);
+            SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
+            StretchBlt(
+                hdc,
+                dx,
+                dy,
+                dw,
+                dh,
+                src,
+                0,
+                0,
+                obj.bmWidth,
+                obj.bmHeight,
+                SRCCOPY,
+            );
+            SelectObject(src, old);
+            DeleteDC(src);
+        }
+    }
+
+    /// 悬停大图的实际绘制尺寸（保持纵横比，不超过上限）。
+    fn thumb_display_size(bmp: *mut c_void, max_w: i32, max_h: i32) -> (i32, i32) {
+        unsafe {
+            let mut obj: BITMAP = std::mem::zeroed();
+            if GetObjectW(
+                bmp as _,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut obj as *mut _ as _,
+            ) == 0
+                || obj.bmWidth <= 0
+                || obj.bmHeight <= 0
+            {
+                return (0, 0);
+            }
+            let scale = (max_w as f32 / obj.bmWidth as f32).min(max_h as f32 / obj.bmHeight as f32);
+            (
+                (obj.bmWidth as f32 * scale).round().max(1.0) as i32,
+                (obj.bmHeight as f32 * scale).round().max(1.0) as i32,
+            )
+        }
     }
 
     fn estimate_state_bytes(st: &PanelState) -> u64 {
@@ -446,7 +811,7 @@ mod platform {
             if st.selected >= st.view.len() {
                 st.selected = st.view.len() - 1;
             }
-            let max_scroll = st.view.len().saturating_sub(list_rows());
+            let max_scroll = st.view.len().saturating_sub(list_rows(st));
             if st.scroll > max_scroll {
                 st.scroll = max_scroll;
             }
@@ -523,17 +888,25 @@ mod platform {
     }
 
     fn ensure_selected_visible(st: &mut PanelState) {
-        let rows = list_rows();
-        if st.selected < st.scroll {
+        let mut layout = row_layout(st, panel_h());
+        if layout.is_empty() {
+            return;
+        }
+        if st.selected < layout[0].0 {
             st.scroll = st.selected;
+            layout = row_layout(st, panel_h());
         }
-        if st.selected >= st.scroll + rows {
-            st.scroll = st.selected + 1 - rows;
+        while layout.last().is_some_and(|&(vi, _, _, _)| st.selected > vi)
+            && st.view.len() > layout.len()
+        {
+            st.scroll += 1;
+            layout = row_layout(st, panel_h());
         }
-        let max_scroll = st.view.len().saturating_sub(rows);
-        if st.scroll > max_scroll {
-            st.scroll = max_scroll;
+        if layout.is_empty() {
+            return;
         }
+        let max_scroll = st.view.len().saturating_sub(layout.len());
+        st.scroll = st.scroll.min(max_scroll);
     }
 
     fn settings_button_x() -> i32 {
@@ -607,7 +980,8 @@ mod platform {
 
     /// 当前鼠标位置对应的悬停目标（分组标签或列表条目）。
     fn hover_at(st: &PanelState, x: i32, y: i32) -> Option<HoverTarget> {
-        if !st.visible || st.context_menu.is_some() || st.drag.is_some() {
+        if !st.visible || st.context_menu.is_some() || st.drag.is_some() || st.scroll_drag.is_some()
+        {
             return None;
         }
         if y >= TAB_Y && y <= TAB_Y + TAB_H {
@@ -619,48 +993,78 @@ mod platform {
             }
             return None;
         }
-        let rows = list_rows();
-        if y >= LIST_TOP && y < LIST_TOP + rows as i32 * ROW_H && x >= 12 && x <= panel_w() - 12 {
-            let row = ((y - LIST_TOP) / ROW_H) as usize;
-            if row < rows {
-                let pos = st.scroll + row;
-                if pos < st.view.len() {
-                    return Some(HoverTarget::Row(pos));
-                }
-            }
-        }
-        None
+        row_hit(st, x, y).map(HoverTarget::Row)
     }
 
-    /// 悬停目标的详情文本：列表条目显示完整内容，分组标签显示分组名与内容概要。
-    fn tip_content(st: &PanelState, target: HoverTarget) -> Option<String> {
+    /// 悬停目标详情：图片 / 视频附带大图预览路径，文件显示文件列表，目录显示完整路径。
+    fn tip_content(st: &PanelState, target: HoverTarget) -> Option<TipData> {
         match target {
             HoverTarget::Row(pos) => {
                 let item = st.items.get(*st.view.get(pos)?)?;
-                let mut out = String::new();
-                if item.pinned {
-                    let name = item.name.trim();
-                    if !name.is_empty() {
-                        out.push_str(name);
-                        out.push('\n');
+                let paths: Vec<String> = if item.paths.is_empty() {
+                    vec![item.text.clone()]
+                } else {
+                    item.paths.clone()
+                };
+                match item.kind {
+                    ClipKind::Image | ClipKind::Video => {
+                        let meta = item.media_info();
+                        let name = if meta.file_name.is_empty() {
+                            item.display_text()
+                        } else {
+                            meta.file_name.clone()
+                        };
+                        let mut text = name;
+                        text.push('\n');
+                        text.push_str(&media_detail_text(&meta, item.kind == ClipKind::Video));
+                        Some(TipData {
+                            text,
+                            image: item.thumb_path(&st.root),
+                        })
+                    }
+                    ClipKind::File => {
+                        let mut text = if paths.len() > 1 {
+                            format!("文件列表（{} 项）", paths.len())
+                        } else {
+                            "文件".to_string()
+                        };
+                        for p in &paths {
+                            text.push('\n');
+                            text.push_str(p);
+                        }
+                        Some(TipData { text, image: None })
+                    }
+                    ClipKind::Dir => {
+                        let mut text = paths.join("\n");
+                        if text.trim().is_empty() {
+                            text = item.display_text();
+                        }
+                        Some(TipData { text, image: None })
+                    }
+                    ClipKind::Text => {
+                        let mut out = String::new();
+                        if item.pinned {
+                            let name = item.name.trim();
+                            if !name.is_empty() {
+                                out.push_str(name);
+                                out.push('\n');
+                            }
+                        }
+                        let body = item.text.trim();
+                        if body.is_empty() {
+                            out.push_str(&item.display_text());
+                        } else {
+                            out.push_str(body);
+                        }
+                        if out.is_empty() {
+                            out.push_str("（无内容）");
+                        }
+                        Some(TipData {
+                            text: out,
+                            image: None,
+                        })
                     }
                 }
-                let body = item.text.trim();
-                if body.is_empty() {
-                    out.push_str(&item.display_text());
-                } else if body.starts_with("视频")
-                    || body.starts_with("目录")
-                    || body.starts_with("文件")
-                    || item.kind == ClipKind::Text
-                {
-                    out.push_str(body);
-                } else {
-                    out.push_str(&item.display_text());
-                }
-                if out.is_empty() {
-                    out.push_str("（无内容）");
-                }
-                Some(out)
             }
             HoverTarget::Tab(i) => {
                 let g = st.groups.get(i)?;
@@ -683,7 +1087,10 @@ mod platform {
                         out.push_str("\n…");
                     }
                 }
-                Some(out)
+                Some(TipData {
+                    text: out,
+                    image: None,
+                })
             }
         }
     }
@@ -697,47 +1104,72 @@ mod platform {
                     .map(|&(tx, tw)| (tx, TAB_Y, tw, TAB_H))
                     .unwrap_or((12, TAB_Y, 80, TAB_H))
             }
-            HoverTarget::Row(pos) => {
-                let row = pos.saturating_sub(st.scroll);
-                let y = LIST_TOP + row as i32 * ROW_H;
-                (12, y, panel_w() - 24, ROW_H - ROW_GAP)
-            }
+            HoverTarget::Row(pos) => row_layout(st, panel_h())
+                .into_iter()
+                .find(|&(vi, _, _, _)| vi == pos)
+                .map(|(_, y, _, rh)| (12, y, panel_w() - 24, rh))
+                .unwrap_or((12, LIST_TOP, panel_w() - 24, ROW_H - ROW_GAP)),
         }
     }
 
-    /// 按固定宽度自动换行测量详情浮窗高度（最多 15 行，高度自适应）。
-    fn measure_tip_size(text: &str) -> (i32, i32) {
-        unsafe {
-            let hdc = GetDC(ptr::null_mut());
-            let mut text_h = TIP_LINE_H;
-            if !hdc.is_null() {
-                let face = wide("Microsoft YaHei UI");
-                let font = make_font(-14, 400, &face);
-                let old = SelectObject(hdc, font);
-                let wtext = wide(text);
-                let mut rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: TIP_W - TIP_PAD_X * 2,
-                    bottom: 0,
-                };
-                DrawTextW(
-                    hdc,
-                    wtext.as_ptr(),
-                    -1,
-                    &mut rc,
-                    DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
-                );
-                SelectObject(hdc, old);
-                DeleteObject(font);
-                ReleaseDC(ptr::null_mut(), hdc);
-                if rc.bottom > 0 {
-                    text_h = rc.bottom;
+    /// 按浮窗内容（可选大图 + 说明文本）测量自适应尺寸。
+    fn measure_tip_size(data: &TipData) -> (i32, i32) {
+        let (img_w, img_h) = data
+            .image
+            .as_deref()
+            .and_then(|p| cached_thumb(p))
+            .map(|bmp| thumb_display_size(bmp, TIP_IMAGE_MAX_W, TIP_IMAGE_MAX_H))
+            .unwrap_or((0, 0));
+        let content_w = TIP_W.max(img_w).max(240);
+        let max_lines = if data.text.starts_with("文件列表")
+            || data.text.contains(":\\")
+            || data.text.contains('/')
+        {
+            TIP_FILE_MAX_LINES
+        } else {
+            TIP_MAX_LINES
+        };
+        let mut text_h = TIP_LINE_H;
+        if !data.text.is_empty() {
+            unsafe {
+                let hdc = GetDC(ptr::null_mut());
+                if !hdc.is_null() {
+                    let face = wide("Microsoft YaHei UI");
+                    let font = make_font(-14, 400, &face);
+                    let old = SelectObject(hdc, font);
+                    let wtext = wide(&data.text);
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: content_w,
+                        bottom: 0,
+                    };
+                    DrawTextW(
+                        hdc,
+                        wtext.as_ptr(),
+                        -1,
+                        &mut rc,
+                        DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+                    );
+                    SelectObject(hdc, old);
+                    DeleteObject(font);
+                    ReleaseDC(ptr::null_mut(), hdc);
+                    if rc.bottom > 0 {
+                        text_h = rc.bottom;
+                    }
                 }
             }
-            let lines = ((text_h + TIP_LINE_H - 1) / TIP_LINE_H).clamp(1, TIP_MAX_LINES);
-            (TIP_W, lines * TIP_LINE_H + TIP_PAD_Y * 2)
         }
+        let lines = ((text_h + TIP_LINE_H - 1) / TIP_LINE_H).clamp(1, max_lines);
+        let gap = if img_h > 0 && !data.text.is_empty() {
+            8
+        } else {
+            0
+        };
+        (
+            content_w + TIP_PAD_X * 2,
+            (img_h + gap + lines * TIP_LINE_H + TIP_PAD_Y * 2).max(TIP_LINE_H * 2),
+        )
     }
 
     fn hide_tooltip() {
@@ -759,19 +1191,25 @@ mod platform {
     fn show_tooltip(hwnd: HWND, target: HoverTarget) {
         let prepared = STATE.with(|c| {
             let st = c.borrow();
-            let text = tip_content(&st, target)?;
+            let data = tip_content(&st, target)?;
             let anchor = hover_anchor_rect(&st, target);
-            Some((text, anchor))
+            Some((data, anchor))
         });
         let tip_raw = TIP_HWND.load(Ordering::Acquire);
-        let Some((text, (ax, ay, aw, ah))) = prepared else {
+        let Some((mut data, (ax, ay, aw, ah))) = prepared else {
             hide_tooltip();
             return;
         };
         if tip_raw == 0 {
             return;
         }
-        let (w, h) = measure_tip_size(&text);
+        // 在 STATE 借用之外加载缩略图，避免 COM 泵送消息造成的重入借用。
+        if let Some(path) = &data.image {
+            if cached_thumb(path).is_none() {
+                data.image = None;
+            }
+        }
+        let (mut w, mut h) = measure_tip_size(&data);
         let (panel_left, panel_top, panel_right, panel_bottom) = unsafe {
             let mut rc: RECT = std::mem::zeroed();
             if GetWindowRect(hwnd, &mut rc) == 0 {
@@ -803,6 +1241,8 @@ mod platform {
             };
         let margin = 8;
         let gap = 6;
+        w = w.min((work_right - work_left - margin * 2).max(160));
+        h = h.min((work_bottom - work_top - margin * 2).max(80));
         let space_above = anchor_top - work_top;
         let space_below = work_bottom - anchor_bottom;
         let y = if space_below >= h + gap + margin {
@@ -819,7 +1259,7 @@ mod platform {
             (work_right - w - margin).max(work_left + margin),
         );
         TIP_DATA.with(|c| {
-            c.borrow_mut().text = text;
+            *c.borrow_mut() = data;
         });
         unsafe {
             let tip = tip_raw as HWND;
@@ -860,17 +1300,31 @@ mod platform {
                     fill_round_rect(hdc, 1, 1, w - 2, h - 2, (RADIUS - 1).max(1), COL_PANEL_2);
                     let face = wide("Microsoft YaHei UI");
                     let font = make_font(-14, 400, &face);
-                    let text = TIP_DATA.with(|c| c.borrow().text.clone());
-                    if !text.is_empty() {
+                    let data = TIP_DATA.with(|c| c.borrow().clone());
+                    let content_w = (w - TIP_PAD_X * 2).max(1);
+                    let mut text_top = TIP_PAD_Y;
+                    if let Some(path) = &data.image {
+                        if let Some(bmp) = cached_thumb(path) {
+                            let (iw, ih) =
+                                thumb_display_size(bmp, TIP_IMAGE_MAX_W, TIP_IMAGE_MAX_H);
+                            if iw > 0 && ih > 0 {
+                                let ix = TIP_PAD_X + (content_w - iw) / 2;
+                                fill_round_rect(hdc, ix, TIP_PAD_Y, iw, ih, RADIUS, COL_ROW);
+                                draw_hbitmap_fit(hdc, bmp, ix, TIP_PAD_Y, iw, ih);
+                                text_top += ih + 8;
+                            }
+                        }
+                    }
+                    if !data.text.is_empty() && text_top < h - TIP_PAD_Y {
                         let mut t_rc = RECT {
                             left: TIP_PAD_X,
-                            top: TIP_PAD_Y,
+                            top: text_top,
                             right: w - TIP_PAD_X,
                             bottom: h - TIP_PAD_Y,
                         };
                         draw_text(
                             hdc,
-                            &text,
+                            &data.text,
                             &mut t_rc,
                             COL_TEXT,
                             font,
@@ -995,7 +1449,13 @@ mod platform {
         static PANEL_FONTS: RefCell<Option<PanelFonts>> = const { RefCell::new(None) };
     }
 
-    fn panel_fonts() -> (*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void) {
+    fn panel_fonts() -> (
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) {
         PANEL_FONTS.with(|cell| {
             let mut slot = cell.borrow_mut();
             let fonts = slot.get_or_insert_with(|| {
@@ -1075,7 +1535,6 @@ mod platform {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let wdc = BeginPaint(hwnd, &mut ps);
             let (w, h) = panel_size();
-            let rows = list_rows_for_height(h);
             // 双缓冲：整帧先绘制到内存位图再一次性拷贝到窗口，避免拖动缩放时逐项绘制闪烁。
             let memdc = CreateCompatibleDC(wdc);
             let bmp = CreateCompatibleBitmap(wdc, w.max(1), h.max(1));
@@ -1088,6 +1547,22 @@ mod platform {
             let hdc = if use_mem { memdc } else { wdc };
             fill_rect(hdc, 0, 0, w, h, COL_BG);
             let (font_item, font_list, font_small, font_tab, font_symbol) = panel_fonts();
+            // 在 STATE 借用之外预加载当前可见行的缩略图（Shell COM 可能泵送消息）。
+            let thumb_paths: Vec<PathBuf> = STATE.with(|cell| {
+                let st = cell.borrow();
+                row_layout(&st, h)
+                    .into_iter()
+                    .filter_map(|(vi, _, _, _)| {
+                        let item = st.items.get(st.view[vi])?;
+                        (matches!(item.kind, ClipKind::Image | ClipKind::Video))
+                            .then(|| item.thumb_path(&st.root))
+                            .flatten()
+                    })
+                    .collect()
+            });
+            for p in &thumb_paths {
+                let _ = cached_thumb(p);
+            }
 
             STATE.with(|cell| {
                 let st = cell.borrow();
@@ -1201,35 +1676,23 @@ mod platform {
                         .get(st.active)
                         .map(|g| g.id == DEFAULT_GROUP_ID)
                         .unwrap_or(false);
-                    for r in 0..rows {
-                        let vi = st.scroll + r;
-                        if vi >= st.view.len() {
-                            break;
-                        }
+                    let layout = row_layout(&st, h);
+                    for &(vi, y, _, rh) in &layout {
                         let Some(item) = st.items.get(st.view[vi]) else {
                             continue;
                         };
-                        let y = LIST_TOP + r as i32 * ROW_H;
                         let selected = vi == st.selected;
                         let checked = !st.selection.is_empty()
                             && st.selection.iter().any(|id| id == &item.id);
                         if checked {
                             // 选择模式：强调色描边 + 选中底色 + 右侧对勾。
-                            fill_round_rect(
-                                hdc,
-                                12,
-                                y,
-                                w - 24,
-                                ROW_H - ROW_GAP,
-                                RADIUS,
-                                COL_ACCENT,
-                            );
+                            fill_round_rect(hdc, 12, y, w - 24, rh, RADIUS, COL_ACCENT);
                             fill_round_rect(
                                 hdc,
                                 13,
                                 y + 1,
                                 w - 26,
-                                ROW_H - ROW_GAP - 2,
+                                rh - 2,
                                 (RADIUS - 1).max(1),
                                 COL_SELECTED,
                             );
@@ -1239,7 +1702,7 @@ mod platform {
                                 12,
                                 y,
                                 w - 24,
-                                ROW_H - ROW_GAP,
+                                rh,
                                 RADIUS,
                                 if selected { COL_SELECTED } else { COL_ROW },
                             );
@@ -1286,41 +1749,116 @@ mod platform {
                             font_small,
                             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                         );
-                        // 默认分组显示完整内容（短语带名称）；其他分组仅显示快捷短语名称。
-                        let text = if in_default {
-                            let name = item.name.trim();
-                            if item.pinned && !name.is_empty() {
-                                format!("{name}：{}", item.display_text())
-                            } else {
-                                item.display_text()
-                            }
+                        let text_color = if selected || checked {
+                            COL_TEXT
                         } else {
-                            item.phrase_title()
+                            COL_TEXT_DIM
                         };
-                        let mut t_rc = RECT {
-                            left: 90,
-                            top: y,
-                            right: if checked { w - 48 } else { w - 28 },
-                            bottom: y + ROW_H - ROW_GAP,
-                        };
-                        draw_text(
-                            hdc,
-                            &text,
-                            &mut t_rc,
-                            if selected || checked {
-                                COL_TEXT
+                        let text_right = if checked { w - 48 } else { w - 28 };
+                        if matches!(item.kind, ClipKind::Image | ClipKind::Video) {
+                            // 图片 / 视频加高行：左侧缩略图 / 视频封面，右侧名称 + 长宽 / 时长。
+                            fill_round_rect(
+                                hdc,
+                                THUMB_X,
+                                y + 8,
+                                THUMB_W,
+                                THUMB_H,
+                                RADIUS,
+                                COL_PANEL_2,
+                            );
+                            if let Some(path) = item.thumb_path(&st.root) {
+                                if let Some(bmp) = cached_thumb(&path) {
+                                    draw_hbitmap_fit(
+                                        hdc,
+                                        bmp,
+                                        THUMB_X + 2,
+                                        y + 10,
+                                        THUMB_W - 4,
+                                        THUMB_H - 4,
+                                    );
+                                }
+                            }
+                            let meta = item.media_info();
+                            let name = if meta.file_name.is_empty() {
+                                item.display_text()
                             } else {
-                                COL_TEXT_DIM
-                            },
-                            font_list,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                        );
+                                meta.file_name.clone()
+                            };
+                            let tx = THUMB_X + THUMB_W + 10;
+                            let mut n_rc = RECT {
+                                left: tx,
+                                top: y + 4,
+                                right: text_right,
+                                bottom: y + 36,
+                            };
+                            draw_text(
+                                hdc,
+                                &name,
+                                &mut n_rc,
+                                text_color,
+                                font_list,
+                                DT_LEFT
+                                    | DT_VCENTER
+                                    | DT_SINGLELINE
+                                    | DT_NOPREFIX
+                                    | DT_END_ELLIPSIS,
+                            );
+                            let detail = media_detail_text(&meta, item.kind == ClipKind::Video);
+                            let mut d_rc = RECT {
+                                left: tx,
+                                top: y + 36,
+                                right: text_right,
+                                bottom: y + rh - 4,
+                            };
+                            draw_text(
+                                hdc,
+                                &detail,
+                                &mut d_rc,
+                                COL_MUTED,
+                                font_small,
+                                DT_LEFT
+                                    | DT_VCENTER
+                                    | DT_SINGLELINE
+                                    | DT_NOPREFIX
+                                    | DT_END_ELLIPSIS,
+                            );
+                        } else {
+                            // 默认分组显示完整内容（短语带名称）；其他分组仅显示快捷短语名称。
+                            let text = if in_default {
+                                let name = item.name.trim();
+                                if item.pinned && !name.is_empty() {
+                                    format!("{name}：{}", item.display_text())
+                                } else {
+                                    item.display_text()
+                                }
+                            } else {
+                                item.phrase_title()
+                            };
+                            let mut t_rc = RECT {
+                                left: 90,
+                                top: y,
+                                right: text_right,
+                                bottom: y + rh,
+                            };
+                            draw_text(
+                                hdc,
+                                &text,
+                                &mut t_rc,
+                                text_color,
+                                font_list,
+                                DT_LEFT
+                                    | DT_VCENTER
+                                    | DT_SINGLELINE
+                                    | DT_NOPREFIX
+                                    | DT_END_ELLIPSIS,
+                            );
+                        }
                         if checked {
                             let mut ck_rc = RECT {
                                 left: w - 46,
                                 top: y,
                                 right: w - 26,
-                                bottom: y + ROW_H - ROW_GAP,
+                                bottom: y + rh,
                             };
                             draw_text(
                                 hdc,
@@ -1332,16 +1870,32 @@ mod platform {
                             );
                         }
                     }
-                    if st.view.len() > rows {
-                        let track_x = w - 10;
-                        let track_y = LIST_TOP;
-                        let track_h = rows as i32 * ROW_H - 8;
-                        fill_round_rect(hdc, track_x, track_y, 4, track_h, 2, COL_PANEL_2);
-                        let thumb_h = (track_h as usize * rows / st.view.len()).max(24) as i32;
-                        let max_scroll = st.view.len() - rows;
-                        let thumb_y = track_y
-                            + (track_h - thumb_h) * st.scroll as i32 / max_scroll.max(1) as i32;
-                        fill_round_rect(hdc, track_x, thumb_y, 4, thumb_h, 2, COL_ACCENT);
+                    if let Some((track_x, track_y, track_h, thumb_y, thumb_h, _)) =
+                        scrollbar_geometry(&st, h)
+                    {
+                        fill_round_rect(
+                            hdc,
+                            track_x,
+                            track_y,
+                            SCROLLBAR_TRACK_W,
+                            track_h,
+                            2,
+                            COL_PANEL_2,
+                        );
+                        let thumb_color = if st.scroll_drag.is_some() {
+                            COL_TEXT
+                        } else {
+                            COL_ACCENT
+                        };
+                        fill_round_rect(
+                            hdc,
+                            track_x,
+                            thumb_y,
+                            SCROLLBAR_TRACK_W,
+                            thumb_h,
+                            2,
+                            thumb_color,
+                        );
                     }
                 }
 
@@ -1492,6 +2046,25 @@ mod platform {
         )
     }
 
+    fn is_image_ext(ext: &str) -> bool {
+        matches!(
+            ext,
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "bmp"
+                | "gif"
+                | "webp"
+                | "tif"
+                | "tiff"
+                | "ico"
+                | "heic"
+                | "heif"
+                | "avif"
+                | "svg"
+        )
+    }
+
     fn classify_path(path: &str) -> (ClipKind, String) {
         let p = Path::new(path);
         if p.is_dir() {
@@ -1504,6 +2077,8 @@ mod platform {
             .unwrap_or_default();
         if is_video_ext(&ext) {
             (ClipKind::Video, path.to_string())
+        } else if is_image_ext(&ext) {
+            (ClipKind::Image, path.to_string())
         } else {
             (ClipKind::File, path.to_string())
         }
@@ -1518,30 +2093,34 @@ mod platform {
             image_path,
             pinned: false,
             created_at: now_ms(),
+            ..Default::default()
         }
     }
 
-    fn drag_first_path(hdrop: HDROP) -> Option<String> {
+    /// 读取 CF_HDROP 中的全部路径。
+    fn drag_all_paths(hdrop: HDROP) -> Vec<String> {
         unsafe {
             let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, ptr::null_mut(), 0);
             if count == 0 {
-                return None;
+                return Vec::new();
             }
-            let len = DragQueryFileW(hdrop, 0, ptr::null_mut(), 0);
-            if len == 0 {
-                return None;
+            let mut out = Vec::with_capacity(count.min(256) as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                if got == 0 {
+                    continue;
+                }
+                let path = String::from_utf16_lossy(&buf[..got as usize]);
+                if !path.trim().is_empty() {
+                    out.push(path);
+                }
             }
-            let mut buf = vec![0u16; len as usize + 1];
-            let got = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32);
-            if got == 0 {
-                return None;
-            }
-            let path = String::from_utf16_lossy(&buf[..got as usize]);
-            if path.trim().is_empty() {
-                None
-            } else {
-                Some(path)
-            }
+            out
         }
     }
 
@@ -1593,12 +2172,60 @@ mod platform {
         file.extend_from_slice(&((14 + header_size) as u32).to_le_bytes());
         file.extend_from_slice(&dib[..dib_len]);
         std::fs::write(&path, &file).ok()?;
-        let text = if width != 0 || height != 0 {
-            format!("图片 {}×{}", width.abs(), height.abs())
+        let w = width.unsigned_abs();
+        let h = height.unsigned_abs();
+        let text = if w != 0 || h != 0 {
+            format!("图片 {w}×{h}")
         } else {
             "图片".to_string()
         };
-        Some(new_item(ClipKind::Image, text, rel))
+        let mut item = new_item(ClipKind::Image, text, rel.clone());
+        item.media = Some(ClipMediaMeta {
+            file_name: name,
+            width: w,
+            height: h,
+            duration_secs: 0,
+        });
+        Some(item)
+    }
+
+    /// 按路径列表的整体类型生成条目：全部为目录记为目录；含视频记为视频；含图片记为图片；
+    /// 其余记为文件。同时采集图片 / 视频的名称、长宽与时长元数据。
+    fn item_from_paths(paths: Vec<String>) -> Option<ClipItem> {
+        let first = paths.first()?.clone();
+        let kinds: Vec<ClipKind> = paths.iter().map(|p| classify_path(p).0).collect();
+        let kind = if kinds.iter().all(|&k| k == ClipKind::Dir) {
+            ClipKind::Dir
+        } else if kinds.contains(&ClipKind::Video) {
+            ClipKind::Video
+        } else if kinds.contains(&ClipKind::Image) {
+            ClipKind::Image
+        } else {
+            ClipKind::File
+        };
+        let mut item = new_item(kind, first.clone(), String::new());
+        item.paths = paths.clone();
+        if matches!(kind, ClipKind::Image | ClipKind::Video) {
+            // 取第一个匹配类型的路径作为预览与元数据来源。
+            let media_path = paths
+                .iter()
+                .zip(kinds.iter())
+                .find(|&(_, &k)| k == kind)
+                .map(|(p, _)| PathBuf::from(p));
+            if let Some(p) = media_path {
+                item.media = read_media_meta(&p, kind == ClipKind::Video).or_else(|| {
+                    Some(ClipMediaMeta {
+                        file_name: p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        ..Default::default()
+                    })
+                });
+            }
+        }
+        Some(item)
     }
 
     /// 读取当前剪贴板内容为一条记录（调用方需已打开剪贴板）。
@@ -1608,9 +2235,9 @@ mod platform {
             if IsClipboardFormatAvailable(CF_FMT_HDROP) != 0 {
                 let h = GetClipboardData(CF_FMT_HDROP);
                 if !h.is_null() {
-                    if let Some(path) = drag_first_path(h as HDROP) {
-                        let (kind, text) = classify_path(&path);
-                        return Some(new_item(kind, text, String::new()));
+                    let paths = drag_all_paths(h as HDROP);
+                    if let Some(item) = item_from_paths(paths) {
+                        return Some(item);
                     }
                 }
             }
@@ -1649,8 +2276,8 @@ mod platform {
                             let trimmed = text.trim();
                             if !trimmed.contains(['\n', '\r']) && Path::new(trimmed).exists() {
                                 let (kind, path_text) = classify_path(trimmed);
-                                if kind == ClipKind::Dir || kind == ClipKind::Video {
-                                    return Some(new_item(kind, path_text, String::new()));
+                                if kind != ClipKind::File {
+                                    return item_from_paths(vec![path_text]);
                                 }
                             }
                             return Some(new_item(ClipKind::Text, text, String::new()));
@@ -1747,7 +2374,12 @@ mod platform {
             match item.kind {
                 ClipKind::Text => set_unicode_unlocked(&item.text),
                 ClipKind::Image => {
-                    if let Some(path) = image_full_path(root, item) {
+                    // 来自文件的图片条目保留原路径粘贴（同时提供文本与文件拖放格式）。
+                    let src = Path::new(&item.text);
+                    if src.is_file() {
+                        set_hdrop_unlocked(&item.text);
+                        set_unicode_unlocked(&item.text);
+                    } else if let Some(path) = image_full_path(root, item) {
                         if let Ok(bytes) = std::fs::read(&path) {
                             if bytes.len() > 14 && &bytes[0..2] == b"BM" {
                                 set_dib_unlocked(&bytes[14..]);
@@ -1835,6 +2467,7 @@ mod platform {
             st.selected = 0;
             st.scroll = 0;
             st.drag = None;
+            st.scroll_drag = None;
             st.resize = None;
             st.resize_hover = false;
             st.modal_open = false;
@@ -2017,6 +2650,7 @@ mod platform {
                 st.scroll = 0;
                 st.notice = None;
                 st.drag = None;
+                st.scroll_drag = None;
                 st.resize = None;
                 st.resize_hover = false;
                 st.context_menu = None;
@@ -2458,9 +3092,9 @@ mod platform {
         if delta == 0 {
             return;
         }
-        let rows = list_rows();
         let changed = STATE.with(|cell| {
             let mut st = cell.borrow_mut();
+            let rows = list_rows(&st);
             if st.view.len() <= rows {
                 return false;
             }
@@ -2483,6 +3117,9 @@ mod platform {
 
     /// 判断坐标是否命中面板内的交互控件（分组标签栏空白处等非控件区域可拖动窗口）。
     fn hit_control(x: i32, y: i32) -> bool {
+        if in_scrollbar(x, y) {
+            return true;
+        }
         if y >= TAB_Y && y <= TAB_Y + TAB_H {
             let set_x = settings_button_x();
             if x >= set_x && x <= set_x + SET_W {
@@ -2494,15 +3131,11 @@ mod platform {
                 tabs.iter().any(|&(tx, tw)| x >= tx && x <= tx + tw)
             });
         }
-        let (w, h) = panel_size();
-        let rows = list_rows_for_height(h);
+        let (w, _) = panel_size();
         if y >= SEARCH_Y && y <= SEARCH_Y + SEARCH_H && x >= 12 && x <= w - 12 {
             return true;
         }
-        if y >= LIST_TOP && y < LIST_TOP + rows as i32 * ROW_H && x >= 12 && x <= w - 12 {
-            return true;
-        }
-        false
+        STATE.with(|c| row_hit(&c.borrow(), x, y).is_some())
     }
 
     fn on_click(hwnd: HWND, x: i32, y: i32) {
@@ -2547,76 +3180,66 @@ mod platform {
             return;
         }
         // 列表行点击：默认分组下 Ctrl / Shift + 左键进入选择模式；普通点击确认复制并隐藏面板。
-        let (w, h) = panel_size();
-        let rows = list_rows_for_height(h);
-        if y >= LIST_TOP && y < LIST_TOP + rows as i32 * ROW_H && x >= 12 && x <= w - 12 {
-            let row = ((y - LIST_TOP) / ROW_H) as usize;
-            if row < rows {
-                let (ctrl, shift) = unsafe {
-                    (
-                        GetAsyncKeyState(VK_CONTROL) < 0,
-                        GetAsyncKeyState(VK_SHIFT) < 0,
-                    )
-                };
-                // Some(Some(pos))：复制该条并隐藏；Some(None)：仅刷新选择状态。
-                let outcome: Option<Option<usize>> = STATE.with(|c| {
-                    let mut st = c.borrow_mut();
-                    let pos = st.scroll + row;
-                    if pos >= st.view.len() {
-                        return None;
-                    }
-                    // 仅 Ctrl / Shift 点击进入多选；不按修饰键的普通左键点击始终为选中并粘贴，
-                    // 同时退出多选模式（隐藏面板时会清空已选集合）。
-                    let selection_mode = is_default_active(&st) && (ctrl || shift);
-                    if !selection_mode {
-                        return Some(Some(pos));
-                    }
-                    let item_ix = *st.view.get(pos)?;
-                    let item_id = st.items.get(item_ix)?.id.clone();
-                    let prev_selected = st.selected;
-                    st.notice = None;
-                    if shift {
-                        let anchor = st
-                            .select_anchor
-                            .unwrap_or(prev_selected)
-                            .min(st.view.len().saturating_sub(1));
-                        let lo = anchor.min(pos);
-                        let hi = anchor.max(pos);
-                        let mut ids: Vec<String> = Vec::new();
-                        for vi in lo..=hi {
-                            if let Some(&ix) = st.view.get(vi) {
-                                if let Some(it) = st.items.get(ix) {
-                                    if !ids.contains(&it.id) {
-                                        ids.push(it.id.clone());
-                                    }
-                                }
+        let (ctrl, shift) = unsafe {
+            (
+                GetAsyncKeyState(VK_CONTROL) < 0,
+                GetAsyncKeyState(VK_SHIFT) < 0,
+            )
+        };
+        // Some(Some(pos))：复制该条并隐藏；Some(None)：仅刷新选择状态。
+        let outcome: Option<Option<usize>> = STATE.with(|c| {
+            let mut st = c.borrow_mut();
+            let pos = row_hit(&st, x, y)?;
+            // 仅 Ctrl / Shift 点击进入多选；不按修饰键的普通左键点击始终为选中并粘贴，
+            // 同时退出多选模式（隐藏面板时会清空已选集合）。
+            let selection_mode = is_default_active(&st) && (ctrl || shift);
+            if !selection_mode {
+                return Some(Some(pos));
+            }
+            let item_ix = *st.view.get(pos)?;
+            let item_id = st.items.get(item_ix)?.id.clone();
+            let prev_selected = st.selected;
+            st.notice = None;
+            if shift {
+                let anchor = st
+                    .select_anchor
+                    .unwrap_or(prev_selected)
+                    .min(st.view.len().saturating_sub(1));
+                let lo = anchor.min(pos);
+                let hi = anchor.max(pos);
+                let mut ids: Vec<String> = Vec::new();
+                for vi in lo..=hi {
+                    if let Some(&ix) = st.view.get(vi) {
+                        if let Some(it) = st.items.get(ix) {
+                            if !ids.contains(&it.id) {
+                                ids.push(it.id.clone());
                             }
                         }
-                        st.selection = ids;
-                        st.select_anchor = Some(anchor);
-                    } else {
-                        // Ctrl 点击：在已选集合中增减当前条目。
-                        if let Some(p) = st.selection.iter().position(|id| id == &item_id) {
-                            st.selection.remove(p);
-                        } else {
-                            st.selection.push(item_id);
-                        }
-                        st.select_anchor = Some(pos);
-                        if st.selection.is_empty() {
-                            st.select_anchor = None;
-                        }
                     }
-                    st.selected = pos;
-                    Some(None)
-                });
-                match outcome {
-                    Some(Some(pos)) => copy_view_pos_and_hide(hwnd, pos),
-                    Some(None) => unsafe {
-                        InvalidateRect(hwnd, ptr::null(), 1);
-                    },
-                    None => {}
+                }
+                st.selection = ids;
+                st.select_anchor = Some(anchor);
+            } else {
+                // Ctrl 点击：在已选集合中增减当前条目。
+                if let Some(p) = st.selection.iter().position(|id| id == &item_id) {
+                    st.selection.remove(p);
+                } else {
+                    st.selection.push(item_id);
+                }
+                st.select_anchor = Some(pos);
+                if st.selection.is_empty() {
+                    st.select_anchor = None;
                 }
             }
+            st.selected = pos;
+            Some(None)
+        });
+        match outcome {
+            Some(Some(pos)) => copy_view_pos_and_hide(hwnd, pos),
+            Some(None) => unsafe {
+                InvalidateRect(hwnd, ptr::null(), 1);
+            },
+            None => {}
         }
     }
 
@@ -2632,16 +3255,7 @@ mod platform {
             if !is_default_active(&st) {
                 return None;
             }
-            let (w, h) = panel_size();
-            let rows = list_rows_for_height(h);
-            if y < LIST_TOP || y >= LIST_TOP + rows as i32 * ROW_H || x < 12 || x > w - 12 {
-                return None;
-            }
-            let row = ((y - LIST_TOP) / ROW_H) as usize;
-            let pos = st.scroll + row;
-            if pos >= st.view.len() {
-                return None;
-            }
+            let pos = row_hit(&st, x, y)?;
             let item = st.items.get(st.view[pos])?.clone();
             let others: Vec<ClipGroup> = st
                 .groups
@@ -2790,7 +3404,11 @@ mod platform {
                     if inactive {
                         let should_hide = STATE.with(|c| {
                             let st = c.borrow();
-                            st.visible && !st.modal_open && st.drag.is_none() && st.resize.is_none()
+                            st.visible
+                                && !st.modal_open
+                                && st.drag.is_none()
+                                && st.resize.is_none()
+                                && st.scroll_drag.is_none()
                         });
                         if should_hide {
                             hide_panel(hwnd);
@@ -2910,6 +3528,46 @@ mod platform {
                         }
                         return 0;
                     }
+                    // 纵向滚动条：按下滑块保持抓取偏移；按下轨道空白处先跳转再拖动。
+                    if in_scrollbar(x, y) {
+                        let (_, h) = panel_size();
+                        let geom = STATE.with(|c| scrollbar_geometry(&c.borrow(), h));
+                        if let Some((_, _, _, thumb_y, thumb_h, _)) = geom {
+                            let grab = if y >= thumb_y && y < thumb_y + thumb_h {
+                                y - thumb_y
+                            } else {
+                                let half = thumb_h / 2;
+                                let changed = STATE.with(|c| {
+                                    let mut st = c.borrow_mut();
+                                    let next =
+                                        scroll_from_thumb_y(&st, h, y - half).unwrap_or(st.scroll);
+                                    if next != st.scroll {
+                                        st.scroll = next;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if changed {
+                                    InvalidateRect(hwnd, ptr::null(), 0);
+                                }
+                                half
+                            };
+                            STATE.with(|c| {
+                                let mut st = c.borrow_mut();
+                                st.scroll_drag = Some(grab);
+                                st.drag = None;
+                                st.resize = None;
+                                st.hover = None;
+                            });
+                            SetCapture(hwnd);
+                            let cur = LoadCursorW(ptr::null_mut(), IDC_HAND);
+                            if !cur.is_null() {
+                                SetCursor(cur);
+                            }
+                            return 0;
+                        }
+                    }
                     if hit_control(x, y) {
                         on_click(hwnd, x, y);
                     } else {
@@ -2952,6 +3610,31 @@ mod platform {
                     if let Some(rects) = menu_invalid {
                         for r in rects {
                             InvalidateRect(hwnd, &r, 0);
+                        }
+                        return 0;
+                    }
+                    // 纵向滚动条拖动：按滑块抓取偏移反算 scroll，可拖出客户区。
+                    let scroll_drag = STATE.with(|c| c.borrow().scroll_drag);
+                    if let Some(grab) = scroll_drag {
+                        let (_, h) = panel_size();
+                        let changed = STATE.with(|c| {
+                            let mut st = c.borrow_mut();
+                            let next = scroll_from_thumb_y(&st, h, y - grab)?;
+                            if next != st.scroll {
+                                st.scroll = next;
+                                Some(true)
+                            } else {
+                                Some(false)
+                            }
+                        });
+                        if changed == Some(true) {
+                            InvalidateRect(hwnd, ptr::null(), 0);
+                        }
+                        KillTimer(hwnd, TIMER_HOVER);
+                        hide_tooltip();
+                        let cur = LoadCursorW(ptr::null_mut(), IDC_HAND);
+                        if !cur.is_null() {
+                            SetCursor(cur);
                         }
                         return 0;
                     }
@@ -3043,7 +3726,13 @@ mod platform {
                     }
                     let cur = LoadCursorW(
                         ptr::null_mut(),
-                        if on_grip { IDC_SIZENWSE } else { IDC_ARROW },
+                        if on_grip {
+                            IDC_SIZENWSE
+                        } else if in_scrollbar(x, y) {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        },
                     );
                     if !cur.is_null() {
                         SetCursor(cur);
@@ -3114,6 +3803,7 @@ mod platform {
                                 || st.context_menu.is_some()
                                 || st.drag.is_some()
                                 || st.resize.is_some()
+                                || st.scroll_drag.is_some()
                             {
                                 st.hover = None;
                                 return None;
@@ -3130,12 +3820,19 @@ mod platform {
                     0
                 }
                 WM_LBUTTONUP => {
-                    let (dragging, resized) = STATE.with(|c| {
+                    let (dragging, resized, scroll_dragging) = STATE.with(|c| {
                         let mut st = c.borrow_mut();
-                        (st.drag.take().is_some(), st.resize.take().is_some())
+                        (
+                            st.drag.take().is_some(),
+                            st.resize.take().is_some(),
+                            st.scroll_drag.take().is_some(),
+                        )
                     });
-                    if dragging || resized {
+                    if dragging || resized || scroll_dragging {
                         ReleaseCapture();
+                    }
+                    if scroll_dragging {
+                        InvalidateRect(hwnd, ptr::null(), 0);
                     }
                     if resized {
                         let (w, h) = panel_size();
@@ -3164,12 +3861,34 @@ mod platform {
                     let on_grip = in_resize_grip(pt.x, pt.y, w, h);
                     let cur = LoadCursorW(
                         ptr::null_mut(),
-                        if on_grip { IDC_SIZENWSE } else { IDC_ARROW },
+                        if on_grip {
+                            IDC_SIZENWSE
+                        } else if in_scrollbar(pt.x, pt.y) {
+                            IDC_HAND
+                        } else {
+                            IDC_ARROW
+                        },
                     );
                     if !cur.is_null() {
                         SetCursor(cur);
                     }
                     1
+                }
+                WM_CAPTURECHANGED => {
+                    let had = STATE.with(|c| {
+                        let mut st = c.borrow_mut();
+                        let had = st.drag.take().is_some()
+                            || st.resize.take().is_some()
+                            || st.scroll_drag.take().is_some();
+                        if had {
+                            st.resize_hover = false;
+                        }
+                        had
+                    });
+                    if had {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                    0
                 }
                 WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_NOTIFY => {
                     place_ime_window(hwnd);
@@ -3294,6 +4013,8 @@ mod platform {
 
     fn service_loop(ready: mpsc::SyncSender<Result<(), String>>) {
         unsafe {
+            // Shell 缩略图提供程序与属性系统要求 STA COM；整个面板线程共享同一套 COM 套间。
+            CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
             let hmod = GetModuleHandleW(ptr::null());
             let class_name = wide("WanxClipboardPanelWindow");
             let wc = WNDCLASSW {
@@ -3383,6 +4104,7 @@ mod platform {
             DestroyWindow(hwnd);
             UnregisterClassW(class_name.as_ptr(), hmod);
             PANEL_HWND.store(0, Ordering::Release);
+            CoUninitialize();
         }
     }
 
@@ -3489,6 +4211,77 @@ mod platform {
             if let Some(t) = self.thread.take() {
                 let _ = t.join();
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod scrollbar_tests {
+        use super::*;
+
+        fn state_with(n: usize, scroll: usize) -> PanelState {
+            let items = (0..n)
+                .map(|i| ClipItem {
+                    id: format!("test-{i}"),
+                    kind: ClipKind::Text,
+                    text: "x".into(),
+                    ..Default::default()
+                })
+                .collect();
+            PanelState {
+                root: PathBuf::from("."),
+                groups: Vec::new(),
+                active: 0,
+                items,
+                view: (0..n).collect(),
+                query: String::new(),
+                selected: 0,
+                scroll,
+                visible: true,
+                skip_seq: None,
+                prev_fg: ptr::null_mut(),
+                drag: None,
+                scroll_drag: None,
+                resize: None,
+                resize_hover: false,
+                modal_open: false,
+                notice: None,
+                context_menu: None,
+                hover: None,
+                tracking_leave: false,
+                selection: Vec::new(),
+                select_anchor: None,
+                prev_text_input: false,
+            }
+        }
+
+        #[test]
+        fn scrollbar_hidden_when_all_rows_fit() {
+            let st = state_with(3, 0);
+            assert!(scrollbar_geometry(&st, panel_h()).is_none());
+        }
+
+        #[test]
+        fn scrollbar_thumb_spans_full_track_and_maps_back_to_scroll() {
+            let n = 60;
+            let st0 = state_with(n, 0);
+            let h = panel_h();
+            let (_, track_y, track_h, thumb_y0, thumb_h, max_scroll) =
+                scrollbar_geometry(&st0, h).expect("scrollbar should be visible");
+            assert!(max_scroll > 0);
+            assert_eq!(thumb_y0, track_y);
+            assert!(thumb_h >= 24 && thumb_h <= track_h);
+
+            let st_end = state_with(n, max_scroll);
+            let (_, _, _, thumb_y_end, _, _) = scrollbar_geometry(&st_end, h).unwrap();
+            assert_eq!(thumb_y_end + thumb_h, track_y + track_h);
+
+            assert_eq!(scroll_from_thumb_y(&st0, h, track_y), Some(0));
+            assert_eq!(
+                scroll_from_thumb_y(&st0, h, track_y + track_h - thumb_h),
+                Some(max_scroll)
+            );
+            let mid = scroll_from_thumb_y(&st0, h, track_y + (track_h - thumb_h) / 2).unwrap();
+            assert!(mid > 0 && mid < max_scroll);
         }
     }
 }

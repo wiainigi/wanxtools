@@ -15,9 +15,10 @@ use crate::{DEFAULT_GROUP_ID, DEFAULT_GROUP_NAME, FEATURE_DIR, LEGACY_DEFAULT_GR
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 剪贴板条目类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipKind {
+    #[default]
     Text,
     Image,
     Video,
@@ -38,8 +39,23 @@ impl ClipKind {
     }
 }
 
+/// 图片 / 视频的展示元数据（名称、像素尺寸、视频时长）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipMediaMeta {
+    /// 文件名（截图为生成的 BMP 文件名；图片/视频文件为原始文件名）。
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// 视频时长（秒）；图片为 0。
+    #[serde(default)]
+    pub duration_secs: u32,
+}
+
 /// 单条剪贴板记录。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipItem {
     pub id: String,
     pub kind: ClipKind,
@@ -57,9 +73,70 @@ pub struct ClipItem {
     pub pinned: bool,
     #[serde(default)]
     pub created_at: u64,
+    /// 通过 CF_HDROP 复制的全部路径（首项与 `text` 一致；旧数据为空）。
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// 图片 / 视频元数据（旧数据为空，展示时按 `text` 回退解析）。
+    #[serde(default)]
+    pub media: Option<ClipMediaMeta>,
 }
 
 impl ClipItem {
+    /// 解析图片 / 视频展示信息：优先使用采集时写入的元数据，旧数据从 `text` 回退。
+    pub fn media_info(&self) -> ClipMediaMeta {
+        if let Some(m) = &self.media {
+            return m.clone();
+        }
+        let mut meta = ClipMediaMeta::default();
+        if self.kind == ClipKind::Image || self.kind == ClipKind::Video {
+            if let Some(name) = Path::new(&self.text).file_name().and_then(|s| s.to_str()) {
+                if self.text.contains(std::path::MAIN_SEPARATOR) || self.text.contains('/') {
+                    meta.file_name = name.to_string();
+                }
+            }
+        }
+        if self.kind == ClipKind::Image {
+            // 旧版图片记录的 text 形如「图片 1920×1080」。
+            let digits: Vec<&str> = self
+                .text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if digits.len() >= 2 {
+                meta.width = digits[0].parse().unwrap_or(0);
+                meta.height = digits[1].parse().unwrap_or(0);
+            }
+            if meta.file_name.is_empty() {
+                meta.file_name = Path::new(&self.image_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("图片")
+                    .to_string();
+            }
+        }
+        meta
+    }
+
+    /// 缩略图 / 大图预览对应的文件路径（图片截图取本地 BMP，图片/视频文件取原路径）。
+    pub fn thumb_path(&self, root: &Path) -> Option<PathBuf> {
+        match self.kind {
+            ClipKind::Image => {
+                if let Some(p) = image_full_path(root, self) {
+                    if p.exists() {
+                        return Some(p);
+                    }
+                }
+                let p = PathBuf::from(&self.text);
+                p.exists().then_some(p)
+            }
+            ClipKind::Video => {
+                let p = PathBuf::from(&self.text);
+                p.exists().then_some(p)
+            }
+            _ => None,
+        }
+    }
+
     /// 面板与设置页展示的一行文本（已折叠换行）。
     pub fn display_text(&self) -> String {
         let flat = self.text.replace(['\r', '\n'], " ");
@@ -110,6 +187,14 @@ impl ClipItem {
         s.push_str(&self.text);
         s.push(' ');
         s.push_str(&self.image_path);
+        if let Some(m) = &self.media {
+            s.push(' ');
+            s.push_str(&m.file_name);
+        }
+        for p in &self.paths {
+            s.push(' ');
+            s.push_str(p);
+        }
         s.to_lowercase()
     }
 
@@ -615,6 +700,7 @@ pub fn add_named_phrase(
         image_path: String::new(),
         pinned: true,
         created_at: now_ms(),
+        ..Default::default()
     };
     items.insert(0, item.clone());
     write_items_unlocked(root, group_id, &items)?;
@@ -789,6 +875,7 @@ mod tests {
                     image_path: String::new(),
                     pinned: false,
                     created_at: i as u64,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -809,6 +896,7 @@ mod tests {
                 image_path: String::new(),
                 pinned: false,
                 created_at: 99,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -827,6 +915,7 @@ mod tests {
                 image_path: String::new(),
                 pinned: false,
                 created_at: 100,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -874,6 +963,7 @@ mod tests {
                 image_path: String::new(),
                 pinned: false,
                 created_at: 1,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -920,6 +1010,53 @@ mod tests {
     }
 
     #[test]
+    fn legacy_item_without_media_fields_deserializes_and_infers_info() {
+        let json = r#"{
+            "id": "cap_old",
+            "kind": "image",
+            "text": "图片 1920×1080",
+            "name": "",
+            "image_path": "default/images/img_001.bmp",
+            "pinned": false,
+            "created_at": 1
+        }"#;
+        let item: ClipItem = serde_json::from_str(json).unwrap();
+        assert!(item.paths.is_empty());
+        assert!(item.media.is_none());
+        let meta = item.media_info();
+        assert_eq!(meta.width, 1920);
+        assert_eq!(meta.height, 1080);
+        assert_eq!(meta.file_name, "img_001.bmp");
+        assert_eq!(item.thumb_path(Path::new("/unused")).map(|_| ()), None);
+    }
+
+    #[test]
+    fn media_and_paths_roundtrip_in_items_json() {
+        let root = temp_root("media-json");
+        ensure_layout(&root).unwrap();
+        let item = ClipItem {
+            id: "cap_video".into(),
+            kind: ClipKind::Video,
+            text: "D:\\videos\\demo.mp4".into(),
+            paths: vec!["D:\\videos\\demo.mp4".into(), "D:\\videos\\b.mp4".into()],
+            media: Some(ClipMediaMeta {
+                file_name: "demo.mp4".into(),
+                width: 3840,
+                height: 2160,
+                duration_secs: 75,
+            }),
+            created_at: 1,
+            ..Default::default()
+        };
+        push_capture(&root, item.clone()).unwrap();
+        let loaded = load_items(&root, DEFAULT_GROUP_ID);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], item);
+        assert_eq!(loaded[0].media_info().duration_secs, 75);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn legacy_default_group_name_is_migrated() {
         let root = temp_root("legacy");
         std::fs::create_dir_all(&root).unwrap();
@@ -952,6 +1089,7 @@ mod tests {
                 image_path: format!("{DEFAULT_GROUP_ID}/images/cap_img.bmp"),
                 pinned: false,
                 created_at: 1,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -982,6 +1120,7 @@ mod tests {
                 image_path: String::new(),
                 pinned: false,
                 created_at: 1,
+                ..Default::default()
             },
         )
         .unwrap();
