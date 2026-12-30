@@ -68,6 +68,9 @@ const TOOL_QUICK_ROW_H: f32 = 19.0;
 const TOOL_QUICK_ROW_GAP: f32 = 3.0;
 /// 键盘工具卡片上的「按键回显」快捷开关字段名。
 const KEYMAP_ECHO_FIELD: &str = "key_echo_enabled";
+/// 按键回显模拟屏幕尺寸（16:9），与配置归一化及实际回显计算共用同一基准。
+const ECHO_SCREEN_W: f32 = wanx_keymap::settings::KEY_ECHO_SCREEN_W;
+const ECHO_SCREEN_H: f32 = wanx_keymap::settings::KEY_ECHO_SCREEN_H;
 
 /// 工具卡片上的快捷内部功能开关（字段名 + 与设置内页一致的显示标签）。
 struct QuickToggle {
@@ -110,6 +113,10 @@ fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
                 label: "底部滚轮调节音量",
             },
             QuickToggle {
+                field: "volume_memory_enabled",
+                label: "音量记忆",
+            },
+            QuickToggle {
                 field: "show_osd",
                 label: "调节时显示 HUD 提示",
             },
@@ -124,6 +131,18 @@ fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
             QuickToggle {
                 field: "highlighter_enabled",
                 label: "启用荧光笔",
+            },
+            QuickToggle {
+                field: "find_cursor_enabled",
+                label: "启用寻找鼠标",
+            },
+            QuickToggle {
+                field: "find_hotkey_enabled",
+                label: "热键连按触发寻找鼠标",
+            },
+            QuickToggle {
+                field: "pause_on_fullscreen",
+                label: "全屏应用时暂停",
             },
         ],
         wanx_stats::TOOL_ID => &[
@@ -195,7 +214,15 @@ fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
                 field: "record_mic",
                 label: "录制麦克风",
             },
+            QuickToggle {
+                field: "show_video_toolbar",
+                label: "录制时显示工具栏",
+            },
         ],
+        wanx_todo::TOOL_ID => &[QuickToggle {
+            field: "hide_fullscreen",
+            label: "全屏程序运行时隐藏胶囊",
+        }],
         _ => &[],
     }
 }
@@ -601,6 +628,10 @@ pub struct SettingsView {
     /// 按键回显透明度滑块拖动状态与轨道几何。
     key_echo_trans_drag: bool,
     key_echo_trans_geom: Rc<Cell<(f32, f32)>>,
+    /// 按键回显「位置」元素拖动时的抓取偏移（相对元素中心，模拟屏幕坐标）。
+    key_echo_pos_drag: Option<(f32, f32)>,
+    /// 按键回显模拟屏幕在窗口中的原点（用于把鼠标窗口坐标换算成屏幕内坐标）。
+    key_echo_screen_origin: Rc<Cell<(f32, f32)>>,
     /// 设置页快速启动宫格拖动中的实时排序预览。
     quick_drag_state: Option<QuickDragState>,
     /// 每个快速启动项（按 target）的补位动画。
@@ -775,6 +806,8 @@ impl SettingsView {
                 shot_mask_geom: Rc::new(Cell::new((0.0, 0.0))),
                 key_echo_trans_drag: false,
                 key_echo_trans_geom: Rc::new(Cell::new((0.0, 0.0))),
+                key_echo_pos_drag: None,
+                key_echo_screen_origin: Rc::new(Cell::new((-1.0, -1.0))),
                 quick_drag_state: None,
                 quick_slide_anims: HashMap::new(),
                 quick_anim_seq: 0,
@@ -1690,6 +1723,102 @@ impl SettingsView {
         }
     }
 
+    // ── 按键回显模拟屏幕内的「位置」元素拖动 ──
+
+    /// 模拟屏幕中「位置」元素的尺寸（随回显键帽大小缩放，保证足够的可拖动面积）。
+    fn echo_marker_size(ks: &wanx_keymap::KeymapSettings) -> (f32, f32) {
+        wanx_keymap::settings::key_echo_marker_size(ks.key_echo_size_px)
+    }
+
+    /// 将窗口坐标换算为模拟屏幕内坐标。
+    fn echo_screen_local(&self, pos: Point<Pixels>) -> Option<(f32, f32)> {
+        let (ox, oy) = self.key_echo_screen_origin.get();
+        if ox < 0.0 || oy < 0.0 {
+            return None;
+        }
+        Some((f32::from(pos.x) - ox, f32::from(pos.y) - oy))
+    }
+
+    /// 模拟屏幕中「位置」元素的位置与尺寸：按归一化坐标自由定位，允许贴齐屏幕任意边缘，
+    /// 不做对齐分区吸附。实际回显在对齐分区规则下按「位置」所在分区决定左 / 中 / 右对齐。
+    fn echo_marker_bounds(ks: &wanx_keymap::KeymapSettings) -> (f32, f32, f32, f32) {
+        let (mw, mh) = Self::echo_marker_size(ks);
+        let mx = (ks.key_echo_pos_x * ECHO_SCREEN_W - mw * 0.5).clamp(0.0, ECHO_SCREEN_W - mw);
+        let my = (ks.key_echo_pos_y * ECHO_SCREEN_H - mh * 0.5).clamp(0.0, ECHO_SCREEN_H - mh);
+        (mx, my, mw, mh)
+    }
+
+    /// 拖动过程中的实时预览：只更新内存配置，松手时统一写盘与同步服务。
+    /// 「位置」元素按光标自由移动，不吸附到三分区或其他固定点。
+    fn set_echo_pos_preview(&mut self, center_x: f32, center_y: f32, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        let (mw, mh) = Self::echo_marker_size(&ks);
+        let nx = (center_x.clamp(mw * 0.5, ECHO_SCREEN_W - mw * 0.5) / ECHO_SCREEN_W)
+            .clamp(0.0, 1.0);
+        let ny = (center_y.clamp(mh * 0.5, ECHO_SCREEN_H - mh * 0.5) / ECHO_SCREEN_H)
+            .clamp(0.0, 1.0);
+        if (ks.key_echo_pos_x - nx).abs() < 0.0005 && (ks.key_echo_pos_y - ny).abs() < 0.0005 {
+            return;
+        }
+        ks.key_echo_pos_x = nx;
+        ks.key_echo_pos_y = ny;
+        let mut tool = self.config.tool(wanx_keymap::TOOL_ID);
+        tool.settings = ks.to_value();
+        self.config.set_tool(wanx_keymap::TOOL_ID, tool);
+        cx.notify();
+    }
+
+    fn on_echo_pos_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some((lx, ly)) = self.echo_screen_local(event.position) else {
+            return;
+        };
+        let ks = keymap_settings(&self.config);
+        let (mx, my, mw, mh) = Self::echo_marker_bounds(&ks);
+        // 按在「位置」元素内保留抓取偏移，按在屏幕空白处则直接把元素中心移至该处。
+        let offset = if (lx - mx).abs() <= mw * 0.5 && (ly - my).abs() <= mh * 0.5 {
+            (lx - (mx + mw * 0.5), ly - (my + mh * 0.5))
+        } else {
+            (0.0, 0.0)
+        };
+        self.key_echo_pos_drag = Some(offset);
+        self.set_echo_pos_preview(lx - offset.0, ly - offset.1, cx);
+    }
+
+    fn on_echo_pos_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((ox, oy)) = self.key_echo_pos_drag else {
+            return;
+        };
+        let Some((lx, ly)) = self.echo_screen_local(event.position) else {
+            return;
+        };
+        self.set_echo_pos_preview(lx - ox, ly - oy, cx);
+    }
+
+    fn on_echo_pos_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.key_echo_pos_drag.take().is_some() {
+            let ks = keymap_settings(&self.config);
+            self.commit_keymap(ks, cx);
+        }
+    }
+
     /// 按启用状态在主进程内挂载或销毁工具，不启动独立进程，也不主动打开工具窗口。
     fn toggle_tool_enabled(&mut self, id: &str, cx: &mut Context<Self>) {
         let mut tool = self.config.tool(id);
@@ -1716,7 +1845,7 @@ impl SettingsView {
         }
         if id == wanx_mouse::TOOL_ID {
             if enabled {
-                mount_mouse(&self.host, mouse_settings(&self.config));
+                mount_mouse(&self.host, mouse_settings(&self.config), self.tx.clone());
             } else {
                 unmount_mouse(&self.host);
             }
@@ -1891,6 +2020,7 @@ impl SettingsView {
             }
             wanx_clipboard::TOOL_ID => self.toggle_clipboard_bool(field, cx),
             wanx_shot::TOOL_ID => self.toggle_shot_bool(field, cx),
+            wanx_todo::TOOL_ID => self.toggle_todo_bool(field, cx),
             _ => {}
         }
     }
@@ -1914,6 +2044,7 @@ impl SettingsView {
                 match field {
                     "brightness_at_top" => ms.brightness_at_top,
                     "volume_at_bottom" => ms.volume_at_bottom,
+                    "volume_memory_enabled" => ms.volume_memory_enabled,
                     "show_osd" => ms.show_osd,
                     "click_effect_enabled" => ms.click_effect_enabled,
                     "trail_enabled" => ms.trail_enabled,
@@ -1959,6 +2090,13 @@ impl SettingsView {
                     _ => false,
                 }
             }
+            wanx_todo::TOOL_ID => {
+                let ts = todo_settings(&self.config);
+                match field {
+                    "hide_fullscreen" => ts.hide_in_fullscreen,
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -1996,6 +2134,23 @@ impl SettingsView {
             _ => {}
         }
         self.commit_launcher_settings(ls, cx);
+    }
+
+    /// 鼠标工具后台线程记录的新音量记忆值：只写回该字段并落盘，不反向同步服务。
+    pub fn persist_mouse_volume(&mut self, pct: i32, cx: &mut Context<Self>) {
+        let mut ms = mouse_settings(&self.config);
+        let pct = pct.clamp(0, 100);
+        if ms.volume_memory_pct == pct {
+            return;
+        }
+        ms.volume_memory_pct = pct;
+        let mut tool = self.config.tool(wanx_mouse::TOOL_ID);
+        tool.settings = ms.to_value();
+        self.config.set_tool(wanx_mouse::TOOL_ID, tool);
+        self.config.ui.settings_menu = self.menu.clone();
+        self.saver.schedule(&self.config);
+        cx.notify();
+        self.repaint();
     }
 
     /// 提交鼠标工具配置：规范化、写盘并同步到已挂载的服务（运行时立即生效）。
@@ -2856,16 +3011,6 @@ impl SettingsView {
         self.commit_keymap(ks, cx);
     }
 
-    /// 设置按键回显在屏幕上的显示方位（八方向之一）。
-    fn set_keymap_echo_pos(&mut self, pos: &str, cx: &mut Context<Self>) {
-        let mut ks = keymap_settings(&self.config);
-        if ks.key_echo_pos == pos {
-            return;
-        }
-        ks.key_echo_pos = pos.to_string();
-        self.commit_keymap(ks, cx);
-    }
-
     /// 调整按键回显的数值项（显示大小 / 回显时长）。
     fn bump_keymap_echo_number(&mut self, field: &'static str, delta: i32, cx: &mut Context<Self>) {
         let mut ks = keymap_settings(&self.config);
@@ -2954,6 +3099,7 @@ impl SettingsView {
         match field {
             "brightness_at_top" => ms.brightness_at_top = !ms.brightness_at_top,
             "volume_at_bottom" => ms.volume_at_bottom = !ms.volume_at_bottom,
+            "volume_memory_enabled" => ms.volume_memory_enabled = !ms.volume_memory_enabled,
             "show_osd" => ms.show_osd = !ms.show_osd,
             "click_effect_enabled" => ms.click_effect_enabled = !ms.click_effect_enabled,
             "trail_enabled" => ms.trail_enabled = !ms.trail_enabled,
@@ -5145,15 +5291,14 @@ impl SettingsView {
             } else {
                 // 整张分组卡片均可点击切换，而不限于名称文字。
                 let gid_click = gid.clone();
-                row = row
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                row = row.cursor_pointer().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _w, cx| {
                         this.select_clipboard_settings_group(gid_click.clone(), cx);
-                    }));
+                    },
+                ));
                 // 卡片内操作按钮独立处理点击，不触发父级分组切换。
-                let stop_bubble = |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| {
-                    cx.stop_propagation()
-                };
+                let stop_bubble =
+                    |_: &MouseDownEvent, _: &mut Window, cx: &mut gpui::App| cx.stop_propagation();
                 let mut buttons = div()
                     .flex()
                     .items_center()
@@ -6083,6 +6228,18 @@ impl SettingsView {
                 &p,
                 cx,
                 |this, _w, cx| this.toggle_mouse_bool("volume_at_bottom", cx),
+            ))
+            .child(toggle_row(
+                "mouse-volume-memory",
+                "音量记忆",
+                &format!(
+                    "记住当前音量并写入配置（当前 {}%）：接入新设备（如耳机）或外部修改音量时自动恢复为记忆值；使用底部滚轮调节音量时同步更新记忆值，全屏暂停时同样暂停",
+                    ms.volume_memory_pct
+                ),
+                ms.volume_memory_enabled,
+                &p,
+                cx,
+                |this, _w, cx| this.toggle_mouse_bool("volume_memory_enabled", cx),
             ))
             .child(stepper_row(
                 "mouse-fast-step",
@@ -7037,12 +7194,12 @@ impl SettingsView {
             )))
             .child(card(
                 &p,
-                    "全屏程序",
-                    "检测到全屏程序（如游戏、全屏视频）或锁屏时冻结计时并收起弹窗，退出后从冻结点继续",
-                    toggle_row(
-                        "health-suppress-fullscreen",
-                        "全屏程序运行时暂停提醒",
-                        "默认开启；全屏或锁屏时冻结计时且不弹窗，退出后从冻结点继续",
+                "全屏程序",
+                "检测到全屏程序（如游戏、全屏视频）或锁屏时冻结计时并收起弹窗，退出后从冻结点继续",
+                toggle_row(
+                    "health-suppress-fullscreen",
+                    "全屏程序运行时暂停提醒",
+                    "默认开启；全屏或锁屏时冻结计时且不弹窗，退出后从冻结点继续",
                     hs.suppress_in_fullscreen,
                     &p,
                     cx,
@@ -7328,64 +7485,91 @@ impl SettingsView {
             .child(combo_list);
 
         // ── 按键回显 ──
-        let mut echo_screen = div()
+        let (mx, my, mw, mh) = Self::echo_marker_bounds(&ks);
+        let align_label = wanx_keymap::key_echo_align(ks.key_echo_pos_x).label();
+        let screen_origin = self.key_echo_screen_origin.clone();
+        let dragging = self.key_echo_pos_drag.is_some();
+        let echo_screen = div()
             .relative()
-            .w(px(380.))
-            .h(px(200.))
+            .w(px(ECHO_SCREEN_W))
+            .h(px(ECHO_SCREEN_H))
             .rounded(px(RADIUS))
             .bg(rgb(p.panel_2))
             .border_1()
             .border_color(rgb(p.border_hi))
+            .cursor(if dragging {
+                gpui::CursorStyle::ClosedHand
+            } else {
+                gpui::CursorStyle::OpenHand
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_echo_pos_down))
+            .on_mouse_move(cx.listener(Self::on_echo_pos_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_echo_pos_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_echo_pos_up))
+            .child(
+                canvas(
+                    move |b, _w, _cx| {
+                        screen_origin.set((b.origin.x.into(), b.origin.y.into()));
+                    },
+                    move |b, _state: (), window, _cx| {
+                        let x: f32 = b.origin.x.into();
+                        let y: f32 = b.origin.y.into();
+                        let w: f32 = b.size.width.into();
+                        let h: f32 = b.size.height.into();
+                        for ratio in [1.0 / 3.0, 2.0 / 3.0] {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    gpui::point(px(x + w * ratio), px(y)),
+                                    gpui::size(px(1.0), px(h)),
+                                ),
+                                rgb(p.border),
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    gpui::point(px(x), px(y + h * ratio)),
+                                    gpui::size(px(w), px(1.0)),
+                                ),
+                                rgb(p.border),
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 div()
                     .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .left(px(10.))
+                    .top(px(8.))
                     .text_size(px(11.))
                     .text_color(rgb(p.faint))
-                    .child("屏幕（点击八方向之一设置回显位置）"),
-            );
-        for (id, label) in wanx_keymap::KEY_ECHO_POSITIONS {
-            let active = ks.key_echo_pos == id;
-            let btn =
+                    .child(format!(
+                        "屏幕（拖动「位置」元素设置回显区域 · 当前：{align_label}）"
+                    )),
+            )
+            .child(
                 div()
-                    .id(SharedString::from(format!("keymap-echo-pos-{id}")))
                     .absolute()
-                    .w(px(64.))
-                    .h(px(28.))
+                    .left(px(mx))
+                    .top(px(my))
+                    .w(px(mw))
+                    .h(px(mh))
                     .rounded(px(RADIUS))
                     .border_1()
-                    .border_color(rgb(if active { p.accent } else { p.border }))
-                    .bg(rgb(if active { p.accent_dim } else { p.panel_3 }))
-                    .text_size(px(11.))
-                    .text_color(rgb(if active { p.accent } else { p.text_dim }))
+                    .border_color(rgb(p.accent))
+                    .bg(rgb(p.accent_dim))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.border_color(rgb(p.accent)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.set_keymap_echo_pos(id, cx)
-                    }))
-                    .child(label);
-            let btn = match id {
-                "tl" => btn.top(px(8.)).left(px(8.)),
-                "tc" => btn.top(px(8.)).left(px(158.)),
-                "tr" => btn.top(px(8.)).right(px(8.)),
-                "ml" => btn.top(px(86.)).left(px(8.)),
-                "mr" => btn.top(px(86.)).right(px(8.)),
-                "bl" => btn.bottom(px(8.)).left(px(8.)),
-                "bc" => btn.bottom(px(8.)).left(px(158.)),
-                _ => btn.bottom(px(8.)).right(px(8.)),
-            };
-            echo_screen = echo_screen.child(btn);
-        }
+                    .text_size(px(12.))
+                    .text_color(rgb(p.accent))
+                    .child("位置"),
+            );
         let key_echo_card = card(
             &p,
             "按键回显",
-            "按键时以键帽样式在屏幕指定方位显示按键 / 组合键；最多同时显示 5 个，超时渐隐，边框跟随主题色",
+            "按键时以键帽样式在屏幕指定区域显示按键 / 组合键；「位置」元素可在模拟屏幕内自由拖动（不吸附），实际回显跟随「位置」拖动到的实际位置显示，并按所在分区左 1/3 左对齐、中间 1/3 居中对齐、右 1/3 右对齐，最多同时显示 5 个，超时渐隐，边框跟随主题色",
             div()
                 .flex()
                 .flex_col()
@@ -7452,7 +7636,7 @@ impl SettingsView {
                     },
                 ))
                 .child(self.render_key_echo_transparency_slider(ks.key_echo_transparency, cx))
-                .child(section_label_small("显示位置（屏幕八方向）", &p))
+                .child(section_label_small("显示位置（在模拟屏幕内拖动「位置」元素）", &p))
                 .child(echo_screen),
         );
 

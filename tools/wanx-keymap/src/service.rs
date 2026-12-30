@@ -855,7 +855,8 @@ mod platform {
             install_rules(&settings);
             crate::echo::configure(
                 settings.key_echo_enabled,
-                &settings.key_echo_pos,
+                settings.key_echo_pos_x,
+                settings.key_echo_pos_y,
                 settings.key_echo_duration_ms,
                 settings.key_echo_size_px,
                 settings.key_echo_transparency,
@@ -890,7 +891,8 @@ mod platform {
             install_rules(&settings);
             crate::echo::configure(
                 settings.key_echo_enabled,
-                &settings.key_echo_pos,
+                settings.key_echo_pos_x,
+                settings.key_echo_pos_y,
                 settings.key_echo_duration_ms,
                 settings.key_echo_size_px,
                 settings.key_echo_transparency,

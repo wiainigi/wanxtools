@@ -326,7 +326,7 @@ fn main() {
                 wanx_mouse::MouseSettings::from_value(&config.tool(wanx_mouse::TOOL_ID).settings);
             mouse_settings.theme_dark = palette.bg < 0x800000;
             mouse_settings.theme_accent = format!("{:06x}", palette.accent);
-            host::mount_mouse(&windows, mouse_settings);
+            host::mount_mouse(&windows, mouse_settings, tx.clone());
         }
         if config.is_enabled(wanx_stats::TOOL_ID) {
             let stats_settings =
@@ -601,6 +601,9 @@ fn main() {
                             HostEvent::SetTrayVisible(visible) => tray::set_visible(visible),
                             HostEvent::SyncMouse { settings } => {
                                 host::sync_mouse(&win_loop, settings);
+                            }
+                            HostEvent::PersistMouseVolume { pct } => {
+                                host::persist_mouse_volume(&win_loop, cx, pct);
                             }
                             HostEvent::SyncStats { settings } => {
                                 host::sync_stats(&win_loop, settings);

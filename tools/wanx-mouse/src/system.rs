@@ -13,12 +13,12 @@ mod imp {
     use std::time::{Duration, Instant};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
-        IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
+        IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-        RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+        CoInitializeSecurity, CoSetProxyBlanket, CoTaskMemFree, CoUninitialize, EOAC_NONE,
+        RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
     };
     use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
     use windows::Win32::System::Variant::{
@@ -263,71 +263,64 @@ mod imp {
 
         fn adjust_volume(&mut self, delta: i32) -> Option<OsdUpdate> {
             let now = Instant::now();
-            if self.volume.is_none() {
-                if self.volume_retry_at.is_some_and(|t| now < t) {
-                    return None;
-                }
-                match VolumeState::connect() {
-                    Ok(v) => {
-                        self.volume = Some(v);
-                        self.volume_retry_at = None;
-                    }
-                    Err(e) => {
-                        eprintln!("[WanxTools] 鼠标工具：系统音量控制不可用（{e}）");
-                        self.volume_retry_at = Some(now + RETRY_COOLDOWN);
-                        return None;
-                    }
-                }
+            if !self.ensure_volume(now) {
+                return None;
             }
 
             let mut failure: Option<String> = None;
             let mut update: Option<OsdUpdate> = None;
             if let Some(vol) = self.volume.as_mut() {
-                let refresh = vol.cached_pct.is_none()
-                    || vol.cached_muted.is_none()
-                    || vol
-                        .last_at
-                        .is_none_or(|t| now.saturating_duration_since(t) >= FRESH_WINDOW);
-                if refresh {
-                    match vol.read() {
-                        Ok((pct, muted)) => {
-                            vol.cached_pct = Some(pct);
-                            vol.cached_muted = Some(muted);
-                        }
-                        Err(e) => {
-                            if vol.cached_pct.is_none() || vol.cached_muted.is_none() {
-                                failure = Some(format!("读取系统音量失败（{e}）"));
+                // 新插入耳机 / 蓝牙耳机时系统默认播放设备会切换：每次调节前核对默认设备，
+                // 变化时切换到新端点并清空缓存，否则会继续调节旧设备（听感上毫无变化）。
+                if let Err(e) = vol.refresh_endpoint() {
+                    failure = Some(e);
+                } else {
+                    let refresh = vol.cached_pct.is_none()
+                        || vol.cached_muted.is_none()
+                        || vol
+                            .last_at
+                            .is_none_or(|t| now.saturating_duration_since(t) >= FRESH_WINDOW);
+                    if refresh {
+                        match vol.read() {
+                            Ok((pct, muted)) => {
+                                vol.cached_pct = Some(pct);
+                                vol.cached_muted = Some(muted);
+                            }
+                            Err(e) => {
+                                if vol.cached_pct.is_none() || vol.cached_muted.is_none() {
+                                    failure = Some(format!("读取系统音量失败（{e}）"));
+                                }
                             }
                         }
                     }
-                }
-                if failure.is_none() {
-                    if let (Some(pct), Some(muted)) = (vol.cached_pct, vol.cached_muted) {
-                        match volume_transition(pct, muted, delta) {
-                            VolumeTransition::Unchanged { pct, muted } => {
-                                vol.last_at = Some(now);
-                                update = Some(OsdUpdate {
-                                    kind: OsdKind::Volume,
-                                    value: pct,
-                                    muted,
-                                });
-                            }
-                            VolumeTransition::Apply {
-                                pct: new_pct,
-                                muted: new_muted,
-                            } => match vol.apply(new_pct, new_muted) {
-                                Ok(()) => {
-                                    vol.cached_pct = Some(new_pct);
-                                    vol.cached_muted = Some(new_muted);
+                    if failure.is_none() {
+                        if let (Some(pct), Some(muted)) = (vol.cached_pct, vol.cached_muted) {
+                            match volume_transition(pct, muted, delta) {
+                                VolumeTransition::Unchanged { pct, muted } => {
                                     vol.last_at = Some(now);
                                     update = Some(OsdUpdate {
                                         kind: OsdKind::Volume,
-                                        value: new_pct,
-                                        muted: new_muted,
+                                        value: pct,
+                                        muted,
                                     });
                                 }
-                                Err(e) => failure = Some(format!("设置系统音量失败：{e}")),
-                            },
+                                VolumeTransition::Apply {
+                                    pct: new_pct,
+                                    muted: new_muted,
+                                } => match vol.apply(new_pct, new_muted) {
+                                    Ok(()) => {
+                                        vol.cached_pct = Some(new_pct);
+                                        vol.cached_muted = Some(new_muted);
+                                        vol.last_at = Some(now);
+                                        update = Some(OsdUpdate {
+                                            kind: OsdKind::Volume,
+                                            value: new_pct,
+                                            muted: new_muted,
+                                        });
+                                    }
+                                    Err(e) => failure = Some(format!("设置系统音量失败：{e}")),
+                                },
+                            }
                         }
                     }
                 }
@@ -341,6 +334,106 @@ mod imp {
                 return None;
             }
             update
+        }
+        /// 确保音量端点已建立（含连接失败冷却）；成功返回 true。
+        fn ensure_volume(&mut self, now: Instant) -> bool {
+            if self.volume.is_some() {
+                return true;
+            }
+            if self.volume_retry_at.is_some_and(|t| now < t) {
+                return false;
+            }
+            match VolumeState::connect() {
+                Ok(v) => {
+                    self.volume = Some(v);
+                    self.volume_retry_at = None;
+                    true
+                }
+                Err(e) => {
+                    eprintln!("[WanxTools] 鼠标工具：系统音量控制不可用（{e}）");
+                    self.volume_retry_at = Some(now + RETRY_COOLDOWN);
+                    false
+                }
+            }
+        }
+
+        /// 读取当前默认播放设备的音量百分比（不修改系统状态），用于开启音量记忆时记录当前值。
+        pub(crate) fn current_volume_pct(&mut self) -> Option<i32> {
+            if !self.com_ready {
+                return None;
+            }
+            let now = Instant::now();
+            if !self.ensure_volume(now) {
+                return None;
+            }
+            let mut failure: Option<String> = None;
+            let mut pct: Option<i32> = None;
+            if let Some(vol) = self.volume.as_mut() {
+                if let Err(e) = vol.refresh_endpoint() {
+                    failure = Some(e);
+                } else {
+                    match vol.read() {
+                        Ok((current, muted)) => {
+                            vol.cached_pct = Some(current);
+                            vol.cached_muted = Some(muted);
+                            vol.last_at = Some(now);
+                            pct = Some(current);
+                        }
+                        Err(e) => failure = Some(format!("读取系统音量失败（{e}）")),
+                    }
+                }
+            }
+            if let Some(e) = failure {
+                eprintln!("[WanxTools] 鼠标工具：{e}");
+                self.volume = None;
+                self.volume_retry_at = Some(now + Duration::from_millis(300));
+                return None;
+            }
+            pct
+        }
+
+        /// 音量记忆：核对默认播放设备并读取当前音量，与 `target_pct` 不一致时强制写回。
+        /// 新设备接入导致默认设备切换时由 `refresh_endpoint` 切到新端点，随后读取到的
+        /// 新设备默认音量（常见为最大）同样被强制改回记忆值。返回是否执行了写回。
+        pub(crate) fn enforce_volume_memory(&mut self, target_pct: i32) -> bool {
+            if !self.com_ready {
+                return false;
+            }
+            let now = Instant::now();
+            if !self.ensure_volume(now) {
+                return false;
+            }
+            let mut failure: Option<String> = None;
+            let mut corrected = false;
+            if let Some(vol) = self.volume.as_mut() {
+                if let Err(e) = vol.refresh_endpoint() {
+                    failure = Some(e);
+                } else {
+                    match vol.read() {
+                        Ok((pct, muted)) => {
+                            if let Some(target) = memory_correction(pct, target_pct) {
+                                match vol.set_scalar(target) {
+                                    Ok(()) => corrected = true,
+                                    Err(e) => failure = Some(format!("恢复记忆音量失败（{e}）")),
+                                }
+                            }
+                            if failure.is_none() {
+                                vol.cached_pct = Some(target_pct.clamp(0, 100));
+                                vol.cached_muted = Some(muted);
+                                vol.last_at = Some(now);
+                            }
+                        }
+                        Err(e) => failure = Some(format!("读取系统音量失败（{e}）")),
+                    }
+                }
+            }
+            if let Some(e) = failure {
+                eprintln!("[WanxTools] 鼠标工具：{e}");
+                self.volume = None;
+                self.volume_retry_at = Some(now + Duration::from_millis(300));
+                return false;
+            }
+            corrected
         }
     }
 
@@ -363,7 +456,17 @@ mod imp {
         }
     }
 
+    /// 音量记忆判定：当前音量与记忆值不一致时返回应写回的目标值（0–100）。
+    fn memory_correction(current_pct: i32, target_pct: i32) -> Option<i32> {
+        let target = target_pct.clamp(0, 100);
+        (current_pct.clamp(0, 100) != target).then_some(target)
+    }
+
     struct VolumeState {
+        /// 长期持有枚举器，便于每次调节前重新查询默认播放设备。
+        enumerator: IMMDeviceEnumerator,
+        /// 当前 `endpoint` 对应的播放设备 ID；用于识别默认设备切换（如插入耳机 / 蓝牙耳机）。
+        device_id: String,
         endpoint: IAudioEndpointVolume,
         cached_pct: Option<i32>,
         cached_muted: Option<bool>,
@@ -376,18 +479,67 @@ mod imp {
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                         .map_err(|e| format!("初始化音频设备枚举器失败：{e}"))?;
-                let device = enumerator
-                    .GetDefaultAudioEndpoint(eRender, eMultimedia)
-                    .map_err(|e| format!("获取默认播放设备失败：{e}"))?;
-                let endpoint = device
-                    .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-                    .map_err(|e| format!("激活主音量接口失败：{e}"))?;
+                let (device_id, endpoint) = Self::open_default(&enumerator)?;
                 Ok(Self {
+                    enumerator,
+                    device_id,
                     endpoint,
                     cached_pct: None,
                     cached_muted: None,
                     last_at: None,
                 })
+            }
+        }
+
+        /// 获取当前默认播放设备（eRender / eMultimedia）的标识并激活其主音量接口。
+        fn open_default(
+            enumerator: &IMMDeviceEnumerator,
+        ) -> Result<(String, IAudioEndpointVolume), String> {
+            unsafe {
+                let device = enumerator
+                    .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                    .map_err(|e| format!("获取默认播放设备失败：{e}"))?;
+                let device_id = Self::device_id(&device)?;
+                let endpoint = device
+                    .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                    .map_err(|e| format!("激活主音量接口失败：{e}"))?;
+                Ok((device_id, endpoint))
+            }
+        }
+
+        fn device_id(device: &IMMDevice) -> Result<String, String> {
+            unsafe {
+                let raw = device
+                    .GetId()
+                    .map_err(|e| format!("读取默认播放设备标识失败：{e}"))?;
+                let id = raw.to_string().ok();
+                CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
+                id.filter(|s| !s.is_empty())
+                    .ok_or_else(|| "默认播放设备标识为空".to_string())
+            }
+        }
+
+        /// 核对系统默认播放设备：未变化时保持现有端点（不重复激活接口）；
+        /// 变化时切换到新端点并清空音量缓存，使滚轮立即作用于新插入的耳机 / 蓝牙耳机。
+        fn refresh_endpoint(&mut self) -> Result<(), String> {
+            unsafe {
+                let device = self
+                    .enumerator
+                    .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                    .map_err(|e| format!("获取默认播放设备失败：{e}"))?;
+                let current_id = Self::device_id(&device)?;
+                if current_id == self.device_id {
+                    return Ok(());
+                }
+                let endpoint = device
+                    .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                    .map_err(|e| format!("激活主音量接口失败：{e}"))?;
+                self.device_id = current_id;
+                self.endpoint = endpoint;
+                self.cached_pct = None;
+                self.cached_muted = None;
+                self.last_at = None;
+                Ok(())
             }
         }
 
@@ -397,6 +549,14 @@ mod imp {
                 let scalar = self.endpoint.GetMasterVolumeLevelScalar()?;
                 let muted = self.endpoint.GetMute()?.as_bool();
                 Ok((scalar_to_percent(scalar), muted))
+            }
+        }
+
+        /// 仅写入主音量标量，不改变静音状态（供音量记忆强制恢复使用）。
+        fn set_scalar(&self, pct: i32) -> Result<(), windows::core::Error> {
+            unsafe {
+                let scalar = pct.clamp(0, 100) as f32 / 100.0;
+                self.endpoint.SetMasterVolumeLevelScalar(scalar, ptr::null())
             }
         }
 
@@ -706,6 +866,19 @@ mod imp {
             assert_eq!(scalar_to_percent(-0.5), 0);
             assert_eq!(scalar_to_percent(2.0), 100);
             assert_eq!(scalar_to_percent(f32::NAN), 0);
+        }
+
+        #[test]
+        fn memory_correction_only_targets_mismatch() {
+            assert_eq!(memory_correction(100, 35), Some(35));
+            assert_eq!(memory_correction(35, 35), None);
+            assert_eq!(memory_correction(34, 35), Some(35));
+            assert_eq!(memory_correction(0, 0), None);
+            // 越界记忆值按合法范围规范化后再比较与写回。
+            assert_eq!(memory_correction(80, 250), Some(100));
+            assert_eq!(memory_correction(100, 250), None);
+            assert_eq!(memory_correction(0, -5), None);
+            assert_eq!(memory_correction(10, -5), Some(0));
         }
 
         #[test]

@@ -1,41 +1,40 @@
-//! 按键回显：按键时在屏幕指定方位显示键帽样式浮窗，支持组合键、多条堆叠动画与渐隐。
+//! 按键回显：按键时在屏幕指定区域显示键帽样式浮窗，支持组合键、多条堆叠动画与渐隐。
 //!
 //! - 每个回显项为独立分层小窗（置顶、不抢焦点、鼠标穿透），键帽外观带主题色边框；
-//! - 最多同时显示 5 条；新按键出现在靠屏幕边缘的最新位置，旧按键向屏幕内侧移动；
+//! - 最多同时显示 5 条；新按键出现在归一化「位置」锚点处，旧按键向远离屏幕边缘的方向堆叠；
 //! - 达到回显时长后渐隐消失；超过 5 条时最旧一条在 500ms 内渐隐销毁；
-//! - 位置、回显时长、键帽大小与主题色由统计工具配置控制。
-
-use crate::settings::KEY_ECHO_POSITIONS;
+//! - 位置（归一化坐标）、回显时长、键帽大小与主题色由键盘工具配置控制。
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::KEY_ECHO_POSITIONS;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateRoundRectRgn,
         CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, GetDC,
-        InvalidateRect, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+        GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode,
         SetTextColor, SetWindowRgn, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-        KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-        SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, TranslateMessage, UnregisterClassW, WM_CREATE, WM_DESTROY, WM_PAINT,
+        GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA,
+        LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+        TranslateMessage, UnregisterClassW, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_PAINT,
         WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
     };
@@ -43,6 +42,7 @@ mod platform {
     const WM_APP: u32 = 0x8000;
     const WM_APP_ECHO: u32 = WM_APP + 1;
     const WM_APP_QUIT: u32 = WM_APP + 2;
+    const WM_APP_RECONFIGURE: u32 = WM_APP + 3;
     /// 窗口池数量：最多同时显示 5 条，另留 3 个槽位供被顶替的旧键帽渐隐。
     const POOL: usize = 8;
     const MAX_ACTIVE: usize = 5;
@@ -52,12 +52,13 @@ mod platform {
     const FADE_IN_MS: f32 = 90.0;
     const FADE_OUT_MS: f32 = 260.0;
     const EVICT_FADE_MS: f32 = 500.0;
-    const MARGIN: f32 = 40.0;
     const GAP: f32 = 8.0;
     const BASE_H: f32 = 56.0;
 
     static ENABLED: AtomicBool = AtomicBool::new(false);
-    static POS_IX: AtomicU8 = AtomicU8::new(2);
+    /// 「位置」元素中心的归一化坐标（千分比 0..1000，相对屏幕工作区）。
+    static POS_X_PERMILLE: AtomicU32 = AtomicU32::new(860);
+    static POS_Y_PERMILLE: AtomicU32 = AtomicU32::new(140);
     static DURATION_MS: AtomicU32 = AtomicU32::new(2000);
     static SIZE_PX: AtomicU32 = AtomicU32::new(56);
     static THEME_DARK: AtomicBool = AtomicBool::new(true);
@@ -177,10 +178,11 @@ mod platform {
         parts.join(" + ")
     }
 
-    /// 更新回显开关、位置、时长、大小与主题。
+    /// 更新回显开关、归一化位置、时长、大小与主题；运行中则通知回显线程立即重排与重绘。
     pub fn configure(
         enabled: bool,
-        pos: &str,
+        pos_x: f32,
+        pos_y: f32,
         duration_ms: u32,
         size_px: u32,
         transparency_pct: u32,
@@ -188,16 +190,26 @@ mod platform {
         theme_accent: u32,
     ) {
         ENABLED.store(enabled, Ordering::Relaxed);
-        let ix = KEY_ECHO_POSITIONS
-            .iter()
-            .position(|(id, _)| *id == pos)
-            .unwrap_or(2);
-        POS_IX.store(ix as u8, Ordering::Relaxed);
+        let norm = |v: f32| {
+            if v.is_finite() {
+                ((v.clamp(0.0, 1.0) * 1000.0).round() as u32).min(1000)
+            } else {
+                0
+            }
+        };
+        POS_X_PERMILLE.store(norm(pos_x), Ordering::Relaxed);
+        POS_Y_PERMILLE.store(norm(pos_y), Ordering::Relaxed);
         DURATION_MS.store(duration_ms.clamp(1000, 5000), Ordering::Relaxed);
         SIZE_PX.store(size_px.clamp(32, 96), Ordering::Relaxed);
         TRANSPARENCY_PCT.store(transparency_pct.min(90), Ordering::Relaxed);
         THEME_DARK.store(theme_dark, Ordering::Relaxed);
         THEME_ACCENT.store(theme_accent, Ordering::Relaxed);
+        let raw = HWND_VALUE.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_APP_RECONFIGURE, 0, 0);
+            }
+        }
     }
 
     /// 按透明度百分比换算实际窗口 alpha：0% 完全不透明，90% 仅保留 10% 不透明度。
@@ -363,6 +375,7 @@ mod platform {
         born: Instant,
         y_anim: Anim,
         x: f32,
+        cur_x: f32,
         cur_y: f32,
         evict: bool,
         evict_start: Option<Instant>,
@@ -418,8 +431,58 @@ mod platform {
     /// 同时用于过滤长按自动重复与推断修饰键状态。
     static ECHO_DOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+    /// 当前工作激活显示器的工作区：优先取前台窗口所在显示器，前台为桌面 / 任务栏或不可用时
+    /// 退回光标所在显示器。多屏场景下按键回显因此始终出现在用户正在操作的那块屏幕上。
+    unsafe fn active_monitor_work_area() -> Option<(f32, f32, f32, f32)> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let mut hmon = ptr::null_mut();
+            if !fg.is_null() {
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+                let cls = if n > 0 {
+                    String::from_utf16_lossy(&buf[..n as usize])
+                } else {
+                    String::new()
+                };
+                let desktop = matches!(
+                    cls.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                );
+                if !desktop {
+                    hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                }
+            }
+            if hmon.is_null() {
+                let mut pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut pt) != 0 {
+                    hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                }
+            }
+            if hmon.is_null() {
+                return None;
+            }
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) == 0 {
+                return None;
+            }
+            let rc = mi.rcWork;
+            Some((
+                rc.left as f32,
+                rc.top as f32,
+                rc.right as f32,
+                rc.bottom as f32,
+            ))
+        }
+    }
+
     unsafe fn work_area() -> (f32, f32, f32, f32) {
         unsafe {
+            if let Some(wa) = active_monitor_work_area() {
+                return wa;
+            }
+            // 兜底：主显示器工作区 / 主屏尺寸。
             let mut rc: RECT = std::mem::zeroed();
             let ok =
                 SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0);
@@ -497,26 +560,60 @@ mod platform {
         (w, h)
     }
 
-    /// 计算某项在堆叠中的目标位置（`slot` 为 0 表示最新、最靠近屏幕边缘）。
+    /// 计算某项在堆叠中的目标位置（`slot` 为 0 表示最新，落在「位置」元素锚点处）。
+    /// - 水平方向以「位置」元素实际矩形为基准：左 / 中 / 右三分区决定键帽左缘、中心或右缘与
+    ///   「位置」对齐，随「位置」连续移动而不吸附到固定点，并可贴齐屏幕左右边缘；
+    /// - 垂直方向将「位置」元素的移动行程映射到键帽工作区行程，可贴齐上下边缘，
+    ///   再按所在上下半屏向远离边缘的方向堆叠，整体约束在工作区内。
     fn target_pos(slot: usize, w: i32, h: i32, scale: f32) -> (f32, f32) {
-        let (left, top, right, bottom) = unsafe { work_area() };
-        let margin = (MARGIN * scale).round();
+        let work = unsafe { work_area() };
+        let nx = POS_X_PERMILLE.load(Ordering::Relaxed) as f32 / 1000.0;
+        let ny = POS_Y_PERMILLE.load(Ordering::Relaxed) as f32 / 1000.0;
+        let size_px = SIZE_PX.load(Ordering::Relaxed);
+        target_pos_in(work, slot, w, h, scale, nx, ny, size_px)
+    }
+
+    /// `target_pos` 的纯计算版本：在给定工作区（可为任意显示器）内计算槽位目标位置。
+    fn target_pos_in(
+        work: (f32, f32, f32, f32),
+        slot: usize,
+        w: i32,
+        h: i32,
+        scale: f32,
+        nx: f32,
+        ny: f32,
+        size_px: u32,
+    ) -> (f32, f32) {
+        let (left, top, right, bottom) = work;
+        let work_w = (right - left).max(0.0);
         let gap = (GAP * scale).round();
         let step = h as f32 + gap;
-        let ix = POS_IX.load(Ordering::Relaxed) as usize;
-        let pos = KEY_ECHO_POSITIONS
-            .get(ix)
-            .map(|(id, _)| *id)
-            .unwrap_or("tr");
-        let x = match pos {
-            "tl" | "ml" | "bl" => left + margin,
-            "tc" | "bc" => ((left + right - w as f32) / 2.0).round(),
-            _ => right - w as f32 - margin,
+
+        let marker_ratio = crate::settings::key_echo_marker_width_ratio(size_px);
+        let x = left + crate::settings::key_echo_x_for_align(nx, w as f32, work_w, marker_ratio);
+
+        // 「位置」元素中心行程 [mh/2, H - mh/2] 线性映射到键帽中心行程 [h/2, H - h/2]。
+        let (_, marker_h) = crate::settings::key_echo_marker_size(size_px);
+        let marker_center_y = ny * crate::settings::KEY_ECHO_SCREEN_H;
+        let t = ((marker_center_y - marker_h * 0.5)
+            / (crate::settings::KEY_ECHO_SCREEN_H - marker_h).max(1.0))
+        .clamp(0.0, 1.0);
+        let base_min = top;
+        let base_max = (bottom - h as f32).max(base_min);
+        let cy = base_min + t * (base_max - base_min) + h as f32 * 0.5;
+
+        let tail = (MAX_ACTIVE.saturating_sub(1) as f32) * step;
+        let lower_half = t >= 0.5;
+        let (y_min, y_max) = if lower_half {
+            ((base_min + tail).min(base_max), base_max)
+        } else {
+            (base_min, (base_max - tail).max(base_min))
         };
-        let y = match pos {
-            "bl" | "bc" | "br" => bottom - margin - h as f32 - slot as f32 * step,
-            "ml" | "mr" => ((top + bottom - h as f32) / 2.0).round() + slot as f32 * step,
-            _ => top + margin + slot as f32 * step,
+        let first_y = (cy - h as f32 * 0.5).clamp(y_min, y_max);
+        let y = if lower_half {
+            first_y - slot as f32 * step
+        } else {
+            first_y + slot as f32 * step
         };
         (x.round(), y.round())
     }
@@ -585,6 +682,7 @@ mod platform {
             born: now,
             y_anim: Anim::at(0.0),
             x: 0.0,
+            cur_x: -99999.0,
             cur_y: -99999.0,
             evict: false,
             evict_start: None,
@@ -610,6 +708,7 @@ mod platform {
         let (new_x, new_y) = target_pos(0, w, h, scale);
         if let Some(item) = st.items.get_mut(new_ix) {
             item.x = new_x;
+            item.cur_x = new_x;
             item.y_anim = Anim::at(new_y);
             item.cur_y = new_y;
             item.alpha = 1;
@@ -648,7 +747,7 @@ mod platform {
         }
     }
 
-    fn tick(hwnd0: HWND, state: &mut EchoState, now: Instant) {
+    fn tick(hwnd0: HWND, state: &mut EchoState, now: Instant, force: bool) {
         let duration_ms = DURATION_MS.load(Ordering::Relaxed) as f32;
         let mut remove: Vec<usize> = Vec::new();
         let mut any_left = false;
@@ -677,10 +776,12 @@ mod platform {
             any_left = true;
             let alpha = (alpha_f * 255.0).clamp(0.0, 255.0).round() as u8;
             let y = item.y_anim.current(now);
-            let moved = (y - item.cur_y).abs() >= 0.5;
+            let moved =
+                force || (y - item.cur_y).abs() >= 0.5 || (item.x - item.cur_x).abs() >= 0.5;
             let eff_alpha = echo_alpha(alpha);
-            let alpha_changed = eff_alpha != item.applied_alpha;
+            let alpha_changed = force || eff_alpha != item.applied_alpha;
             item.cur_y = y;
+            item.cur_x = item.x;
             item.alpha = alpha;
             item.applied_alpha = eff_alpha;
             let hwnd = state
@@ -898,13 +999,39 @@ mod platform {
                     }
                     0
                 }
+                WM_APP_RECONFIGURE => {
+                    let now = Instant::now();
+                    STATE.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        relayout_targets(&mut st, now);
+                        let hwnd0 = st.hwnds.first().copied().unwrap_or(ptr::null_mut());
+                        tick(hwnd0, &mut st, now, true);
+                        for &h in &st.hwnds {
+                            if !h.is_null() {
+                                InvalidateRect(h, ptr::null(), 1);
+                            }
+                        }
+                    });
+                    0
+                }
+                WM_DISPLAYCHANGE => {
+                    // 显示器布局 / 分辨率变化后按当前活动屏幕重新布局，避免回显留在屏幕外。
+                    let now = Instant::now();
+                    STATE.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        relayout_targets(&mut st, now);
+                        let hwnd0 = st.hwnds.first().copied().unwrap_or(ptr::null_mut());
+                        tick(hwnd0, &mut st, now, true);
+                    });
+                    0
+                }
                 WM_TIMER => {
                     if wparam == TIMER_ID {
                         let now = Instant::now();
                         STATE.with(|cell| {
                             let mut st = cell.borrow_mut();
                             let hwnd0 = st.hwnds.first().copied().unwrap_or(ptr::null_mut());
-                            tick(hwnd0, &mut st, now);
+                            tick(hwnd0, &mut st, now, false);
                             ECHO_MEM_BYTES.store(echo_state_mem_bytes(&st), Ordering::Relaxed);
                         });
                     }
@@ -992,15 +1119,47 @@ mod platform {
             UnregisterClassW(class_name.as_ptr(), hmod);
         }
     }
+
+    #[cfg(all(test, target_os = "windows"))]
+    mod tests {
+        use super::*;
+
+        /// 多屏：回显坐标始终落在活动显示器的工作区内（含副屏偏移、上下半屏堆叠与左右贴边）。
+        #[test]
+        fn target_pos_stays_within_secondary_monitor_work_area() {
+            let work = (1920.0, 0.0, 4480.0, 1400.0);
+            let (w, h) = (120, 56);
+            for ny in [0.14_f32, 0.86_f32] {
+                for slot in 0..5usize {
+                    let (x, y) = target_pos_in(work, slot, w, h, 1.0, 0.86, ny, 56);
+                    assert!(
+                        x >= work.0 && x + w as f32 <= work.2,
+                        "slot={slot} ny={ny} x={x} 应在副屏工作区内"
+                    );
+                    assert!(
+                        y >= work.1 && y + h as f32 <= work.3,
+                        "slot={slot} ny={ny} y={y} 应在副屏工作区内"
+                    );
+                }
+            }
+            // 左 / 右三分区贴边也留在副屏内。
+            let (x, _) = target_pos_in(work, 0, w, h, 1.0, 0.05, 0.14, 56);
+            assert!(x >= work.0 && x + w as f32 <= work.2, "左对齐 x={x}");
+            let (x, _) = target_pos_in(work, 0, w, h, 1.0, 0.95, 0.14, 56);
+            assert!(x >= work.0 && x + w as f32 <= work.2, "右对齐 x={x}");
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
     pub fn configure(
         _enabled: bool,
-        _pos: &str,
+        _pos_x: f32,
+        _pos_y: f32,
         _duration_ms: u32,
         _size_px: u32,
+        _transparency_pct: u32,
         _theme_dark: bool,
         _theme_accent: u32,
     ) {

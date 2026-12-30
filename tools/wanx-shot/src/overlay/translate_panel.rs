@@ -31,9 +31,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEALL, IDC_SIZENWSE, KillTimer, LoadCursorW, PostMessageW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CHAR,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE,
-    WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_GETFONT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_SIZE, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 
 pub(crate) const TRANSLATE_PANEL_CLASS: &str = "WanxTranslatePanel";
@@ -159,9 +160,10 @@ fn dict_covers(text: &str, dir: Lang, entries: Option<&[Entry]>) -> bool {
                 .collect::<Vec<_>>()
                 .join(" ")
                 .to_ascii_lowercase();
+            // joined 已统一为小写，输入单词同样转小写后再比对，避免首字母大写（如 Why）查不到。
             text.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '-')
                 .filter(|w| !w.is_empty())
-                .all(|w| joined.contains(w))
+                .all(|w| joined.contains(&w.to_ascii_lowercase()))
         }
     }
 }
@@ -209,29 +211,40 @@ fn zh_meaning_items(e: &Entry) -> Vec<MeaningItem> {
         .collect()
 }
 
-/// 英译汉同一英文词下的多个中文词条：每个中文词条独立成项，音标位置显示该英文词的音标。
+/// 英译汉同一英文词下的多个中文词条：每个中文词条独立成项，副文本位置显示该中文词条的
+/// 中文拼音（英文单词的 IPA 音标统一显示在标题行的单词之后）。
 fn en_meaning_items(group: &[&Entry]) -> Vec<MeaningItem> {
-    let d = dict();
     group
         .iter()
         .map(|e| {
-            let ipa = d.ipa_for(&e.en).or_else(|| {
-                if !e.ipa.trim().is_empty() {
-                    Some(e.ipa.clone())
-                } else {
-                    None
-                }
-            });
-            let phon = ipa
-                .filter(|ipa| !ipa.trim().is_empty())
-                .map(|ipa| format!("/{ipa}/"))
-                .unwrap_or_default();
+            // 仅含汉字的释义显示拼音；纯非中文释义不显示副文本。
+            let phon = if e.zh.chars().any(dict::is_cjk) {
+                dict::to_pinyin_display(&e.zh)
+            } else {
+                String::new()
+            };
             MeaningItem {
                 word: e.zh.clone(),
                 phon,
             }
         })
         .collect()
+}
+
+/// 英译汉标题行英文单词的 IPA 音标（`/.../` 形式）：优先逐词音标表，查不到时回退词条自带音标；
+/// 均无音标时返回空串。
+fn en_word_phonetic(e: &Entry) -> String {
+    let d = dict();
+    let ipa = d.ipa_for(&e.en).or_else(|| {
+        if !e.ipa.trim().is_empty() {
+            Some(e.ipa.clone())
+        } else {
+            None
+        }
+    });
+    ipa.filter(|ipa| !ipa.trim().is_empty())
+        .map(|ipa| format!("/{ipa}/"))
+        .unwrap_or_default()
 }
 
 /// 把一个词条里的多个译文拆分为独立词语 / 短语：词典释义以 `/`（以及 `|`、`;`）
@@ -525,22 +538,44 @@ pub(crate) struct TranslatePanel {
     input_font: isize,
 }
 
+/// 计算翻译面板首次显示位置（多屏适配）：
+/// - 有上次几何且面板中心位于活动显示器内：保留上次位置，仅约束到该显示器工作区；
+/// - 上次位置在其它显示器 / 无记录：在活动显示器工作区居中显示。
+fn initial_panel_geom(saved: Option<(i32, i32, i32, i32)>, mon: Rect, work: Rect) -> Rect {
+    let mut geom = match saved {
+        Some((x, y, w, h)) => {
+            let mut g = Rect::new(x, y, w.max(MIN_W), h.max(MIN_H));
+            let cx = g.x + g.w / 2;
+            let cy = g.y + g.h / 2;
+            let on_active = cx >= mon.x && cx < mon.right() && cy >= mon.y && cy < mon.bottom();
+            if !on_active {
+                g.x = work.x + (work.w - g.w) / 2;
+                g.y = work.y + (work.h - g.h) / 2;
+            }
+            g
+        }
+        None => {
+            let w = 460;
+            let h = 420;
+            Rect::new(work.x + (work.w - w) / 2, work.y + (work.h - h) / 2, w, h)
+        }
+    };
+    geom.w = geom.w.min(work.w.max(MIN_W));
+    geom.h = geom.h.min(work.h.max(MIN_H));
+    geom.x = geom.x.clamp(work.x, (work.right() - geom.w).max(work.x));
+    geom.y = geom.y.clamp(work.y, (work.bottom() - geom.h).max(work.y));
+    geom
+}
+
 impl TranslatePanel {
     pub(crate) fn create(engine: *mut c_void, shared: &crate::Shared) -> Option<Self> {
         let accent = shared.accent() | 0xFF00_0000;
         let palette = shared.palette();
         let settings: ShotSettings = shared.settings();
-        let vs = gdi::virtual_screen();
-        let mut geom = settings
-            .translate_panel_geom
-            .map(|(x, y, w, h)| Rect::new(x, y, w.max(MIN_W), h.max(MIN_H)))
-            .unwrap_or_else(|| {
-                let w = 460;
-                let h = 420;
-                Rect::new(vs.x + (vs.w - w) / 2, vs.y + (vs.h - h) / 2, w, h)
-            });
-        geom.x = geom.x.clamp(vs.x, vs.right() - 120);
-        geom.y = geom.y.clamp(vs.y, vs.bottom() - 120);
+        // 多屏适配：面板始终在「当前工作激活屏幕」（前台窗口所在显示器）上打开；
+        // 上次位置在其它显示器时，改在活动屏幕工作区居中显示，不再固定于主屏或虚拟屏中心。
+        let (mon, work) = gdi::active_monitor_rects();
+        let geom = initial_panel_geom(settings.translate_panel_geom, mon, work);
         let class = wide(TRANSLATE_PANEL_CLASS);
         let title = wide("WanxTools Translate");
         let hwnd = unsafe {
@@ -1138,7 +1173,7 @@ impl TranslatePanel {
         let sy = h - STATUS_H;
         let status = match &self.result {
             ResultState::Empty => {
-                "输入中文查英译或英文查汉译（均显示音标 + 喇叭朗读）；未收录自动回退离线模型"
+                "输入中文查英译或英文查汉译（单词显示音标、中文释义显示拼音 + 喇叭朗读）；未收录自动回退离线模型"
                     .to_string()
             }
             ResultState::Pending { lang } => match lang {
@@ -1596,6 +1631,102 @@ impl TranslatePanel {
         grid_y + rows * SIMILAR_CARD_H + (rows - 1).max(0) * SIMILAR_ROW_GAP
     }
 
+    /// 绘制词语标题行：词语（自动换行）+ 副文本（音标 / 拼音，保留 8px 间隔）+ 复制 / 朗读按钮。
+    /// 副文本为空或词语行放不下时换行，按钮始终紧跟副文本（无副文本时紧跟词语）。
+    /// 复制 / 朗读命中区均操作 `word` 本身。返回标题行底部（下一内容起始）Y 坐标。
+    #[allow(clippy::too_many_arguments)]
+    fn paint_word_header(
+        &mut self,
+        hdc: HDC,
+        x: i32,
+        y: i32,
+        max_w: i32,
+        content_right: i32,
+        word: &str,
+        phon: &str,
+        word_color: u32,
+    ) -> i32 {
+        let p = self.palette;
+        let accent = self.accent;
+        let hover = self.hover;
+        let mut y = y;
+        let mut lines = Self::wrap_lines(hdc, word, RESULT_FONT, 600, max_w);
+        let last_line = lines.pop().unwrap_or_default();
+        for line in &lines {
+            gdi::text_at(hdc, x, y, line, RESULT_FONT, word_color, 600);
+            y += RESULT_LINE_H;
+        }
+        gdi::text_at(hdc, x, y, &last_line, RESULT_FONT, word_color, 600);
+        let (lw, lh) = gdi::measure_text(hdc, &last_line, RESULT_FONT, 600);
+        // 副文本（音标 / 拼音）显示在词语之后并保留间隔；复制 / 朗读按钮紧随其后。
+        let (pw, ph) = if phon.is_empty() {
+            (0, 0)
+        } else {
+            gdi::measure_text(hdc, phon, RESULT_IPA_FONT, 400)
+        };
+        let phon_voff = ((lh - ph) / 2).max(0);
+        let phon_x = x + lw + 8;
+        let phon_drawn = !phon.is_empty() && phon_x + pw <= content_right;
+        if phon_drawn {
+            gdi::text_at(
+                hdc,
+                phon_x,
+                y + phon_voff,
+                phon,
+                RESULT_IPA_FONT,
+                p.text_dim,
+                400,
+            );
+        }
+        let after = if phon_drawn { phon_x + pw } else { x + lw };
+        let need = 6 + ICON_BOX + 4 + ICON_BOX + 4;
+        let (cp, sp) = if (phon.is_empty() || phon_drawn) && after + need <= content_right {
+            let cp = Rect::new(after + 6, y - 4, ICON_BOX, ICON_BOX);
+            let sp = Rect::new(cp.right() + 4, cp.y, ICON_BOX, ICON_BOX);
+            (cp, sp)
+        } else {
+            // 词语行放不下：副文本（若尚未绘制）与按钮换到下一行，按钮仍紧跟副文本之后。
+            let mut ny = y + RESULT_LINE_H;
+            let mut nx = x;
+            if !phon.is_empty() && !phon_drawn {
+                gdi::text_at(
+                    hdc,
+                    x,
+                    ny + phon_voff,
+                    phon,
+                    RESULT_IPA_FONT,
+                    p.text_dim,
+                    400,
+                );
+                nx = x + pw + 6;
+                if nx + ICON_BOX * 2 + 4 > content_right {
+                    ny += RESULT_LINE_H;
+                    nx = x;
+                }
+            }
+            let cp = Rect::new(nx, ny - 4, ICON_BOX, ICON_BOX);
+            let sp = Rect::new(cp.right() + 4, cp.y, ICON_BOX, ICON_BOX);
+            (cp, sp)
+        };
+        let copy_idx = self.copy_hits.len();
+        let hot = hover == Some(Hit::Copy(copy_idx));
+        if hot {
+            gdi::round_rect(hdc, cp, 5, Some(p.chip), Some((p.border, 1)));
+        }
+        Self::draw_copy_icon(hdc, cp, if hot { accent } else { p.text }, p.card());
+        self.copy_hits.push((cp, word.to_string()));
+
+        let speak_idx = self.speak_hits.len();
+        let hot_s = hover == Some(Hit::Speak(speak_idx));
+        if hot_s {
+            gdi::round_rect(hdc, sp, 5, Some(p.chip), Some((p.border, 1)));
+        }
+        Self::draw_speaker(hdc, sp, if hot_s { accent } else { p.text });
+        self.speak_hits.push((sp, word.to_string()));
+        // 图标行底部再空一行（与原有排版一致）。
+        cp.y + 4 + RESULT_LINE_H
+    }
+
     fn paint_result(&mut self, hdc: HDC, area: Rect, w: i32, h: i32) {
         // 临时取出结果，避免在绘制过程中持有 self.result 的借用而无法写入命中区。
         let result = std::mem::replace(&mut self.result, ResultState::Empty);
@@ -1638,7 +1769,7 @@ impl TranslatePanel {
                     hdc,
                     x,
                     y + 64,
-                    "英 → 中：中文 / 单词 / 音标；未收录时显示模型翻译全文",
+                    "英 → 中：单词 + 音标、中文释义 + 拼音；未收录时显示模型翻译全文",
                     14,
                     p.text_dim,
                     400,
@@ -1651,13 +1782,25 @@ impl TranslatePanel {
                 lang: Lang::ZhEn,
                 entries,
             } => {
-                // 汉译英：每个英文译文词语独立成格（词语 + 复制按钮 + 音标 + 朗读按钮），
-                // 一行最多三个、超出自动换行。
+                // 汉译英：标题行显示中文词语、中文拼音与复制 / 朗读按钮；下方每个英文译文词语
+                // 独立成格（词语 + 复制按钮 + 音标 + 朗读按钮），一行最多三个、超出自动换行。
                 for e in entries.iter().take(80) {
-                    for line in Self::wrap_lines(hdc, &e.zh, RESULT_FONT, 600, max_w) {
-                        gdi::text_at(hdc, x, y, &line, RESULT_FONT, p.text, 600);
-                        y += RESULT_LINE_H;
-                    }
+                    // 标题行：中文词语 + 中文拼音（保留间隔）+ 复制 / 朗读按钮。
+                    let pinyin = if e.zh.chars().any(dict::is_cjk) {
+                        dict::to_pinyin_display(&e.zh)
+                    } else {
+                        String::new()
+                    };
+                    y = self.paint_word_header(
+                        hdc,
+                        x,
+                        y,
+                        max_w,
+                        content_right,
+                        &e.zh,
+                        &pinyin,
+                        p.text,
+                    );
                     let items = zh_meaning_items(e);
                     y = self.paint_meaning_grid(hdc, x, y, max_w, &items, RESULT_FONT, 600, accent);
                     y += RESULT_ENTRY_GAP;
@@ -1683,41 +1826,8 @@ impl TranslatePanel {
                     }
                     let group = &capped[start..i];
 
-                    let mut en_lines = Self::wrap_lines(hdc, &en, RESULT_FONT, 600, max_w);
-                    let last_line = en_lines.pop().unwrap_or_default();
-                    for line in &en_lines {
-                        gdi::text_at(hdc, x, y, line, RESULT_FONT, accent, 600);
-                        y += RESULT_LINE_H;
-                    }
-                    gdi::text_at(hdc, x, y, &last_line, RESULT_FONT, accent, 600);
-                    let (lw, _) = gdi::measure_text(hdc, &last_line, RESULT_FONT, 600);
-                    let need = 6 + ICON_BOX + 4 + ICON_BOX + 4;
-                    let (cp, sp) = if x + lw + need <= content_right {
-                        let cp = Rect::new(x + lw + 6, y - 4, ICON_BOX, ICON_BOX);
-                        let sp = Rect::new(cp.right() + 4, y - 4, ICON_BOX, ICON_BOX);
-                        (cp, sp)
-                    } else {
-                        let cp = Rect::new(x, y + RESULT_LINE_H - 4, ICON_BOX, ICON_BOX);
-                        let sp = Rect::new(cp.right() + 4, cp.y, ICON_BOX, ICON_BOX);
-                        y += RESULT_LINE_H;
-                        (cp, sp)
-                    };
-                    let copy_idx = self.copy_hits.len();
-                    let hot = hover == Some(Hit::Copy(copy_idx));
-                    if hot {
-                        gdi::round_rect(hdc, cp, 5, Some(p.chip), Some((p.border, 1)));
-                    }
-                    Self::draw_copy_icon(hdc, cp, if hot { accent } else { p.text }, p.card());
-                    self.copy_hits.push((cp, en.clone()));
-
-                    let speak_idx = self.speak_hits.len();
-                    let hot_s = hover == Some(Hit::Speak(speak_idx));
-                    if hot_s {
-                        gdi::round_rect(hdc, sp, 5, Some(p.chip), Some((p.border, 1)));
-                    }
-                    Self::draw_speaker(hdc, sp, if hot_s { accent } else { p.text });
-                    self.speak_hits.push((sp, en.clone()));
-                    y += RESULT_LINE_H;
+                    let phon = en_word_phonetic(group[0]);
+                    y = self.paint_word_header(hdc, x, y, max_w, content_right, &en, &phon, accent);
 
                     let items = en_meaning_items(group);
                     y = self.paint_meaning_grid(hdc, x, y, max_w, &items, RESULT_FONT, 600, p.text);
@@ -1728,7 +1838,7 @@ impl TranslatePanel {
                 }
             }
             ResultState::Fallback { text, .. } => {
-                // 词典未命中：直接展示模型翻译全文，并在结果末尾放置喇叭与复制图标。
+                // 词典未命中：直接展示模型翻译全文，并在结果末尾放置复制与朗读图标（中英文均适用）。
                 let lines = Self::wrap_lines(hdc, text, FALLBACK_FONT, 500, max_w);
                 for (i, line) in lines.iter().enumerate() {
                     gdi::text_at(
@@ -1742,8 +1852,11 @@ impl TranslatePanel {
                     );
                 }
                 let mut end_y = y + lines.len() as i32 * FALLBACK_LINE_H;
-                let has_en = text.chars().any(|c| c.is_ascii_alphabetic());
-                if has_en {
+                // 英文或中文译文均可复制与朗读（长英文翻译得到的中文结果同样带复制 / 朗读按钮）。
+                let speakable = text
+                    .chars()
+                    .any(|c| c.is_ascii_alphabetic() || dict::is_cjk(c));
+                if speakable {
                     let last = lines.last().map(|s| s.as_str()).unwrap_or("");
                     let (lw, _) = gdi::measure_text(hdc, last, FALLBACK_FONT, 500);
                     let (bx, by, wrapped) = if x + lw + 6 + ICON_BOX * 2 + 8 <= content_right {
@@ -2144,6 +2257,25 @@ impl TranslatePanel {
     }
 
     /// 处理面板窗口消息；返回 Some(LRESULT) 表示已处理。
+    /// 显示器布局变化后把面板约束回所在显示器的工作区，避免留在已断开的屏幕外。
+    fn fit_to_current_monitor(&mut self, hwnd: HWND) {
+        let work = gdi::work_area_for_rect(self.geom);
+        let w = self.geom.w.min(work.w.max(MIN_W));
+        let h = self.geom.h.min(work.h.max(MIN_H));
+        let x = self.geom.x.clamp(work.x, (work.right() - w).max(work.x));
+        let y = self.geom.y.clamp(work.y, (work.bottom() - h).max(work.y));
+        if (x, y, w, h) == (self.geom.x, self.geom.y, self.geom.w, self.geom.h) {
+            return;
+        }
+        self.geom = Rect::new(x, y, w, h);
+        unsafe {
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        }
+        self.sync_input_height();
+        self.layout_children();
+        unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+    }
+
     pub(crate) fn on_msg(
         &mut self,
         hwnd: HWND,
@@ -2161,6 +2293,10 @@ impl TranslatePanel {
                 unsafe { GetClientRect(hwnd, &mut rc) };
                 self.paint(hdc, rc.right, rc.bottom);
                 unsafe { EndPaint(hwnd, &ps) };
+                Some(0)
+            }
+            WM_DISPLAYCHANGE => {
+                self.fit_to_current_monitor(hwnd);
                 Some(0)
             }
             WM_SIZE => {
@@ -2329,6 +2465,40 @@ mod tests {
 
     /// 串行化访问系统剪贴板的测试，避免并行用例互相覆盖剪贴板内容导致偶发失败。
     static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 多屏：面板在活动显示器上打开；上次位置在其它屏幕时改到活动屏幕居中，并约束在工作区内。
+    #[test]
+    fn panel_initial_geom_follows_active_monitor() {
+        let mon2 = Rect::new(1920, 0, 2560, 1440);
+        let work2 = Rect::new(1920, 0, 2560, 1400);
+        let center2 = (1920 + (2560 - 460) / 2, (1400 - 420) / 2);
+
+        // 无历史位置：在活动屏工作区居中。
+        let g = initial_panel_geom(None, mon2, work2);
+        assert_eq!((g.w, g.h), (460, 420));
+        assert_eq!((g.x, g.y), center2);
+
+        // 上次在主屏，活动屏是副屏：改到副屏居中。
+        let g = initial_panel_geom(Some((100, 100, 460, 420)), mon2, work2);
+        assert_eq!((g.x, g.y), center2);
+
+        // 上次已在活动屏内：保留位置。
+        let g = initial_panel_geom(Some((2500, 100, 460, 420)), mon2, work2);
+        assert_eq!((g.x, g.y), (2500, 100));
+
+        // 上次在活动屏但越界：夹紧到工作区边缘。
+        let g = initial_panel_geom(Some((4020, 1000, 460, 420)), mon2, work2);
+        assert_eq!((g.right(), g.bottom()), (1920 + 2560, 1400));
+
+        // 历史尺寸超过工作区：收缩到工作区大小并贴齐左上角。
+        let g = initial_panel_geom(Some((1920, 0, 9999, 9999)), mon2, work2);
+        assert_eq!((g.w, g.h), (2560, 1400));
+        assert_eq!((g.x, g.y), (1920, 0));
+
+        // 上次位置在已断开的屏幕（负坐标）：改到活动屏居中。
+        let g = initial_panel_geom(Some((-3000, 200, 460, 420)), mon2, work2);
+        assert_eq!((g.x, g.y), center2);
+    }
 
     fn test_shared() -> Arc<crate::Shared> {
         Arc::new(crate::Shared {
@@ -2620,6 +2790,21 @@ mod tests {
         let dummy = 1usize as *mut c_void;
         let mut panel = TranslatePanel::create(dummy, &shared).expect("panel create");
         let hwnd = panel.hwnd;
+        // 面板创建位置取决于前台窗口所在显示器（可能是不同 DPI 的副屏），
+        // 本用例只验证拖动/缩放坐标换算，统一挪到主屏已知位置以消除环境差异。
+        let home = Rect::new(100, 120, 460, 420);
+        panel.geom = home;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                home.x,
+                home.y,
+                home.w,
+                home.h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
         let cur_sizeall = unsafe { LoadCursorW(ptr::null_mut(), IDC_SIZEALL) };
         let cur_sizenwse = unsafe { LoadCursorW(ptr::null_mut(), IDC_SIZENWSE) };
         let cur_hand = unsafe { LoadCursorW(ptr::null_mut(), IDC_HAND) };
@@ -3089,14 +3274,19 @@ mod tests {
         // 中译英：近似词卡片第二行为英文单词 + 复制按钮
         set_input(&panel, "你好");
         query(&mut panel);
-        let entry_count: usize = match &panel.result {
-            ResultState::Dict { entries, .. } => entries
-                .iter()
-                .take(80)
-                .map(|e| split_translations(&e.en).len())
-                .sum(),
+        // header_count：每个中文词条标题行各带一组复制 / 朗读按钮；entry_count：下方每个英文译文各一组。
+        let (entry_count, header_count): (usize, usize) = match &panel.result {
+            ResultState::Dict { entries, .. } => (
+                entries
+                    .iter()
+                    .take(80)
+                    .map(|e| split_translations(&e.en).len())
+                    .sum(),
+                entries.len().min(80),
+            ),
             other => panic!("期望词典命中，实际 {other:?}"),
         };
+        let hit_base = header_count + entry_count;
         assert!(
             !panel.similar.is_empty(),
             "你好 应返回近似词：{:?}",
@@ -3112,18 +3302,18 @@ mod tests {
         );
         assert_eq!(
             panel.copy_hits.len(),
-            entry_count + cards.len(),
-            "中译英每个英文译文及每张近似词卡片均应带复制按钮"
+            hit_base + cards.len(),
+            "中译英每个标题行、每个英文译文及每张近似词卡片均应带复制按钮"
         );
         assert_eq!(
             panel.speak_hits.len(),
-            entry_count,
-            "中译英每个英文译文均应带朗读按钮"
+            hit_base,
+            "中译英每个标题行与每个英文译文均应带朗读按钮"
         );
         // 每张近似词卡片右上角均有复制按钮，中译英时点击复制第二行展示的英文译文
         let d = dict();
         for (i, (card, word)) in cards.iter().enumerate() {
-            let (r, text) = panel.copy_hits[entry_count + i].clone();
+            let (r, text) = panel.copy_hits[hit_base + i].clone();
             let expected_en = d
                 .lookup_zh(word)
                 .and_then(|es| es.into_iter().next())
@@ -3143,11 +3333,11 @@ mod tests {
             assert!(r.x > card.x + card.w / 2, "复制按钮位于卡片右侧");
             assert_eq!(
                 panel.hit(r.x + r.w / 2, r.y + r.h / 2),
-                Some(Hit::Copy(entry_count + i)),
+                Some(Hit::Copy(hit_base + i)),
                 "近似词卡片右上角复制按钮可点击命中"
             );
         }
-        let (card_copy_rect, card_copy_en) = panel.copy_hits[entry_count].clone();
+        let (card_copy_rect, card_copy_en) = panel.copy_hits[hit_base].clone();
         panel.on_click(
             panel.hwnd,
             card_copy_rect.x + card_copy_rect.w / 2,
@@ -3424,50 +3614,67 @@ mod tests {
             entries: vec![entry("single")],
         };
         panel.paint(db.hdc, pw, ph);
-        assert_eq!(panel.copy_hits.len(), 1);
-        assert_eq!(panel.speak_hits.len(), 1);
-        assert_eq!(panel.copy_hits[0].1, "single", "复制按钮复制该译文本身");
-        assert_eq!(panel.speak_hits[0].1, "single", "朗读按钮朗读该译文本身");
-        let one_y = panel.copy_hits[0].0.y;
+        // 中文标题行 1 组 + 译文 1 组。
+        assert_eq!(panel.copy_hits.len(), 2);
+        assert_eq!(panel.speak_hits.len(), 2);
+        assert_eq!(
+            panel.copy_hits[0].1, "测试",
+            "标题行复制按钮复制中文词语本身"
+        );
+        assert_eq!(
+            panel.speak_hits[0].1, "测试",
+            "标题行朗读按钮朗读中文词语本身"
+        );
+        assert_eq!(panel.copy_hits[1].1, "single", "复制按钮复制该译文本身");
+        assert_eq!(panel.speak_hits[1].1, "single", "朗读按钮朗读该译文本身");
+        let one_y = panel.copy_hits[1].0.y;
         // 4 个译文：每行最多 3 个，自动换到第二行；每个译文各自独立注册复制 / 朗读命中区。
         panel.result = ResultState::Dict {
             lang: Lang::ZhEn,
             entries: vec![entry("one/two/three/four")],
         };
         panel.paint(db.hdc, pw, ph);
-        assert_eq!(panel.copy_hits.len(), 4, "4 个译文应各自带复制按钮");
-        assert_eq!(panel.speak_hits.len(), 4, "4 个译文应各自带朗读按钮");
+        assert_eq!(
+            panel.copy_hits.len(),
+            5,
+            "标题行 1 个 + 4 个译文各 1 个复制按钮"
+        );
+        assert_eq!(
+            panel.speak_hits.len(),
+            5,
+            "标题行 1 个 + 4 个译文各 1 个朗读按钮"
+        );
         let words = ["one", "two", "three", "four"];
         for (i, w) in words.iter().enumerate() {
-            assert_eq!(panel.copy_hits[i].1, *w, "复制按钮对应第 {i} 个译文");
-            assert_eq!(panel.speak_hits[i].1, *w, "朗读按钮对应第 {i} 个译文");
+            assert_eq!(panel.copy_hits[1 + i].1, *w, "复制按钮对应第 {i} 个译文");
+            assert_eq!(panel.speak_hits[1 + i].1, *w, "朗读按钮对应第 {i} 个译文");
         }
         // 前三个同处第一行，第四个换到第二行。
-        assert_eq!(panel.copy_hits[0].0.y, one_y);
-        assert_eq!(panel.copy_hits[1].0.y, one_y, "第二项仍在第一行");
-        assert_eq!(panel.copy_hits[2].0.y, one_y, "第三项仍在第一行");
+        assert_eq!(panel.copy_hits[1].0.y, one_y);
+        assert_eq!(panel.copy_hits[2].0.y, one_y, "第二项仍在第一行");
+        assert_eq!(panel.copy_hits[3].0.y, one_y, "第三项仍在第一行");
         let row_h = RESULT_LINE_H + MEANING_SUB_LINE_H + MEANING_ROW_GAP;
         assert_eq!(
-            panel.copy_hits[3].0.y - one_y,
+            panel.copy_hits[4].0.y - one_y,
             row_h,
             "第 4 个译文应换到第二行（词语行 + 音标行 + 行间距）"
         );
         assert!(
-            panel.copy_hits[3].0.x < panel.copy_hits[0].0.x + 40,
+            panel.copy_hits[4].0.x < panel.copy_hits[1].0.x + 40,
             "换行后第 4 项从第一列开始"
         );
         for (i, (r, _)) in panel.copy_hits.iter().enumerate() {
             assert_eq!(
                 panel.hit(r.x + r.w / 2, r.y + r.h / 2),
                 Some(Hit::Copy(i)),
-                "第 {i} 个译文的复制按钮可点击命中"
+                "第 {i} 个复制按钮可点击命中"
             );
         }
         for (i, (r, _)) in panel.speak_hits.iter().enumerate() {
             assert_eq!(
                 panel.hit(r.x + r.w / 2, r.y + r.h / 2),
                 Some(Hit::Speak(i)),
-                "第 {i} 个译文的朗读按钮可点击命中"
+                "第 {i} 个朗读按钮可点击命中"
             );
         }
         // 3 个译文仍为一行，与单个译文底部位置一致。
@@ -3476,9 +3683,9 @@ mod tests {
             entries: vec![entry("one/two/three")],
         };
         panel.paint(db.hdc, pw, ph);
-        assert_eq!(panel.copy_hits.len(), 3);
+        assert_eq!(panel.copy_hits.len(), 4);
         assert!(
-            panel.copy_hits.iter().all(|(r, _)| r.y == one_y),
+            panel.copy_hits[1..].iter().all(|(r, _)| r.y == one_y),
             "3 个译文保持一行显示"
         );
         // 英译汉：同一英文词的 5 个中文译文分别独立显示，各自带复制 / 朗读按钮与英文音标；
@@ -3570,7 +3777,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].phon.is_empty(), "无音标时不显示空音标占位");
 
-        // 英译汉：每个中文词条独立成项，音标位置显示该英文词的音标（不再是拼音）
+        // 英译汉：每个中文词条独立成项，副文本显示该中文词条的中文拼音（不再显示英文音标）
         let e3 = Entry {
             zh: "你好".into(),
             en: "hello".into(),
@@ -3580,14 +3787,8 @@ mod tests {
         let items = en_meaning_items(&group);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].word, "你好");
-        let hello_ipa = dict().ipa_for("hello").expect("hello 应有音标");
-        assert_eq!(items[0].phon, format!("/{hello_ipa}/"));
-        assert!(
-            items[0].phon.starts_with('/') && items[0].phon.ends_with('/'),
-            "英译汉音标行应为 /.../ 格式：{:?}",
-            items[0].phon
-        );
-        // 多个中文词条均各自带该英文词的音标（同一音标按项显示）
+        assert_eq!(items[0].phon, "nǐ hǎo", "中文释义应显示中文拼音");
+        // 多个中文词条各自显示自己的中文拼音
         let e_multi = [
             Entry {
                 zh: "苹果".into(),
@@ -3603,27 +3804,31 @@ mod tests {
         let refs: Vec<&Entry> = e_multi.iter().collect();
         let items = en_meaning_items(&refs);
         assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|m| m.word.starts_with("苹果")));
-        let apple_ipa = dict().ipa_for("apple").expect("apple 应有音标");
-        assert!(
-            items.iter().all(|m| m.phon == format!("/{apple_ipa}/")),
-            "英译汉每个中文词条的音标行均显示对应英文音标：{items:?}"
-        );
-        // 逐词音标表查不到时回退词条自带音标；两者都没有则 phon 为空（不显示 //，直接显示朗读按钮）
+        assert_eq!(items[0].phon, "píng guǒ");
+        assert_eq!(items[1].phon, "píng guǒ gōng sī");
+        // 非中文词条没有拼音，phon 为空（不显示空占位）
+        let e_ascii = Entry {
+            zh: "OK".into(),
+            en: "ok".into(),
+            ipa: "".into(),
+        };
+        let items = en_meaning_items(&[&e_ascii]);
+        assert!(items[0].phon.is_empty(), "非中文释义无拼音时 phon 为空");
+        // 英文标题音标：优先逐词音标表，查不到回退词条自带音标
+        let hello_ipa = dict().ipa_for("hello").expect("hello 应有音标");
+        assert_eq!(en_word_phonetic(&e3), format!("/{hello_ipa}/"));
         let e_fallback = Entry {
             zh: "测试".into(),
             en: "zzzzqq".into(),
             ipa: "test-ipa".into(),
         };
-        let items = en_meaning_items(&[&e_fallback]);
-        assert_eq!(items[0].phon, "/test-ipa/");
+        assert_eq!(en_word_phonetic(&e_fallback), "/test-ipa/");
         let e_none = Entry {
             zh: "测试".into(),
             en: "zzqq".into(),
             ipa: "".into(),
         };
-        let items = en_meaning_items(&[&e_none]);
-        assert!(items[0].phon.is_empty(), "无音标时 phon 为空");
+        assert!(en_word_phonetic(&e_none).is_empty());
     }
 
     /// 图标紧随文本：复制按钮紧跟单词之后，朗读按钮紧跟音标之后；无音标时朗读按钮直接跟在复制按钮之后。
@@ -3649,13 +3854,31 @@ mod tests {
             }],
         };
         panel.paint(db.hdc, pw, ph);
-        assert_eq!(panel.copy_hits.len(), 1);
-        assert_eq!(panel.speak_hits.len(), 1);
-        assert_eq!(panel.copy_hits[0].1, "tool");
-        assert_eq!(panel.speak_hits[0].1, "tool");
-        let (word_w, _) = gdi::measure_text(db.hdc, "tool", RESULT_FONT, 600);
+        // 标题行（中文词语 + 拼音 + 复制 / 朗读）1 组 + 译文网格 1 组。
+        assert_eq!(panel.copy_hits.len(), 2);
+        assert_eq!(panel.speak_hits.len(), 2);
+        // 标题行：拼音位于中文词语之后并保留间隔，复制 / 朗读按钮紧随拼音之后。
+        assert_eq!(panel.copy_hits[0].1, "工具");
+        assert_eq!(panel.speak_hits[0].1, "工具");
+        let (head_w, _) = gdi::measure_text(db.hdc, "工具", RESULT_FONT, 600);
+        let (pinyin_w, _) = gdi::measure_text(db.hdc, "gōng jù", RESULT_IPA_FONT, 400);
         assert_eq!(
             panel.copy_hits[0].0.x,
+            content_x + head_w + 8 + pinyin_w + 6,
+            "标题行复制按钮应位于拼音之后（拼音紧跟中文词语并保留间隔）"
+        );
+        assert_eq!(
+            panel.speak_hits[0].0.x,
+            panel.copy_hits[0].0.right() + 4,
+            "标题行朗读按钮紧随复制按钮"
+        );
+        assert_eq!(panel.speak_hits[0].0.y, panel.copy_hits[0].0.y);
+        // 译文网格：复制按钮紧跟单词，朗读按钮紧跟音标。
+        assert_eq!(panel.copy_hits[1].1, "tool");
+        assert_eq!(panel.speak_hits[1].1, "tool");
+        let (word_w, _) = gdi::measure_text(db.hdc, "tool", RESULT_FONT, 600);
+        assert_eq!(
+            panel.copy_hits[1].0.x,
             content_x + word_w + MEANING_ICON_GAP,
             "复制按钮应紧跟单词之后（而非单元格右边缘）"
         );
@@ -3669,12 +3892,12 @@ mod tests {
         assert!(!phon.is_empty());
         let (phon_w, _) = gdi::measure_text(db.hdc, &phon, RESULT_IPA_FONT, 400);
         assert_eq!(
-            panel.speak_hits[0].0.x,
+            panel.speak_hits[1].0.x,
             content_x + phon_w + MEANING_ICON_GAP,
             "朗读按钮应紧跟音标之后（而非单元格右边缘）"
         );
         assert!(
-            panel.speak_hits[0].0.y > panel.copy_hits[0].0.y,
+            panel.speak_hits[1].0.y > panel.copy_hits[1].0.y,
             "音标行位于单词行下方"
         );
 
@@ -3688,23 +3911,132 @@ mod tests {
             }],
         };
         panel.paint(db.hdc, pw, ph);
-        assert_eq!(panel.copy_hits.len(), 1);
-        assert_eq!(panel.speak_hits.len(), 1);
+        assert_eq!(panel.copy_hits.len(), 2);
+        assert_eq!(panel.speak_hits.len(), 2);
         let (fake_w, _) = gdi::measure_text(db.hdc, "zzqq", RESULT_FONT, 600);
         assert_eq!(
-            panel.copy_hits[0].0.x,
+            panel.copy_hits[1].0.x,
             content_x + fake_w + MEANING_ICON_GAP,
             "复制按钮紧跟无音标单词"
         );
         assert_eq!(
-            panel.speak_hits[0].0.x,
-            panel.copy_hits[0].0.right() + MEANING_ICON_GAP,
+            panel.speak_hits[1].0.x,
+            panel.copy_hits[1].0.right() + MEANING_ICON_GAP,
             "无音标时朗读按钮直接紧跟在复制按钮之后"
         );
         assert_eq!(
-            panel.speak_hits[0].0.y, panel.copy_hits[0].0.y,
+            panel.speak_hits[1].0.y, panel.copy_hits[1].0.y,
             "无音标时朗读按钮与复制按钮同一行"
         );
+        unsafe { DestroyWindow(panel.hwnd) };
+    }
+
+    /// 英文查词不区分大小写：首字母大写（Why）与全小写（why）都应命中内置词典并给出近似词。
+    #[test]
+    fn english_query_is_case_insensitive() {
+        super::super::register_class(TRANSLATE_PANEL_CLASS, test_proc, 0);
+        let shared = test_shared();
+        let mut panel =
+            TranslatePanel::create(1usize as *mut c_void, &shared).expect("panel create");
+        for input in ["why", "Why", "WHY"] {
+            set_input(&panel, input);
+            query(&mut panel);
+            match &panel.result {
+                ResultState::Dict { lang, entries } => {
+                    assert_eq!(*lang, Lang::EnZh, "{input} 应判定为英译汉");
+                    assert!(
+                        entries.iter().any(|e| e.en.eq_ignore_ascii_case("why")),
+                        "{input} 应命中内置词典：{entries:?}"
+                    );
+                }
+                other => panic!("{input} 应命中内置词典，实际 {other:?}"),
+            }
+            assert!(
+                !panel.similar.is_empty(),
+                "{input} 应显示近似词卡片：{:?}",
+                panel.similar
+            );
+            assert!(
+                panel.similar.iter().all(|w| !w.eq_ignore_ascii_case("why")),
+                "{input} 近似词不包含全匹配单词本身：{:?}",
+                panel.similar
+            );
+        }
+        unsafe { DestroyWindow(panel.hwnd) };
+    }
+
+    /// 长英文翻译回退：翻译完成的中文结果后同样显示复制与朗读按钮。
+    #[test]
+    fn fallback_chinese_result_shows_copy_and_speak_buttons() {
+        super::super::register_class(TRANSLATE_PANEL_CLASS, test_proc, 0);
+        let shared = test_shared();
+        let mut panel =
+            TranslatePanel::create(1usize as *mut c_void, &shared).expect("panel create");
+        let (pw, ph) = (panel.geom.w, panel.geom.h);
+        let db = Dib::new(pw, ph).expect("dib");
+        let text =
+            "这是一个由本地离线模型翻译得到的中文结果，用于验证长英文翻译后的复制与朗读按钮。";
+        panel.result = ResultState::Fallback {
+            lang: Lang::EnZh,
+            text: text.into(),
+        };
+        panel.paint(db.hdc, pw, ph);
+        assert_eq!(panel.copy_hits.len(), 1, "中文翻译结果后应显示复制按钮");
+        assert_eq!(panel.speak_hits.len(), 1, "中文翻译结果后应显示朗读按钮");
+        let (cr, ct) = panel.copy_hits[0].clone();
+        let (sr, st) = panel.speak_hits[0].clone();
+        assert_eq!(ct, text, "复制按钮复制完整中文译文");
+        assert_eq!(st, text, "朗读按钮朗读完整中文译文");
+        assert_eq!(
+            panel.hit(cr.x + cr.w / 2, cr.y + cr.h / 2),
+            Some(Hit::Copy(0))
+        );
+        assert_eq!(
+            panel.hit(sr.x + sr.w / 2, sr.y + sr.h / 2),
+            Some(Hit::Speak(0))
+        );
+        unsafe { DestroyWindow(panel.hwnd) };
+    }
+
+    /// 英译汉标题行：音标显示在英文单词之后并保留间隔，复制 / 朗读按钮紧随音标之后且相对位置不变。
+    #[test]
+    fn en_header_puts_phonetic_between_word_and_icons() {
+        super::super::register_class(TRANSLATE_PANEL_CLASS, test_proc, 0);
+        let shared = test_shared();
+        let mut panel =
+            TranslatePanel::create(1usize as *mut c_void, &shared).expect("panel create");
+        let (pw, ph) = (panel.geom.w, panel.geom.h);
+        let db = Dib::new(pw, ph).expect("dib");
+        let l = panel.layout(pw, ph);
+        let content_x = l.result.x + 12;
+        let e = Entry {
+            zh: "使命".into(),
+            en: "mission".into(),
+            ipa: "".into(),
+        };
+        let phon = en_word_phonetic(&e);
+        assert!(
+            phon.starts_with('/') && phon.ends_with('/'),
+            "英文单词应带 /.../ 音标：{phon:?}"
+        );
+        panel.result = ResultState::Dict {
+            lang: Lang::EnZh,
+            entries: vec![e],
+        };
+        panel.paint(db.hdc, pw, ph);
+        let (word_w, _) = gdi::measure_text(db.hdc, "mission", RESULT_FONT, 600);
+        let (phon_w, _) = gdi::measure_text(db.hdc, &phon, RESULT_IPA_FONT, 400);
+        let (cr, ct) = panel.copy_hits[0].clone();
+        let (sr, st) = panel.speak_hits[0].clone();
+        assert_eq!(ct, "mission");
+        assert_eq!(st, "mission");
+        assert_eq!(
+            cr.x,
+            content_x + word_w + 8 + phon_w + 6,
+            "复制按钮应位于音标之后（音标紧跟单词并保留间隔）"
+        );
+        assert_eq!(sr.x, cr.right() + 4, "朗读按钮仍紧随复制按钮");
+        assert_eq!(sr.y, cr.y, "复制与朗读按钮仍在同一行");
         unsafe { DestroyWindow(panel.hwnd) };
     }
 

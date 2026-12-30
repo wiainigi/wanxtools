@@ -225,6 +225,10 @@ pub enum HostEvent {
     SyncMouse {
         settings: MouseSettings,
     },
+    /// 鼠标工具音量记忆值变化（滚轮调节或开启音量记忆时记录）：写回配置并落盘。
+    PersistMouseVolume {
+        pct: i32,
+    },
     /// 统计工具配置变化：运行时更新已挂载的鼠标 / 键盘统计开关。
     SyncStats {
         settings: StatsSettings,
@@ -631,14 +635,17 @@ pub fn sync_launcher(
 }
 
 /// 挂载鼠标工具：安装全局滚轮手势钩子。已挂载时忽略重复请求。
-pub fn mount_mouse(windows: &HostWindows, settings: MouseSettings) {
+pub fn mount_mouse(windows: &HostWindows, settings: MouseSettings, tx: mpsc::Sender<HostEvent>) {
     let Ok(mut guard) = windows.mouse_service.lock() else {
         return;
     };
     if guard.is_some() {
         return;
     }
-    match wanx_mouse::MouseService::start(settings) {
+    let persist: wanx_mouse::VolumeMemoryPersist = Box::new(move |pct| {
+        let _ = tx.send(HostEvent::PersistMouseVolume { pct });
+    });
+    match wanx_mouse::MouseService::start(settings, persist) {
         Ok(service) => *guard = Some(service),
         Err(e) => eprintln!("[WanxTools] 鼠标工具启动失败：{e}"),
     }
@@ -659,6 +666,17 @@ pub fn sync_mouse(windows: &HostWindows, settings: MouseSettings) {
     if let Ok(guard) = windows.mouse_service.lock() {
         if let Some(service) = guard.as_ref() {
             service.update(settings);
+        }
+    }
+}
+
+/// 把鼠标工具记录的新音量记忆值写回设置页配置并落盘（不反向同步服务）。
+pub fn persist_mouse_volume(windows: &HostWindows, cx: &mut App, pct: i32) {
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                view.persist_mouse_volume(pct, cx);
+            });
         }
     }
 }

@@ -1652,6 +1652,18 @@ mod platform {
                 fill_rect(hdc, 0, DIVIDER_Y, w, 1, COL_BORDER);
 
                 if st.view.is_empty() {
+                    let in_default = st
+                        .groups
+                        .get(st.active)
+                        .map(|g| g.id == DEFAULT_GROUP_ID)
+                        .unwrap_or(false);
+                    let empty_hint = if !st.query.is_empty() {
+                        "没有找到匹配的内容，换个关键词试试吧～"
+                    } else if in_default {
+                        "当前分组暂无内容，复制文本 / 图片 / 文件 / 文件夹试试吧～"
+                    } else {
+                        "暂无分组快捷短语，点击右上角设置进行添加管理。"
+                    };
                     let mut rc = RECT {
                         left: 22,
                         top: LIST_TOP + 24,
@@ -1660,11 +1672,7 @@ mod platform {
                     };
                     draw_text(
                         hdc,
-                        if st.query.is_empty() {
-                            "当前分组暂无内容，复制文本 / 图片 / 文件 / 文件夹试试吧～"
-                        } else {
-                            "没有找到匹配的内容，换个关键词试试吧～"
-                        },
+                        empty_hint,
                         &mut rc,
                         COL_MUTED,
                         font_item,

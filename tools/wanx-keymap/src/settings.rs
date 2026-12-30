@@ -20,17 +20,102 @@ pub const KEY_ECHO_TRANSPARENCY_MAX: u32 = 90;
 pub const KEY_ECHO_TRANSPARENCY_STEP: u32 = 10;
 pub const KEY_ECHO_TRANSPARENCY_DEFAULT: u32 = 20;
 
-/// 按键回显位置（屏幕八方向）。
-pub const KEY_ECHO_POSITIONS: [(&str, &str); 8] = [
-    ("tl", "左上"),
-    ("tc", "上中"),
-    ("tr", "右上"),
-    ("ml", "左中"),
-    ("mr", "右中"),
-    ("bl", "左下"),
-    ("bc", "下中"),
-    ("br", "右下"),
-];
+/// 按键回显「位置」元素中心的默认归一化坐标（0..1，相对模拟屏幕 / 实际工作区）。
+/// 默认值对应右上方区域。
+pub const KEY_ECHO_POS_X_DEFAULT: f32 = 0.86;
+pub const KEY_ECHO_POS_Y_DEFAULT: f32 = 0.14;
+
+/// 按键回显设置页模拟屏幕尺寸（16:9），归一化坐标与「位置」元素尺寸均以此为基准。
+pub const KEY_ECHO_SCREEN_W: f32 = 480.0;
+pub const KEY_ECHO_SCREEN_H: f32 = 270.0;
+
+/// 模拟屏幕中「位置」元素的尺寸（随键帽大小缩放，保证足够的可拖动面积）。
+pub fn key_echo_marker_size(size_px: u32) -> (f32, f32) {
+    let scale = size_px as f32 / KEY_ECHO_SIZE_DEFAULT as f32;
+    (
+        (96.0 * scale).clamp(72.0, 150.0),
+        (40.0 * scale).clamp(32.0, 64.0),
+    )
+}
+
+/// 「位置」元素宽度占模拟屏宽度的比例，用于实际回显时以「位置」矩形边缘对齐。
+pub fn key_echo_marker_width_ratio(size_px: u32) -> f32 {
+    key_echo_marker_size(size_px).0 / KEY_ECHO_SCREEN_W
+}
+
+/// 按键回显水平对齐方式：由「位置」元素落在模拟屏幕的左 / 中 / 右三分区决定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyEchoAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl KeyEchoAlign {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "左对齐",
+            Self::Center => "居中对齐",
+            Self::Right => "右对齐",
+        }
+    }
+}
+
+/// 归一化横坐标 → 水平对齐方式：左 1/3 左对齐，中间 1/3 居中对齐，右 1/3 右对齐。
+pub fn key_echo_align(nx: f32) -> KeyEchoAlign {
+    if nx < 1.0 / 3.0 {
+        KeyEchoAlign::Left
+    } else if nx > 2.0 / 3.0 {
+        KeyEchoAlign::Right
+    } else {
+        KeyEchoAlign::Center
+    }
+}
+
+/// 归一化横坐标 → 所在对齐区的代表横坐标（0 / 0.5 / 1），保留用于兼容与测试。
+pub fn key_echo_align_x(nx: f32) -> f32 {
+    match key_echo_align(nx) {
+        KeyEchoAlign::Left => 0.0,
+        KeyEchoAlign::Center => 0.5,
+        KeyEchoAlign::Right => 1.0,
+    }
+}
+
+/// 按对齐方式计算回显键帽的水平坐标（相对屏幕左侧的像素）。
+/// - `nx` 为「位置」元素中心的归一化横坐标，`marker_ratio` 为其宽度占屏宽比例；
+/// - 左对齐：键帽左缘与「位置」左缘对齐；居中对齐：键帽中心与「位置」中心对齐；
+///   右对齐：键帽右缘与「位置」右缘对齐；
+/// - 键帽随「位置」连续移动，不吸附到固定点，并约束在屏幕范围内（可贴齐左右边缘）。
+pub fn key_echo_x_for_align(
+    nx: f32,
+    item_w: f32,
+    screen_w: f32,
+    marker_ratio: f32,
+) -> f32 {
+    let anchor = nx * screen_w;
+    let half = marker_ratio * screen_w * 0.5;
+    let x = match key_echo_align(nx) {
+        KeyEchoAlign::Left => anchor - half,
+        KeyEchoAlign::Center => anchor - item_w * 0.5,
+        KeyEchoAlign::Right => anchor + half - item_w,
+    };
+    x.clamp(0.0, (screen_w - item_w).max(0.0))
+}
+
+/// 旧版八方向配置 → 归一化中心坐标（用于兼容历史配置）。
+pub fn legacy_echo_pos_to_norm(pos: &str) -> (f32, f32) {
+    match pos.trim().to_ascii_lowercase().as_str() {
+        "tl" => (0.12, 0.14),
+        "tc" => (0.50, 0.14),
+        "tr" => (KEY_ECHO_POS_X_DEFAULT, KEY_ECHO_POS_Y_DEFAULT),
+        "ml" => (0.12, 0.50),
+        "mr" => (0.88, 0.50),
+        "bl" => (0.12, 0.86),
+        "bc" => (0.50, 0.86),
+        "br" => (0.88, 0.86),
+        _ => (KEY_ECHO_POS_X_DEFAULT, KEY_ECHO_POS_Y_DEFAULT),
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -38,8 +123,11 @@ fn default_true() -> bool {
 fn default_device() -> String {
     DEVICE_ALL.into()
 }
-fn default_key_echo_pos() -> String {
-    "tr".into()
+fn default_key_echo_pos_x() -> f32 {
+    KEY_ECHO_POS_X_DEFAULT
+}
+fn default_key_echo_pos_y() -> f32 {
+    KEY_ECHO_POS_Y_DEFAULT
 }
 fn default_key_echo_duration() -> u32 {
     KEY_ECHO_DURATION_DEFAULT_MS
@@ -98,7 +186,7 @@ pub struct ComboMapping {
     pub device: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeymapSettings {
     #[serde(default)]
     pub singles: Vec<SingleMapping>,
@@ -107,9 +195,12 @@ pub struct KeymapSettings {
     /// 按键回显：按键时在屏幕指定位置显示当前按键 / 组合键。
     #[serde(default)]
     pub key_echo_enabled: bool,
-    /// 按键回显位置：屏幕八方向之一（tl/tc/tr/ml/mr/bl/bc/br）。
-    #[serde(default = "default_key_echo_pos")]
-    pub key_echo_pos: String,
+    /// 按键回显「位置」元素中心的归一化横坐标（0..1，相对屏幕工作区）。
+    #[serde(default = "default_key_echo_pos_x")]
+    pub key_echo_pos_x: f32,
+    /// 按键回显「位置」元素中心的归一化纵坐标（0..1，相对屏幕工作区）。
+    #[serde(default = "default_key_echo_pos_y")]
+    pub key_echo_pos_y: f32,
     /// 按键回显停留时长（毫秒，1000–5000，步进 100）。
     #[serde(default = "default_key_echo_duration")]
     pub key_echo_duration_ms: u32,
@@ -133,7 +224,8 @@ impl Default for KeymapSettings {
             singles: Vec::new(),
             combos: Vec::new(),
             key_echo_enabled: false,
-            key_echo_pos: default_key_echo_pos(),
+            key_echo_pos_x: default_key_echo_pos_x(),
+            key_echo_pos_y: default_key_echo_pos_y(),
             key_echo_duration_ms: KEY_ECHO_DURATION_DEFAULT_MS,
             key_echo_size_px: KEY_ECHO_SIZE_DEFAULT,
             key_echo_transparency: KEY_ECHO_TRANSPARENCY_DEFAULT,
@@ -145,7 +237,21 @@ impl Default for KeymapSettings {
 
 impl KeymapSettings {
     pub fn from_value(value: &Value) -> Self {
-        let mut s: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        let mut v = value.clone();
+        if let Some(obj) = v.as_object_mut() {
+            // 兼容旧版八方向配置：首次加载时把字符串方位换算成归一化坐标并移除旧字段。
+            if !obj.contains_key("key_echo_pos_x") || !obj.contains_key("key_echo_pos_y") {
+                let (x, y) = obj
+                    .get("key_echo_pos")
+                    .and_then(|p| p.as_str())
+                    .map(legacy_echo_pos_to_norm)
+                    .unwrap_or((KEY_ECHO_POS_X_DEFAULT, KEY_ECHO_POS_Y_DEFAULT));
+                obj.insert("key_echo_pos_x".into(), serde_json::json!(x));
+                obj.insert("key_echo_pos_y".into(), serde_json::json!(y));
+            }
+            obj.remove("key_echo_pos");
+        }
+        let mut s: Self = serde_json::from_value(v).unwrap_or_default();
         s.sanitize();
         s
     }
@@ -201,12 +307,14 @@ impl KeymapSettings {
             });
         }
         self.combos = combos;
-        if !KEY_ECHO_POSITIONS
-            .iter()
-            .any(|(id, _)| *id == self.key_echo_pos)
-        {
-            self.key_echo_pos = default_key_echo_pos();
+        if !self.key_echo_pos_x.is_finite() {
+            self.key_echo_pos_x = KEY_ECHO_POS_X_DEFAULT;
         }
+        if !self.key_echo_pos_y.is_finite() {
+            self.key_echo_pos_y = KEY_ECHO_POS_Y_DEFAULT;
+        }
+        self.key_echo_pos_x = self.key_echo_pos_x.clamp(0.0, 1.0);
+        self.key_echo_pos_y = self.key_echo_pos_y.clamp(0.0, 1.0);
         self.key_echo_duration_ms = self
             .key_echo_duration_ms
             .clamp(KEY_ECHO_DURATION_MIN_MS, KEY_ECHO_DURATION_MAX_MS);
@@ -514,6 +622,65 @@ mod tests {
         // device 会随配置往返保存。
         let back = KeymapSettings::from_value(&s.to_value());
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn legacy_echo_position_migrates_to_normalized_coords() {
+        let raw = serde_json::json!({
+            "key_echo_pos": "bl",
+            "key_echo_duration_ms": 1500
+        });
+        let s = KeymapSettings::from_value(&raw);
+        assert!((s.key_echo_pos_x - 0.12).abs() < 1e-6);
+        assert!((s.key_echo_pos_y - 0.86).abs() < 1e-6);
+        // 旧字段不再写回配置。
+        assert!(s.to_value().get("key_echo_pos").is_none());
+        let back = KeymapSettings::from_value(&s.to_value());
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn echo_position_clamps_and_survives_invalid_values() {
+        let mut s = KeymapSettings::from_value(&serde_json::json!({
+            "key_echo_pos_x": -0.4,
+            "key_echo_pos_y": 2.5
+        }));
+        assert_eq!((s.key_echo_pos_x, s.key_echo_pos_y), (0.0, 1.0));
+        s.key_echo_pos_x = f32::NAN;
+        s.key_echo_pos_y = f32::INFINITY;
+        s.sanitize();
+        assert_eq!(
+            (s.key_echo_pos_x, s.key_echo_pos_y),
+            (KEY_ECHO_POS_X_DEFAULT, KEY_ECHO_POS_Y_DEFAULT)
+        );
+    }
+
+    #[test]
+    fn echo_horizontal_align_tracks_marker_and_reaches_edges() {
+        assert_eq!(key_echo_align(0.0), KeyEchoAlign::Left);
+        assert_eq!(key_echo_align(0.32), KeyEchoAlign::Left);
+        assert_eq!(key_echo_align(1.0 / 3.0), KeyEchoAlign::Center);
+        assert_eq!(key_echo_align(0.5), KeyEchoAlign::Center);
+        assert_eq!(key_echo_align(2.0 / 3.0), KeyEchoAlign::Center);
+        assert_eq!(key_echo_align(0.9), KeyEchoAlign::Right);
+        assert_eq!(key_echo_align(1.0), KeyEchoAlign::Right);
+        assert_eq!(key_echo_align_x(0.1), 0.0);
+        assert_eq!(key_echo_align_x(0.5), 0.5);
+        assert_eq!(key_echo_align_x(0.9), 1.0);
+
+        // 模拟屏 480 宽、默认「位置」元素宽 96 → 宽占比 0.2，中心可移动范围 0.1..0.9。
+        let ratio = key_echo_marker_width_ratio(KEY_ECHO_SIZE_DEFAULT);
+        assert!((ratio - 0.2).abs() < 1e-6);
+        // 左对齐：键帽左缘跟随「位置」左缘连续移动，拖到最左时贴齐屏幕左边缘。
+        assert_eq!(key_echo_x_for_align(0.1, 120.0, 1000.0, ratio), 0.0);
+        assert_eq!(key_echo_x_for_align(0.2, 120.0, 1000.0, ratio), 100.0);
+        // 居中对齐：键帽中心跟随「位置」中心。
+        assert_eq!(key_echo_x_for_align(0.5, 120.0, 1000.0, ratio), 440.0);
+        // 右对齐：键帽右缘跟随「位置」右缘连续移动，拖到最右时贴齐屏幕右边缘。
+        assert_eq!(key_echo_x_for_align(0.8, 120.0, 1000.0, ratio), 780.0);
+        assert_eq!(key_echo_x_for_align(0.9, 120.0, 1000.0, ratio), 880.0);
+        // 元素比屏幕还宽时仍约束在 [0, screen_w - item_w]。
+        assert_eq!(key_echo_x_for_align(0.9, 1200.0, 1000.0, ratio), 0.0);
     }
 
     #[test]

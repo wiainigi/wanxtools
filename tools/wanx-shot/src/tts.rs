@@ -16,13 +16,16 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 #[cfg(target_os = "windows")]
 use std::time::Duration;
 #[cfg(target_os = "windows")]
-use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
+use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
+#[cfg(target_os = "windows")]
+use windows::Win32::Media::Speech::{ISpObjectToken, ISpVoice, SpObjectToken, SpVoice};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 #[cfg(target_os = "windows")]
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
@@ -38,6 +41,77 @@ const PURGE_FLAGS: u32 = 2;
 enum VoiceCmd {
     Speak(String),
     Stop,
+}
+
+/// SAPI 音频输出类别注册表路径。
+#[cfg(target_os = "windows")]
+const SPCAT_AUDIOOUT: &str = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput";
+
+/// 由系统默认播放设备 ID（`{0.0.0.00000000}.{...}`）拼出 SAPI 音频输出对象 Token 的注册表路径。
+#[cfg(target_os = "windows")]
+fn audio_output_token_id(device_id: &str) -> String {
+    format!("{SPCAT_AUDIOOUT}\\TokenEnums\\MMAudioOut\\{device_id}")
+}
+
+/// 读取系统当前默认播放设备（eRender / eConsole）对应的 SAPI 音频输出 Token 路径。
+#[cfg(target_os = "windows")]
+fn default_render_token_id() -> Option<String> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let id = device.GetId().ok()?;
+        let device_id = pwstr_to_string_and_free(id);
+        device_id.map(|d| audio_output_token_id(&d))
+    }
+}
+
+/// 读取语音对象当前输出 Token 的注册表路径。
+#[cfg(target_os = "windows")]
+fn current_output_token_id(voice: &ISpVoice) -> Option<String> {
+    unsafe {
+        let token = voice.GetOutputObjectToken().ok()?;
+        let id = token.GetId().ok()?;
+        pwstr_to_string_and_free(id)
+    }
+}
+
+/// 将 COM 分配的宽字符串转为 `String` 并释放其内存。
+#[cfg(target_os = "windows")]
+fn pwstr_to_string_and_free(p: PWSTR) -> Option<String> {
+    let s = unsafe { p.to_string().ok() };
+    unsafe { CoTaskMemFree(Some(p.0 as *const std::ffi::c_void)) };
+    s
+}
+
+/// 将语音输出对齐到系统默认播放设备。
+///
+/// SAPI 的 `SpVoice` 默认使用「语音属性 → 音频输出」中单独配置的设备，可能与 Windows
+/// 当前默认播放设备不一致（例如默认播放是耳机、SAPI 输出是扬声器），导致朗读实际发声到
+/// 用户听不到的设备上。每次朗读前调用本函数：设备不一致时切换到系统默认播放设备，
+/// 用户切换默认设备后也会自动跟随；解析失败时保留 SAPI 原配置。
+#[cfg(target_os = "windows")]
+fn sync_output_to_default(voice: &ISpVoice) -> Result<(), String> {
+    let desired = default_render_token_id().ok_or_else(|| "未找到系统默认播放设备".to_string())?;
+    if current_output_token_id(voice).as_deref() == Some(desired.as_str()) {
+        return Ok(());
+    }
+    let category: Vec<u16> = SPCAT_AUDIOOUT
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let token_id: Vec<u16> = desired.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let token: ISpObjectToken = CoCreateInstance(&SpObjectToken, None, CLSCTX_ALL)
+            .map_err(|e| format!("创建语音输出 Token 失败：{e}"))?;
+        token
+            .SetId(PCWSTR(category.as_ptr()), PCWSTR(token_id.as_ptr()), false)
+            .map_err(|e| format!("设置语音输出 Token 失败：{e}"))?;
+        voice
+            .SetOutput(&token, true)
+            .map_err(|e| format!("切换语音输出设备失败：{e}"))?;
+    }
+    Ok(())
 }
 
 /// 常驻朗读工作线程：初始化 STA COM 并持有唯一的 `ISpVoice` 实例。
@@ -56,9 +130,17 @@ fn voice_worker(rx: Receiver<VoiceCmd>) {
             return;
         }
     };
+    // 启动时先把语音输出对齐到系统默认播放设备（失败时保留 SAPI 原配置）。
+    if let Err(e) = sync_output_to_default(&voice) {
+        eprintln!("[WanxTools] 语音输出设备对齐失败：{e}");
+    }
     loop {
         match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(VoiceCmd::Speak(text)) => {
+                // 每次朗读前重新对齐系统默认播放设备，跟随用户切换默认输出设备。
+                if let Err(e) = sync_output_to_default(&voice) {
+                    eprintln!("[WanxTools] 语音输出设备对齐失败：{e}");
+                }
                 let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
                 if let Err(e) = unsafe { voice.Speak(PCWSTR(wide.as_ptr()), SPEAK_FLAGS, None) } {
                     eprintln!("[WanxTools] 朗读失败：{e}");
@@ -187,5 +269,41 @@ mod tests {
             "朗读提交不应阻塞调用线程，实际耗时 {elapsed:?}"
         );
         stop_speaking();
+    }
+
+    /// SAPI 音频输出 Token 路径格式：`...\AudioOutput\TokenEnums\MMAudioOut\<设备 ID>`。
+    #[test]
+    fn audio_output_token_matches_sapi_layout() {
+        assert_eq!(
+            audio_output_token_id("{0.0.0.00000000}.{7e58e051-362a-401a-9dcb-c7fd8c314407}"),
+            "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput\\TokenEnums\\MMAudioOut\\{0.0.0.00000000}.{7e58e051-362a-401a-9dcb-c7fd8c314407}"
+        );
+    }
+
+    /// 语音输出应对齐系统默认播放设备（而非「语音属性」里单独配置的设备），
+    /// 避免默认播放为耳机、SAPI 输出为扬声器时朗读无声。
+    #[test]
+    fn voice_output_follows_system_default_endpoint() {
+        unsafe {
+            let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let Some(default_id) = default_render_token_id() else {
+                eprintln!("跳过：当前系统没有默认播放设备");
+                if init.is_ok() {
+                    CoUninitialize();
+                }
+                return;
+            };
+            let voice: ISpVoice =
+                CoCreateInstance(&SpVoice, None, CLSCTX_ALL).expect("创建系统语音对象");
+            sync_output_to_default(&voice).expect("语音输出对齐默认播放设备");
+            assert_eq!(
+                current_output_token_id(&voice).as_deref(),
+                Some(default_id.as_str()),
+                "语音输出 Token 应等于系统默认播放设备"
+            );
+            if init.is_ok() {
+                CoUninitialize();
+            }
+        }
     }
 }

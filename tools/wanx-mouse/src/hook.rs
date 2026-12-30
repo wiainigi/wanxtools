@@ -17,7 +17,7 @@ mod win {
     use crate::gesture::{ScreenRect, accumulate_steps, edge_action};
     use crate::overlay::OverlayHandle;
     use crate::system::{SystemController, monitor_box_at};
-    use crate::{EdgeAction, OverlayEngine};
+    use crate::{EdgeAction, OsdKind, OverlayEngine, VolumeMemoryPersist};
     use std::cell::RefCell;
     use std::ptr;
     use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU8, AtomicU32, Ordering};
@@ -145,7 +145,10 @@ mod win {
         flags
     }
 
-    pub fn start(settings: MouseSettings) -> Result<MouseService, String> {
+    pub fn start(
+        settings: MouseSettings,
+        persist: VolumeMemoryPersist,
+    ) -> Result<MouseService, String> {
         FLAGS.store(event_flags(&settings), Ordering::Relaxed);
         FAST_STEP.store(settings.fast_step.max(1), Ordering::Relaxed);
         ACCUM.store(0, Ordering::Relaxed);
@@ -172,7 +175,7 @@ mod win {
             .spawn({
                 let cfg = cfg.clone();
                 let overlay = overlay_handle.clone();
-                move || worker_loop(cmd_rx, cfg, overlay)
+                move || worker_loop(cmd_rx, cfg, overlay, persist)
             })
             .map_err(|e| format!("无法启动鼠标工具处理线程：{e}"))?;
 
@@ -251,14 +254,36 @@ mod win {
         rx: mpsc::Receiver<WheelCommand>,
         cfg: Arc<Mutex<MouseSettings>>,
         overlay: Option<OverlayHandle>,
+        persist: VolumeMemoryPersist,
     ) {
         let mut controller: Option<SystemController> = None;
+        let (initial_enabled, initial_pct) = cfg
+            .lock()
+            .map(|g| (g.volume_memory_enabled, g.volume_memory_pct.clamp(0, 100)))
+            .unwrap_or((false, 50));
+        // 音量记忆：`memory_pct` 为工作线程内的权威记忆值，配置字段用于重启后恢复与界面展示。
+        // 启动时已开启则沿用配置中的记忆值；运行中由关闭切到开启时重新记录当时的系统音量。
+        let mut memory_enabled = initial_enabled;
+        let mut memory_pct = initial_pct;
         update_pause(&cfg, overlay.as_ref());
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(cmd) => {
                     let controller = controller.get_or_insert_with(SystemController::new);
+                    // 音量记忆开启时先确保当前音量处于记忆值，再在其基础上加减滚轮步进，
+                    // 避免外部改动尚未纠正时滚轮以错误音量为基准。
+                    if memory_enabled && cmd.action == EdgeAction::Volume {
+                        controller.enforce_volume_memory(memory_pct);
+                    }
                     if let Some(osd) = controller.adjust(cmd.action, cmd.steps, cmd.step) {
+                        // 滚轮调节出的新音量即新的记忆值，写回共享配置并通知宿主落盘。
+                        if memory_enabled && osd.kind == OsdKind::Volume {
+                            let next = osd.value.clamp(0, 100);
+                            if next != memory_pct {
+                                memory_pct = next;
+                                remember_volume_pct(&cfg, &persist, next);
+                            }
+                        }
                         let show_osd = cfg.lock().map(|g| g.show_osd).unwrap_or(false);
                         if show_osd {
                             if let Some(handle) = &overlay {
@@ -271,7 +296,46 @@ mod win {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            let (enabled, paused) = cfg
+                .lock()
+                .map(|g| (g.volume_memory_enabled, should_pause(&g)))
+                .unwrap_or((false, false));
+            if enabled && !memory_enabled {
+                // 由关闭切到开启：以当前系统音量为记忆值并写回配置；读取失败时沿用配置中的记忆值。
+                let controller = controller.get_or_insert_with(SystemController::new);
+                if let Some(current) = controller.current_volume_pct() {
+                    memory_pct = current.clamp(0, 100);
+                    remember_volume_pct(&cfg, &persist, memory_pct);
+                }
+            }
+            memory_enabled = enabled;
+            if enabled && !paused {
+                // 定时核对默认播放设备与当前音量：新设备接入或外部修改音量时强制恢复记忆值。
+                // 全屏暂停时与滚轮手势一致：不拦截外部音量变化。
+                let controller = controller.get_or_insert_with(SystemController::new);
+                controller.enforce_volume_memory(memory_pct);
+            }
             update_pause(&cfg, overlay.as_ref());
+        }
+    }
+
+    /// 写入新的记忆音量到共享配置，并在值变化时通知宿主落盘。
+    fn remember_volume_pct(
+        cfg: &Arc<Mutex<MouseSettings>>,
+        persist: &VolumeMemoryPersist,
+        pct: i32,
+    ) {
+        let pct = pct.clamp(0, 100);
+        let changed = match cfg.lock() {
+            Ok(mut g) => {
+                let changed = g.volume_memory_pct != pct;
+                g.volume_memory_pct = pct;
+                changed
+            }
+            Err(_) => false,
+        };
+        if changed {
+            persist(pct);
         }
     }
 
@@ -642,14 +706,18 @@ pub struct MouseService {
 
 impl MouseService {
     /// 启动鼠标工具：叠加层、低层鼠标钩子与后台处理线程。
-    pub fn start(settings: MouseSettings) -> Result<Self, String> {
+    /// `persist` 用于把音量记忆值变化写回配置。
+    pub fn start(
+        settings: MouseSettings,
+        persist: crate::VolumeMemoryPersist,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
-            win::start(settings)
+            win::start(settings, persist)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = settings;
+            let _ = (settings, persist);
             Ok(Self { _priv: () })
         }
     }

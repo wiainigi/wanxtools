@@ -17,17 +17,17 @@ use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect, GdiFlush, GetMonitorInfoW,
-    GetStockObject, GetTextExtentPoint32W, LineTo, MonitorFromPoint, MoveToEx, OUT_DEFAULT_PRECIS,
-    PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetStretchBltMode,
-    SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
+    GetStockObject, GetTextExtentPoint32W, LineTo, MonitorFromPoint, MonitorFromWindow, MoveToEx,
+    OUT_DEFAULT_PRECIS, PS_SOLID, Polygon, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WM_INITDIALOG,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_INITDIALOG,
 };
 
 // ───────────────────────────── 颜色与几何 ─────────────────────────────
@@ -210,6 +210,93 @@ pub fn monitor_rect_at(x: i32, y: i32) -> Rect {
             mi.rcMonitor.bottom,
         )
     }
+}
+
+/// 当前活动显示器：优先取前台窗口所在显示器；前台窗口为桌面 / 任务栏或不可用时退回光标所在显示器。
+/// 返回 `(整屏矩形, 工作区矩形)`，均为物理像素坐标。
+pub fn active_monitor_rects() -> (Rect, Rect) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut hmon = std::ptr::null_mut();
+        if !fg.is_null() {
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+            let cls = if n > 0 {
+                String::from_utf16_lossy(&buf[..n as usize])
+            } else {
+                String::new()
+            };
+            let desktop = matches!(
+                cls.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            );
+            if !desktop {
+                hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            }
+        }
+        if hmon.is_null() {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            }
+        }
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let mon = Rect::from_ltrb(
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                );
+                let work = Rect::from_ltrb(
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                );
+                if work.w > 0 && work.h > 0 {
+                    return (mon, work);
+                }
+            }
+        }
+        let m = cursor_monitor_rect();
+        (m, m)
+    }
+}
+
+/// 当前活动显示器的工作区矩形（多屏场景下用于让浮窗显示在用户正在操作的屏幕）。
+pub fn active_work_area() -> Rect {
+    active_monitor_rects().1
+}
+
+/// 指定屏幕坐标所在显示器的工作区矩形；不可用时退回光标所在显示器。
+pub fn monitor_work_area_at(x: i32, y: i32) -> Rect {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let work = Rect::from_ltrb(
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                );
+                if work.w > 0 && work.h > 0 {
+                    return work;
+                }
+            }
+        }
+        cursor_monitor_rect()
+    }
+}
+
+/// 矩形所在显示器的工作区（按矩形中心判定），用于显示器布局变化后把窗口约束回所在屏幕。
+pub fn work_area_for_rect(region: Rect) -> Rect {
+    monitor_work_area_at(region.x + region.w / 2, region.y + region.h / 2)
 }
 
 /// 光标当前所在的显示器矩形（用于多屏场景仅对当前屏幕生效；光标不可用时退回主屏 / 虚拟屏）。

@@ -139,6 +139,13 @@ pub struct MouseSettings {
     /// 鼠标位于屏幕底部滚动滚轮：调节系统音量。
     #[serde(default = "default_true")]
     pub volume_at_bottom: bool,
+    /// 音量记忆：开启后接入新播放设备（如耳机）或外部修改音量时，
+    /// 自动恢复为记忆音量；滚轮调节音量时同步更新记忆值。
+    #[serde(default)]
+    pub volume_memory_enabled: bool,
+    /// 音量记忆值（百分比 0–100），保存到配置文件。
+    #[serde(default = "default_volume_memory_pct")]
+    pub volume_memory_pct: i32,
     /// 按住 Ctrl 时使用的快速档步进（%）；默认不按 Ctrl 为 1% 微调档。
     #[serde(default = "default_fast_step")]
     pub fast_step: i32,
@@ -260,6 +267,9 @@ fn default_true() -> bool {
 fn default_fast_step() -> i32 {
     5
 }
+fn default_volume_memory_pct() -> i32 {
+    50
+}
 fn default_click_left_color() -> String {
     "34d399".into()
 }
@@ -332,6 +342,8 @@ impl Default for MouseSettings {
         Self {
             brightness_at_top: true,
             volume_at_bottom: true,
+            volume_memory_enabled: false,
+            volume_memory_pct: default_volume_memory_pct(),
             fast_step: default_fast_step(),
             show_osd: true,
             click_effect_enabled: true,
@@ -412,6 +424,7 @@ impl MouseSettings {
     /// 将数值与颜色规范到合法范围；用于读取旧配置或手改配置文件后的防御。
     pub fn sanitized(mut self) -> Self {
         let d = Self::default();
+        self.volume_memory_pct = self.volume_memory_pct.clamp(0, 100);
         self.fast_step = self.fast_step.clamp(FAST_STEP_MIN, FAST_STEP_MAX);
         self.click_left_color = normalize_hex(&self.click_left_color, &d.click_left_color);
         self.click_middle_color = normalize_hex(&self.click_middle_color, &d.click_middle_color);
@@ -613,8 +626,40 @@ mod tests {
         assert_eq!(s.find_expand_radius, 200);
         assert_eq!(s.find_focus_radius_px(), 60.0);
         assert_eq!(s.find_expand_radius_px(), 200.0);
+        assert!(!s.volume_memory_enabled);
+        assert_eq!(s.volume_memory_pct, 50);
         assert_eq!(s, MouseSettings::default());
         assert_eq!(s.flags(), FLAG_TOP_BRIGHTNESS | FLAG_BOTTOM_VOLUME);
+    }
+
+    #[test]
+    fn volume_memory_settings_round_trip_and_clamp() {
+        // 旧配置未包含新字段：保持默认值（关闭、50%）。
+        let s = MouseSettings::from_value(&serde_json::json!({
+            "volume_at_bottom": true,
+        }));
+        assert!(!s.volume_memory_enabled);
+        assert_eq!(s.volume_memory_pct, 50);
+        // 新字段随配置往返保留。
+        let s = MouseSettings::from_value(&serde_json::json!({
+            "volume_memory_enabled": true,
+            "volume_memory_pct": 35,
+        }));
+        assert!(s.volume_memory_enabled);
+        assert_eq!(s.volume_memory_pct, 35);
+        let restored = MouseSettings::from_value(&s.to_value());
+        assert_eq!(restored, s);
+        // 越界值钳制到 0–100。
+        assert_eq!(
+            MouseSettings::from_value(&serde_json::json!({ "volume_memory_pct": 250 }))
+                .volume_memory_pct,
+            100
+        );
+        assert_eq!(
+            MouseSettings::from_value(&serde_json::json!({ "volume_memory_pct": -8 }))
+                .volume_memory_pct,
+            0
+        );
     }
 
     #[test]

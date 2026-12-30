@@ -36,3 +36,7 @@ pub use settings::{
 
 /// 工具注册表 id。
 pub const TOOL_ID: &str = "mouse_tool";
+
+/// 音量记忆值变化回调：参数为最新的记忆音量百分比（0–100）。
+/// 工作线程在开启音量记忆或滚轮调节音量后触发，宿主据此写回配置文件。
+pub type VolumeMemoryPersist = Box<dyn Fn(i32) + Send + Sync>;

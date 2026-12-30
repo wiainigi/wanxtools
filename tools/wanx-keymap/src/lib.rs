@@ -14,10 +14,12 @@ pub use service::{
 pub use settings::{
     ComboMapping, DEVICE_ALL, DEVICE_EXTERNAL, DEVICE_INTERNAL, KEY_ECHO_DURATION_DEFAULT_MS,
     KEY_ECHO_DURATION_MAX_MS, KEY_ECHO_DURATION_MIN_MS, KEY_ECHO_DURATION_STEP_MS,
-    KEY_ECHO_POSITIONS, KEY_ECHO_SIZE_DEFAULT, KEY_ECHO_SIZE_MAX, KEY_ECHO_SIZE_MIN,
-    KEY_ECHO_SIZE_STEP, KEY_ECHO_TRANSPARENCY_DEFAULT, KEY_ECHO_TRANSPARENCY_MAX,
-    KEY_ECHO_TRANSPARENCY_MIN, KEY_ECHO_TRANSPARENCY_STEP, KeymapSettings, SingleMapping,
-    build_combo, build_single, key_to_vk, normalize_device, normalize_key, parse_combo, vk_to_key,
+    KEY_ECHO_POS_X_DEFAULT, KEY_ECHO_POS_Y_DEFAULT, KEY_ECHO_SIZE_DEFAULT, KEY_ECHO_SIZE_MAX,
+    KEY_ECHO_SIZE_MIN, KEY_ECHO_SIZE_STEP, KEY_ECHO_TRANSPARENCY_DEFAULT,
+    KEY_ECHO_TRANSPARENCY_MAX, KEY_ECHO_TRANSPARENCY_MIN, KEY_ECHO_TRANSPARENCY_STEP,
+    KeyEchoAlign, KeymapSettings, SingleMapping, build_combo, build_single, key_echo_align,
+    key_echo_align_x, key_echo_x_for_align, key_to_vk, legacy_echo_pos_to_norm, normalize_device,
+    normalize_key, parse_combo, vk_to_key,
 };
 
 /// 工具注册表 id。

@@ -42,7 +42,7 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
+    GetCapture, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, CallNextHookEx,
@@ -878,51 +878,9 @@ impl Session {
                             old_bounds,
                             orig,
                         } => {
-                            let mut l = old_bounds.x;
-                            let mut t = old_bounds.y;
-                            let mut r = old_bounds.right();
-                            let mut b = old_bounds.bottom();
-                            let px = ix + edit.origin.0;
-                            let py = iy + edit.origin.1;
-                            match handle {
-                                0 => {
-                                    l = px;
-                                    t = py;
-                                }
-                                1 => t = py,
-                                2 => {
-                                    r = px;
-                                    t = py;
-                                }
-                                3 => r = px,
-                                4 => {
-                                    r = px;
-                                    b = py;
-                                }
-                                5 => b = py,
-                                6 => {
-                                    l = px;
-                                    b = py;
-                                }
-                                7 => l = px,
-                                _ => {}
-                            }
-                            if (r - l).abs() < 4 {
-                                if handle == 0 || handle == 6 || handle == 7 {
-                                    r = l + 4 * if (r - l) < 0 { -1 } else { 1 };
-                                } else {
-                                    l = r - 4 * if (r - l) < 0 { -1 } else { 1 };
-                                }
-                            }
-                            if (b - t).abs() < 4 {
-                                if handle == 0 || handle == 1 || handle == 2 {
-                                    b = t + 4 * if (b - t) < 0 { -1 } else { 1 };
-                                } else {
-                                    t = b - 4 * if (b - t) < 0 { -1 } else { 1 };
-                                }
-                            }
-                            let new_bounds =
-                                Rect::from_ltrb(l.min(r), t.min(b), l.max(r), t.max(b));
+                            // `old_bounds` 与标注对象坐标均为截图内部坐标（不含选区原点），
+                            // 鼠标坐标也必须先换算回同一坐标系，否则对象框会整体错开选区原点。
+                            let new_bounds = resized_object_bounds(old_bounds, handle, ix, iy);
                             let mut next = orig.clone();
                             next.remap(old_bounds, new_bounds);
                             if let Some(obj) = edit.objects.get_mut(index) {
@@ -2108,6 +2066,53 @@ fn move_rect(orig: Rect, dx: i32, dy: i32, sw: i32, sh: i32) -> Rect {
     let nx = (orig.x + dx).clamp(0, (sw - orig.w).max(0));
     let ny = (orig.y + dy).clamp(0, (sh - orig.h).max(0));
     Rect::new(nx, ny, orig.w, orig.h)
+}
+
+/// 拖动标注对象的缩放手柄后的新包围盒。`old_bounds` 与 `(x, y)` 均使用截图内部坐标
+/// （相对截图底图左上角），保证手柄跟随鼠标且不发生坐标偏移。
+fn resized_object_bounds(old_bounds: Rect, handle: usize, x: i32, y: i32) -> Rect {
+    let mut l = old_bounds.x;
+    let mut t = old_bounds.y;
+    let mut r = old_bounds.right();
+    let mut b = old_bounds.bottom();
+    match handle {
+        0 => {
+            l = x;
+            t = y;
+        }
+        1 => t = y,
+        2 => {
+            r = x;
+            t = y;
+        }
+        3 => r = x,
+        4 => {
+            r = x;
+            b = y;
+        }
+        5 => b = y,
+        6 => {
+            l = x;
+            b = y;
+        }
+        7 => l = x,
+        _ => {}
+    }
+    if (r - l).abs() < 4 {
+        if handle == 0 || handle == 6 || handle == 7 {
+            r = l + 4 * if (r - l) < 0 { -1 } else { 1 };
+        } else {
+            l = r - 4 * if (r - l) < 0 { -1 } else { 1 };
+        }
+    }
+    if (b - t).abs() < 4 {
+        if handle == 0 || handle == 1 || handle == 2 {
+            b = t + 4 * if (b - t) < 0 { -1 } else { 1 };
+        } else {
+            t = b - 4 * if (b - t) < 0 { -1 } else { 1 };
+        }
+    }
+    Rect::from_ltrb(l.min(r), t.min(b), l.max(r), t.max(b))
 }
 
 /// 根据拖拽的手柄计算新的选区矩形（限制在屏幕内并保证最小 4px）。
@@ -4007,12 +4012,18 @@ fn pin_sync_window(pin: &Pin) {
     pin_toolbar_sync_window(pin, &g);
 }
 
+/// 工具栏是否可见：鼠标穿透时贴图本体不接收鼠标消息，工具栏必须保持可见，
+/// 作为复制 / 保存 / 关闭贴图以及取消穿透的唯一操作入口。
+fn pin_toolbar_visible(show_toolbar: bool, penetrate: bool) -> bool {
+    show_toolbar || penetrate
+}
+
 /// 同步独立工具栏窗口的显示/隐藏与位置。
 fn pin_toolbar_sync_window(pin: &Pin, g: &PinGeom) {
     if pin.tb_hwnd.is_null() {
         return;
     }
-    if !pin.show_toolbar {
+    if !pin_toolbar_visible(pin.show_toolbar, pin.penetrate) {
         unsafe {
             ShowWindow(pin.tb_hwnd, SW_HIDE);
         }
@@ -5833,9 +5844,33 @@ impl Engine {
                 }
             }
             PinCmd::Penetrate => {
-                if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
-                    pin.penetrate = !pin.penetrate;
-                    pin_apply_penetrate(pin);
+                self.pin_commit_text(pin_hwnd, true);
+                let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) else {
+                    return;
+                };
+                pin.penetrate = !pin.penetrate;
+                pin.drag = None;
+                pin.ocr_dragging = false;
+                if pin.drag_obj.take().is_some() {
+                    pin.comp_dirty = true;
+                    let cur = pin.snapshot();
+                    pin.history.commit(&cur);
+                }
+                // 穿透后贴图窗口不再接收鼠标消息，强制保留独立工具栏：
+                // 可复制 / 保存 / 关闭，右键菜单可取消鼠标穿透。
+                pin.show_toolbar = pin_toolbar_visible(pin.show_toolbar, pin.penetrate);
+                pin_apply_penetrate(pin);
+                let g = pin_geometry(pin);
+                pin_toolbar_sync_window(pin, &g);
+                unsafe {
+                    if GetCapture() == pin_hwnd {
+                        ReleaseCapture();
+                    }
+                }
+                let tb = pin.tb_hwnd;
+                invalidate(pin_hwnd);
+                if !tb.is_null() {
+                    invalidate(tb);
                 }
             }
             PinCmd::FlipH => {
@@ -5909,7 +5944,8 @@ impl Engine {
 
     fn pin_toggle_toolbar(&mut self, pin_hwnd: HWND) {
         if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == pin_hwnd) {
-            pin.show_toolbar = !pin.show_toolbar;
+            // 鼠标穿透时工具栏是唯一可操作入口，不允许隐藏。
+            pin.show_toolbar = pin_toolbar_visible(!pin.show_toolbar, pin.penetrate);
             pin.hover_tb = None;
             let g = pin_geometry(pin);
             pin_toolbar_sync_window(pin, &g);
@@ -6303,6 +6339,11 @@ impl Engine {
             TbAction::Tool(t) => {
                 self.pin_commit_text(hwnd, true);
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.hwnd == hwnd) {
+                    // 穿透状态下点击工具按钮意味着要操作贴图，自动退出穿透恢复鼠标交互。
+                    if pin.penetrate {
+                        pin.penetrate = false;
+                        pin_apply_penetrate(pin);
+                    }
                     pin.tool = if pin.tool == t { Tool::Pointer } else { t };
                     pin.selected = None;
                     pin.drag_obj = None;
@@ -9240,5 +9281,47 @@ mod tests {
                 "自定义颜色按钮完整显示"
             );
         }
+    }
+
+    #[test]
+    fn object_resize_tracks_mouse_in_screenshot_coordinates() {
+        // 对象包围盒位于截图内部坐标系；选区原点在 (400, 300)。
+        // 拖拽信息中鼠标已换算为 (ix, iy)，不应再叠加选区原点。
+        let old = Rect::new(100, 80, 120, 60);
+        let origin = (400, 300);
+        let screen = (origin.0 + 300, origin.1 + 180);
+        let local = (screen.0 - origin.0, screen.1 - origin.1);
+        let new = resized_object_bounds(old, 4, local.0, local.1);
+        assert_eq!(new, Rect::from_ltrb(100, 80, 300, 180));
+
+        // 对象端点与新手柄位置一致，不会因选区原点偏移而漂移。
+        let mut obj = Anno::new(
+            AnnoKind::Rect {
+                p0: (100, 80),
+                p1: (220, 140),
+            },
+            0xFFFFFF,
+            3.0,
+        );
+        obj.remap(old, new);
+        assert_eq!(
+            obj.kind,
+            AnnoKind::Rect {
+                p0: (100, 80),
+                p1: (300, 180),
+            }
+        );
+
+        // 最小尺寸保护仍生效（右下角手柄拖回左上角时保持 4×4 并以鼠标位置为终点）。
+        let tiny = resized_object_bounds(old, 4, 100, 80);
+        assert_eq!(tiny, Rect::from_ltrb(96, 76, 100, 80));
+    }
+
+    #[test]
+    fn pin_penetrate_keeps_toolbar_accessible() {
+        assert!(pin_toolbar_visible(false, true), "穿透时工具栏强制可见");
+        assert!(pin_toolbar_visible(true, true));
+        assert!(pin_toolbar_visible(true, false));
+        assert!(!pin_toolbar_visible(false, false));
     }
 }
