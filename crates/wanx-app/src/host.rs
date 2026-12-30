@@ -21,7 +21,7 @@ use wanx_stats::{StatsService, StatsSettings, StatsSnapshot};
 use wanx_todo::view::{EDITOR_MIN_H, EDITOR_MIN_W, ITEM_H, MENU_H, MENU_W};
 use wanx_todo::{
     PressTarget, TodoCapsuleView, TodoEditorView, TodoItemsView, TodoPopupView, TodoSettings,
-    TodoShared, WindowDragKind, capsule_bounds_logical, clamp_main_y, editor_anim_bounds,
+    TodoShared, WindowDragKind, capsule_bounds_logical, clamp_main_y, editor_fade_alpha,
     editor_target_rect_for,
 };
 use wanx_ui::{Palette, win32};
@@ -1273,8 +1273,8 @@ fn apply_todo_geometry(windows: &HostWindows, shared: &Arc<Mutex<TodoShared>>, c
         if let Some(hwnd) = windows.todo_capsule_hwnd() {
             win32::position_overlay_window(hwnd as *mut core::ffi::c_void, x, y, w, h);
         }
-        // 全部对象编辑窗口：动画期间按左上角原点缩放，拖动 / 缩放期间按各自最新矩形定位；
-        // 几何变化的窗口同步通知其视图按新客户区重新布局重绘。
+        // 全部对象编辑窗口：位置 / 尺寸固定为目标矩形，淡入 / 淡出期间仅更新 layered alpha；
+        // 仅当几何真正变化（拖动 / 缩放）时通知视图按新客户区重新布局重绘。
         let hwnds = windows.todo_editor_hwnd_snapshot();
         for (id, editor) in &guard.editors {
             let Some(&hwnd) = hwnds.get(id) else {
@@ -1283,11 +1283,11 @@ fn apply_todo_geometry(windows: &HostWindows, shared: &Arc<Mutex<TodoShared>>, c
             if hwnd == 0 {
                 continue;
             }
-            let (ex, ey, ew, eh) = editor_anim_bounds(editor.rect, editor.anim);
+            let (ex, ey, ew, eh) = editor.rect;
             let ptr = hwnd as *mut core::ffi::c_void;
             let changed = win32::position_overlay_window(ptr, ex, ey, ew, eh);
-            let editor_animating = (editor.anim_target - editor.anim).abs() > 0.001;
-            if changed || editor_animating {
+            win32::set_window_alpha(ptr, editor_fade_alpha(editor.anim));
+            if changed {
                 editor_dirty.push(*id);
             }
         }
@@ -1326,7 +1326,7 @@ const WINDOW_DRAG_THRESHOLD: f32 = 3.0;
 
 /// 交互帧：处理胶囊按压 / 拖动（主胶囊上下拖动、子胶囊上下拖动排序）、
 /// 弹出窗口拖动 / 缩放（右键菜单、编辑窗口）与全部动画（展开 / 折叠渐显、
-/// 占位位移、编辑窗口展开 / 折叠）。手势、拖动或动画进行期间由主循环高帧率调用。
+/// 占位位移、编辑窗口淡入 / 淡出）。手势、拖动或动画进行期间由主循环高帧率调用。
 pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
     if !wanx_todo::tick_fast() {
         return;
@@ -1538,7 +1538,7 @@ pub fn tick_todo_interaction(windows: &HostWindows, cx: &mut App) {
             })
             .unwrap_or((false, Vec::new()));
         if !finished_editors.is_empty() {
-            // 折叠动画完成的编辑窗口：销毁窗口并释放视图 / 输入控件 / 渲染资源，
+            // 淡出动画完成的编辑窗口：销毁窗口并释放视图 / 输入控件 / 渲染资源，
             // 避免保留隐藏窗口长期占用内存；再次打开时按需重新创建。
             for id in &finished_editors {
                 destroy_todo_editor_window(windows, cx, *id);
@@ -1894,7 +1894,7 @@ pub fn open_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
     spawn_todo_editor_window(windows, cx, id);
 }
 
-/// 为指定对象创建独立的编辑窗口（初始隐藏，创建完成后立即播放展开动画）。
+/// 为指定对象创建独立的编辑窗口（初始隐藏且透明，创建完成后立即播放淡入动画）。
 fn spawn_todo_editor_window(windows: &HostWindows, cx: &mut App, id: u64) {
     let Some(shared) = windows.todo_shared() else {
         if let Ok(mut set) = windows.todo_editor_pending.lock() {
@@ -1905,20 +1905,16 @@ fn spawn_todo_editor_window(windows: &HostWindows, cx: &mut App, id: u64) {
     let win_ret = windows.clone();
     let win_hwnds = windows.clone();
     let shared_view = shared.clone();
-    // 初始创建尺寸取动画起点（目标左上角 1×1）：GPUI 首次激活时即便回放初始 placement，
-    // 也与展开动画起点一致，不会在默认居中位置闪现一帧。
-    let (sx, sy) = shared
+    // 初始创建尺寸即目标矩形，窗口保持隐藏且透明度为 0；打开时仅做 200ms 淡入，
+    // 不会在默认居中位置或不透明首帧闪现。
+    let (x, y, w, h) = shared
         .lock()
         .ok()
         .and_then(|g| editor_target_rect_for(&g, id))
-        .map(|target| {
-            let (x, y, _, _) = editor_anim_bounds(target, 0.0);
-            (x, y)
-        })
-        .unwrap_or((0.0, 0.0));
+        .unwrap_or((0.0, 0.0, EDITOR_MIN_W, EDITOR_MIN_H));
     let bounds = Bounds {
-        origin: gpui::point(px(sx), px(sy)),
-        size: gpui::size(px(1.0), px(1.0)),
+        origin: gpui::point(px(x), px(y)),
+        size: gpui::size(px(w), px(h)),
     };
     let open = cx.open_window(
         WindowOptions {
@@ -1940,6 +1936,7 @@ fn spawn_todo_editor_window(windows: &HostWindows, cx: &mut App, id: u64) {
             if !hwnd.is_null() {
                 win32::apply_round_borderless(hwnd);
                 win32::set_overlay_tool_window(hwnd, false);
+                win32::set_window_alpha(hwnd, 0.0);
                 if let Ok(mut g) = win_hwnds.todo_editor_hwnds.lock() {
                     g.insert(id, hwnd as isize);
                 }
@@ -1996,8 +1993,8 @@ pub fn toggle_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
     }
 }
 
-/// 关闭指定对象的编辑窗口（收起按钮 / 失焦 / 对象被删除）：播放向左上缩小并渐隐的
-/// 消失动画，动画结束后由主循环销毁窗口并移除状态（再次点击可重新展开）。
+/// 关闭指定对象的编辑窗口（收起按钮 / 失焦 / 对象被删除）：播放 200ms 淡出动画，
+/// 动画结束后由主循环销毁窗口并移除状态（再次点击可重新淡入）。
 /// 窗口状态已不存在（或尚未登记）时直接销毁兜底。
 pub fn close_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
     let Some(shared) = windows.todo_shared() else {
@@ -2021,8 +2018,14 @@ pub fn close_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
 
 /// 彻底销毁指定对象的编辑窗口并释放其视图、输入控件与渲染资源（不播放动画）。
 fn destroy_todo_editor_window(windows: &HostWindows, cx: &mut App, id: u64) {
-    if let Ok(mut g) = windows.todo_editor_hwnds.lock() {
-        g.remove(&id);
+    let hwnd = windows
+        .todo_editor_hwnds
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(&id));
+    // 淡出结束当帧可能尚未写入 alpha=0，销毁前先置透明，避免末帧跳变。
+    if let Some(hwnd) = hwnd.filter(|&h| h != 0) {
+        win32::set_window_alpha(hwnd as *mut core::ffi::c_void, 0.0);
     }
     let handle = windows
         .todo_editor_views
@@ -2034,7 +2037,7 @@ fn destroy_todo_editor_window(windows: &HostWindows, cx: &mut App, id: u64) {
     }
 }
 
-/// 立即销毁并关闭指定对象的编辑窗口（不播放折叠动画，工具卸载 / 强制清理时使用）。
+/// 立即销毁并关闭指定对象的编辑窗口（不播放淡出动画，工具卸载 / 强制清理时使用）。
 pub fn force_close_todo_editor(windows: &HostWindows, cx: &mut App, id: u64) {
     destroy_todo_editor_window(windows, cx, id);
     if let Some(shared) = windows.todo_shared() {

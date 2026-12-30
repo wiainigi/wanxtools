@@ -18,6 +18,7 @@ use gpui::{
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use wanx_core::{
@@ -541,10 +542,11 @@ pub struct SettingsView {
     capture_tool_id: String,
     max_results_input: Entity<TextInput>,
     placeholder_input: Entity<TextInput>,
-    /// 健康工作：三类提醒的自定义提示内容输入框。
+    /// 健康工作：三类提醒的自定义提示内容输入框与文案防抖版本号。
     health_sedentary_msg: Entity<TextInput>,
     health_continuous_msg: Entity<TextInput>,
     health_eye_msg: Entity<TextInput>,
+    health_msg_gen: Arc<AtomicU64>,
     cache_dir_input: Entity<TextInput>,
     cache_migrating: bool,
     cache_notice: Option<String>,
@@ -641,6 +643,7 @@ impl SettingsView {
             let max_results_input = cx.new(|cx| TextInput::new(cx, &ls.max_results.to_string()));
             let placeholder_input = cx.new(|cx| TextInput::new(cx, &ls.placeholder));
             let hs_init = health_settings(&config);
+            let health_msg_gen = Arc::new(AtomicU64::new(0));
             let health_sedentary_msg = cx.new(|cx| {
                 TextInput::new_with_text(
                     cx,
@@ -694,30 +697,9 @@ impl SettingsView {
                     this.commit_launcher_settings(ls, cx);
                 }
             }));
-            subs.push(cx.observe(&health_sedentary_msg, |this, input, cx| {
-                let text = input.read(cx).text();
-                let mut hs = health_settings(&this.config);
-                if hs.sedentary_message != text {
-                    hs.sedentary_message = text;
-                    this.commit_health(hs, cx);
-                }
-            }));
-            subs.push(cx.observe(&health_continuous_msg, |this, input, cx| {
-                let text = input.read(cx).text();
-                let mut hs = health_settings(&this.config);
-                if hs.continuous_message != text {
-                    hs.continuous_message = text;
-                    this.commit_health(hs, cx);
-                }
-            }));
-            subs.push(cx.observe(&health_eye_msg, |this, input, cx| {
-                let text = input.read(cx).text();
-                let mut hs = health_settings(&this.config);
-                if hs.eye_message != text {
-                    hs.eye_message = text;
-                    this.commit_health(hs, cx);
-                }
-            }));
+            Self::observe_health_message(&mut subs, cx, &health_sedentary_msg, &health_msg_gen);
+            Self::observe_health_message(&mut subs, cx, &health_continuous_msg, &health_msg_gen);
+            Self::observe_health_message(&mut subs, cx, &health_eye_msg, &health_msg_gen);
             subs.push(cx.observe(&start_menu_filter, |this, _input, cx| {
                 if this.start_menu_open {
                     cx.notify();
@@ -748,6 +730,7 @@ impl SettingsView {
                 health_sedentary_msg,
                 health_continuous_msg,
                 health_eye_msg,
+                health_msg_gen,
                 cache_dir_input,
                 cache_migrating: false,
                 cache_notice: None,
@@ -2089,10 +2072,41 @@ impl SettingsView {
         self.commit_health(hs, cx);
     }
 
+    /// 健康文案输入防抖：连续输入 300 ms 后才写盘与同步，避免逐字 IO。
+    fn observe_health_message(
+        subs: &mut Vec<Subscription>,
+        cx: &mut Context<Self>,
+        input: &Entity<TextInput>,
+        generation: &Arc<AtomicU64>,
+    ) {
+        let input = input.clone();
+        let generation = generation.clone();
+        subs.push(cx.observe(&input, move |_this, _input, cx| {
+            let version = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(300))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.health_msg_gen.load(Ordering::SeqCst) != version {
+                        return;
+                    }
+                    let hs = health_settings(&this.config);
+                    this.commit_health(hs, cx);
+                });
+            })
+            .detach();
+        }));
+    }
+
     /// 提交健康工作配置：写盘并同步到已挂载的服务（运行时立即生效）。
     fn commit_health(&mut self, hs: wanx_health::HealthSettings, cx: &mut Context<Self>) {
         let mut hs = hs;
         hs.clamp();
+        // 以三个输入框当前内容为准，避免防抖窗口内其他设置提交覆盖未落盘的文案。
+        hs.sedentary_message = self.health_sedentary_msg.read(cx).text();
+        hs.continuous_message = self.health_continuous_msg.read(cx).text();
+        hs.eye_message = self.health_eye_msg.read(cx).text();
         let mut tool = self.config.tool(wanx_health::TOOL_ID);
         tool.settings = hs.to_value();
         self.config.set_tool(wanx_health::TOOL_ID, tool);
@@ -6922,7 +6936,7 @@ impl SettingsView {
                 &p,
             ))
             .child(note(
-                "离开电脑超过 10 分钟视为一次起身活动，久坐计时自动清零重算。",
+                "无输入 3–10 分钟视为短暂离席（暂停累计），超过 10 分钟视为起身活动并清零重算。",
             ));
 
         let continuous = div()
@@ -6953,7 +6967,7 @@ impl SettingsView {
                 &p,
             ))
             .child(note(
-                "无键盘与鼠标输入超过 2 分钟视为一次休息，连续使用计时自动清零重算。",
+                "无键盘与鼠标输入 1–2 分钟暂停累计，超过 2 分钟视为一次休息并清零重算。",
             ));
 
         let eye = div()
@@ -7009,12 +7023,12 @@ impl SettingsView {
             )))
             .child(card(
                 &p,
-                "全屏程序",
-                "检测到全屏程序（如游戏、全屏视频）时暂停弹出提醒，退出全屏后恢复",
-                toggle_row(
-                    "health-suppress-fullscreen",
-                    "全屏程序运行时暂停提醒",
-                    "默认开启；全屏时不弹窗，退出全屏后继续计时",
+                    "全屏程序",
+                    "检测到全屏程序（如游戏、全屏视频）或锁屏时冻结计时并收起弹窗，退出后从冻结点继续",
+                    toggle_row(
+                        "health-suppress-fullscreen",
+                        "全屏程序运行时暂停提醒",
+                        "默认开启；全屏或锁屏时冻结计时且不弹窗，退出后从冻结点继续",
                     hs.suppress_in_fullscreen,
                     &p,
                     cx,

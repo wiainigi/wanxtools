@@ -75,7 +75,7 @@ const REVEAL_DURATION_MS: f32 = 200.0;
 /// 单个子胶囊渐显 / 渐隐所占的进度跨度（以相邻条目的错峰间隔为 1 个单位；
 /// 大于 1 使相邻条目的渐显过程平滑重叠）。
 const REVEAL_FADE_UNITS: f32 = 2.0;
-/// 编辑窗口展开 / 折叠消失动画总时长（毫秒）：按真实时间推进，不受帧率影响。
+/// 编辑窗口淡入 / 淡出动画总时长（毫秒）：按真实时间推进，不受帧率影响。
 const EDITOR_ANIM_DURATION_MS: f32 = 200.0;
 /// 编辑窗口内容列表右侧纵向滚动条参数（放在列表与窗口边框之间的独立槽内，不遮挡文字）。
 const LIST_SCROLLBAR_PAD: f32 = 4.0;
@@ -169,10 +169,10 @@ pub const EDITOR_H: f32 = 360.0;
 pub struct EditorWindow {
     /// 目标矩形（逻辑像素 x, y, w, h）。
     pub rect: (f32, f32, f32, f32),
-    /// 展开 / 折叠动画进度 0..1。
+    /// 淡入 / 淡出透明度进度 0..1（0=完全透明，1=完全不透明）。
     pub anim: f32,
     pub anim_target: f32,
-    /// 本轮展开 / 折叠动画的起始进度与起始时刻（按真实时间推进，总时长固定 200ms）。
+    /// 本轮淡入 / 淡出动画的起始进度与起始时刻（按真实时间推进，总时长固定 200ms）。
     pub anim_from: f32,
     pub anim_started: Instant,
     pub closing: bool,
@@ -330,7 +330,7 @@ impl TodoShared {
         bytes
     }
 
-    /// 关闭指定对象的编辑窗口（播放折叠动画，动画结束后由宿主隐藏窗口并移除状态）。
+    /// 关闭指定对象的编辑窗口（播放淡出动画，动画结束后由宿主隐藏窗口并移除状态）。
     pub fn close_editor(&mut self, id: u64) -> bool {
         let Some(editor) = self.editors.get_mut(&id) else {
             return false;
@@ -533,7 +533,7 @@ impl TodoShared {
         ids
     }
 
-    /// 推进全部编辑窗口的展开 / 折叠动画，返回是否仍有动画未结束。
+    /// 推进全部编辑窗口的淡入 / 淡出动画，返回是否仍有动画未结束。
     /// 按真实时间推进（整段 0→1 固定 EDITOR_ANIM_DURATION_MS），不依赖帧率。
     fn step_editor_anim(&mut self) -> bool {
         let mut still = false;
@@ -561,7 +561,7 @@ impl TodoShared {
         still
     }
 
-    /// 推进全部胶囊动画（展开 / 折叠渐显、悬停展开关闭按钮、子胶囊换位 / 占位位移、编辑窗口展开 / 折叠）一帧。
+    /// 推进全部胶囊动画（展开 / 折叠渐显、悬停展开关闭按钮、子胶囊换位 / 占位位移、编辑窗口淡入 / 淡出）一帧。
     /// 返回 true 表示仍有动画未结束。
     pub fn step_animations(&mut self) -> bool {
         let mut still = self.step_reveal();
@@ -837,10 +837,15 @@ pub fn capsule_bounds_logical(shared: &TodoShared) -> (f32, f32, f32, f32) {
     )
 }
 
-/// 缓出三次曲线：编辑窗口展开动画使用，起步快、收尾稳。
+/// 缓出三次曲线：编辑窗口淡入 / 淡出使用，起步快、收尾稳。
 fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
+/// 编辑窗口当前透明度（0..1）：由线性动画进度经缓出曲线映射。
+pub fn editor_fade_alpha(anim: f32) -> f32 {
+    ease_out_cubic(anim)
 }
 
 /// 单个小胶囊独立窗口的逻辑坐标矩形：与主胶囊同侧贴边、高度统一，
@@ -990,15 +995,6 @@ fn items_overlay_regions(shared: &TodoShared) -> Vec<(i32, i32, i32, i32)> {
         }
     }
     rects
-}
-
-/// 编辑窗口动画矩形：以目标矩形左上角为原点，按动画进度从左上方展开到右下方
-/// （折叠时反向收缩回左上角）。`anim` 取值 0..1。
-pub fn editor_anim_bounds(rect: (f32, f32, f32, f32), anim: f32) -> (f32, f32, f32, f32) {
-    let e = ease_out_cubic(anim);
-    let w = (rect.2 * e).max(1.0);
-    let h = (rect.3 * e).max(1.0);
-    (rect.0, rect.1, w, h)
 }
 
 /// 胶囊文字 / 图标默认颜色：暗色主题 #8A929E（浅灰），亮色主题 #151821（深色）。
@@ -2273,7 +2269,7 @@ impl TodoEditorView {
     }
 
     /// 打开并聚焦此对象的编辑窗口（可重复调用：关闭后再次打开会重建输入控件）。
-    /// 从记住的位置 / 大小（或默认位置）以「左上角 → 右下角」动画展开。
+    /// 窗口固定在记住的位置 / 大小（或默认位置），以 200ms 淡入显示。
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.hwnd == 0 {
             return;
@@ -2379,7 +2375,7 @@ impl TodoEditorView {
             }
         }
 
-        // 目标矩形：记住的位置与大小优先；从左上角 1×1 展开到右下角（宿主逐帧写入窗口）。
+        // 目标矩形：记住的位置与大小优先；窗口保持目标尺寸不变，宿主逐帧更新透明度实现淡入。
         let target = editor_target_rect(item.editor_rect, side_left, main_w, cascade);
         if let Ok(mut guard) = self.shared.lock() {
             guard.editors.insert(
@@ -2396,10 +2392,11 @@ impl TodoEditorView {
             );
         }
         crate::kick_anim();
-        let (x, y, w, h) = editor_anim_bounds(target, 0.0);
         let hwnd = self.hwnd as *mut core::ffi::c_void;
-        // 先定位到动画起点再显示；同步 GPUI 视口，避免以旧尺寸 / 旧位置闪现一帧。
-        win32::position_overlay_window(hwnd, x, y, w, h);
+        // 先定位到目标矩形并把透明度置 0 再显示；同步 GPUI 视口，避免以旧尺寸 / 旧位置或
+        // 不透明首帧闪现。
+        win32::position_overlay_window(hwnd, target.0, target.1, target.2, target.3);
+        win32::set_window_alpha(hwnd, 0.0);
         window.bounds_changed(cx);
         // 仅由 show_ready 完成置顶与前台激活：不要调用 GPUI 的 activate_window，
         // 它会在首次激活时把窗口重置回创建时的默认边界，导致闪现到默认位置后才回到这里。
@@ -2989,15 +2986,8 @@ impl TodoEditorView {
 
 impl Render for TodoEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (p, snapshot, fade) = match self.shared.lock() {
+        let (p, snapshot) = match self.shared.lock() {
             Ok(guard) => {
-                // 关闭消失动画期间内容随窗口缩小同步渐隐。
-                let fade = guard
-                    .editors
-                    .get(&self.item_id)
-                    .filter(|e| e.closing)
-                    .map(|e| e.anim.clamp(0.0, 1.0))
-                    .unwrap_or(1.0);
                 // 仅复制渲染所需字段（记事正文由独立输入控件持有，避免每帧克隆全文）。
                 let snapshot = guard.data.item(self.item_id).map(|item| {
                     let entries = if item.kind == TodoKind::Todo {
@@ -3007,13 +2997,9 @@ impl Render for TodoEditorView {
                     };
                     (item.id, item.kind, entries)
                 });
-                (guard.palette, snapshot, fade)
+                (guard.palette, snapshot)
             }
-            Err(_) => (
-                Palette::from_theme(wanx_core::ThemeMode::Dark, "60a5fa"),
-                None,
-                1.0,
-            ),
+            Err(_) => (Palette::from_theme(wanx_core::ThemeMode::Dark, "60a5fa"), None),
         };
         let Some((item_id, kind, entries)) = snapshot else {
             return div()
@@ -3190,7 +3176,6 @@ impl Render for TodoEditorView {
             .bg(rgb(p.bg))
             .border_1()
             .border_color(rgb(p.border_hi))
-            .opacity(fade)
             .flex()
             .flex_col()
             .child(header)
@@ -3518,16 +3503,13 @@ mod tests {
     }
 
     #[test]
-    fn editor_anim_bounds_expands_from_top_left() {
-        let rect = (100.0, 120.0, 400.0, 300.0);
-        let (x0, y0, w0, h0) = editor_anim_bounds(rect, 0.0);
-        assert_eq!((x0, y0), (100.0, 120.0));
-        assert_eq!((w0, h0), (1.0, 1.0));
-        let (x1, y1, w1, h1) = editor_anim_bounds(rect, 1.0);
-        assert_eq!((x1, y1), (100.0, 120.0));
-        assert_eq!((w1, h1), (400.0, 300.0));
-        let (_, _, wm, hm) = editor_anim_bounds(rect, 0.5);
-        assert!(wm > 1.0 && wm < 400.0 && hm > 1.0 && hm < 300.0);
+    fn editor_fade_alpha_maps_progress_to_opacity() {
+        assert_eq!(editor_fade_alpha(0.0), 0.0);
+        assert_eq!(editor_fade_alpha(1.0), 1.0);
+        let mid = editor_fade_alpha(0.5);
+        assert!(mid > 0.5 && mid < 1.0, "淡入淡出采用缓出曲线：{mid}");
+        assert_eq!(editor_fade_alpha(-0.5), 0.0);
+        assert_eq!(editor_fade_alpha(2.0), 1.0);
     }
 
     #[test]

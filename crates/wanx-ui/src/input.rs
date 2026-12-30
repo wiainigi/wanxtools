@@ -8,7 +8,7 @@ use gpui::{
     Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, canvas, div,
     fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
@@ -67,6 +67,93 @@ const SCROLLBAR_MIN_THUMB: f32 = 24.0;
 const DRAG_EDGE: f32 = 14.0;
 /// 拖选自动滚动每帧最大位移（逻辑像素，约 60fps）。
 const DRAG_SCROLL_MAX: f32 = 28.0;
+/// 撤销栈最大深度（按编辑次数计，连续逐字输入合并为一次）。
+const UNDO_LIMIT: usize = 100;
+/// 连续逐字输入合并时间窗（毫秒）：窗口内光标连续的单字符插入归为同一撤销点。
+const UNDO_COALESCE_MS: u64 = 450;
+
+/// 撤销 / 重做快照：文本内容与选区一并恢复，撤销后光标位置与编辑前一致。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditSnapshot {
+    text: String,
+    selection: Range<usize>,
+    selection_reversed: bool,
+}
+
+/// 本次编辑的类型：仅连续单字符插入参与合并，删除 / 替换 / 换行 / 粘贴各自成点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    Insert,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LastEdit {
+    kind: EditKind,
+    at: Instant,
+    /// 插入后的光标位置（字节偏移）。
+    cursor: usize,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo: Vec<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
+    last_edit: Option<LastEdit>,
+}
+
+impl EditHistory {
+    /// 在编辑生效前记录快照；连续逐字输入合并到同一撤销点，其他编辑清空重做栈。
+    fn record(
+        &mut self,
+        before: EditSnapshot,
+        kind: EditKind,
+        start: usize,
+        end_cursor: usize,
+        at: Instant,
+    ) {
+        let coalesce = matches!(
+            (kind, self.last_edit),
+            (EditKind::Insert, Some(prev))
+                if prev.kind == EditKind::Insert
+                    && prev.cursor == start
+                    && at.saturating_duration_since(prev.at)
+                        <= Duration::from_millis(UNDO_COALESCE_MS)
+        );
+        if !coalesce {
+            self.undo.push(before);
+            if self.undo.len() > UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+        self.last_edit = Some(LastEdit {
+            kind,
+            at,
+            cursor: end_cursor,
+        });
+    }
+
+    fn undo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        let prev = self.undo.pop()?;
+        self.redo.push(current);
+        self.last_edit = None;
+        Some(prev)
+    }
+
+    fn redo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        let next = self.redo.pop()?;
+        self.undo.push(current);
+        self.last_edit = None;
+        Some(next)
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.last_edit = None;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ScrollbarDrag {
@@ -160,6 +247,8 @@ pub struct TextInput {
     scrollbar_drag: Option<ScrollbarDrag>,
     /// 拖选自动滚动任务代号：每次按下递增，旧任务据此自动退出。
     drag_gen: u64,
+    /// 撤销 / 重做历史（仅用户编辑入栈，外部 set_text / reset 会清空）。
+    history: EditHistory,
 }
 
 impl TextInput {
@@ -341,15 +430,32 @@ impl TextInput {
     }
 
     /// 键盘事件：
+    /// - Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 重做（输入法组合中除外）；
     /// - 多行输入框普通 Enter 直接换行（输入法组合中除外）；
     /// - 多行输入框上下方向键按视觉行移动光标，Shift+上下扩展选区。
     ///   （全局按键表把 up/down 绑定给启动器的 MoveUp/MoveDown，未在待办等窗口注册
     ///   处理器时事件会回落到这里处理。）
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        // Ctrl+Z 撤销，Ctrl+Y / Ctrl+Shift+Z 重做；输入法组合期间不拦截。
+        if mods.control
+            && !mods.alt
+            && !mods.platform
+            && self.marked_range.is_none()
+            && (key.eq_ignore_ascii_case("z") || key.eq_ignore_ascii_case("y"))
+        {
+            if key.eq_ignore_ascii_case("y") || mods.shift {
+                self.redo(window, cx);
+            } else {
+                self.undo(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !self.multiline || self.marked_range.is_some() {
             return;
         }
-        let key = event.keystroke.key.as_str();
         if key.eq_ignore_ascii_case("enter") {
             self.replace_text_in_range(None, "\n", window, cx);
             cx.stop_propagation();
@@ -362,6 +468,51 @@ impl TextInput {
                 self.move_vertical(down, event.keystroke.modifiers.shift, window, cx);
             }
             cx.stop_propagation();
+        }
+    }
+
+    /// 捕获当前文本与选区，作为撤销 / 重做快照。
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            text: self.content.to_string(),
+            selection: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snap: EditSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.content = snap.text.into();
+        self.selected_range = snap.selection;
+        self.selection_reversed = snap.selection_reversed;
+        self.marked_range = None;
+        self.ensure_cursor_visible = true;
+        window.notify_text_input_changed(&self.focus_handle);
+        window.invalidate_character_coordinates();
+        cx.notify();
+    }
+
+    /// 撤销一步编辑（恢复文本与选区）；无历史时响铃提示。
+    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.snapshot();
+        if let Some(prev) = self.history.undo(current) {
+            self.apply_snapshot(prev, window, cx);
+        } else {
+            window.play_system_bell();
+        }
+    }
+
+    /// 重做一步编辑；无可重做操作时响铃提示。
+    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.snapshot();
+        if let Some(next) = self.history.redo(current) {
+            self.apply_snapshot(next, window, cx);
+        } else {
+            window.play_system_bell();
         }
     }
 
@@ -845,6 +996,7 @@ impl TextInput {
         self.max_scroll = px(0.);
         self.ensure_cursor_visible = true;
         self.scrollbar_drag = None;
+        self.history.clear();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -935,11 +1087,22 @@ impl EntityInputHandler for TextInput {
         let len = self.content.len();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
+        let before = self.snapshot();
+        let kind = if range.is_empty()
+            && new_text.chars().count() == 1
+            && !new_text.contains(['\r', '\n'])
+        {
+            EditKind::Insert
+        } else {
+            EditKind::Other
+        };
         self.content = (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
         self.selected_range = start + new_text.len()..start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
         self.ensure_cursor_visible = true;
+        self.history
+            .record(before, kind, start, start + new_text.len(), Instant::now());
         window.notify_text_input_changed(&self.focus_handle);
         // 内容变化后光标位置随之改变，立即通知平台刷新输入法候选窗位置。
         window.invalidate_character_coordinates();
@@ -970,6 +1133,9 @@ impl EntityInputHandler for TextInput {
         let len = self.content.len();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
+        // IME 组合过程不记录历史，提交时由 replace_text_in_range 统一入栈；
+        // 同时断开与上一次普通输入的合并链，避免组合文字被误并入此前撤销点。
+        self.history.last_edit = None;
         self.content = (self.content[..start].to_owned() + new_text + &self.content[end..]).into();
         if !new_text.is_empty() {
             self.marked_range = Some(start..start + new_text.len());
@@ -1771,6 +1937,7 @@ impl TextInput {
             scrollbar_hover: false,
             scrollbar_drag: None,
             drag_gen: 0,
+            history: EditHistory::default(),
         }
     }
 
@@ -1810,6 +1977,7 @@ impl TextInput {
             scrollbar_hover: false,
             scrollbar_drag: None,
             drag_gen: 0,
+            history: EditHistory::default(),
         }
     }
 
@@ -1852,6 +2020,8 @@ impl TextInput {
         self.marked_range = None;
         self.scroll_y = px(0.);
         self.ensure_cursor_visible = true;
+        // 外部装载新文本（例如打开新对象 / 切换设置页）不属于用户编辑序列。
+        self.history.clear();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1892,5 +2062,68 @@ mod tests {
         // 单行输入：Home/End 覆盖整段内容。
         assert_eq!(home_offset(text, cursor, false), 0);
         assert_eq!(end_offset(text, cursor, false), text.len());
+    }
+
+    fn snap(text: &str, cursor: usize) -> EditSnapshot {
+        EditSnapshot {
+            text: text.to_string(),
+            selection: cursor..cursor,
+            selection_reversed: false,
+        }
+    }
+
+    #[test]
+    fn undo_history_coalesces_typing_and_restores_selection() {
+        let mut h = EditHistory::default();
+        let t0 = Instant::now();
+        // 连续输入 "abc"：只有第一笔入撤销栈，后续合并。
+        let before = snap("", 0);
+        h.record(before.clone(), EditKind::Insert, 0, 1, t0);
+        h.record(snap("a", 1), EditKind::Insert, 1, 2, t0 + Duration::from_millis(80));
+        h.record(snap("ab", 2), EditKind::Insert, 2, 3, t0 + Duration::from_millis(160));
+        assert_eq!(h.undo.len(), 1);
+        assert_eq!(h.undo(snap("abc", 3)), Some(before.clone()));
+        assert_eq!(h.redo(snap("", 0)), Some(snap("abc", 3)));
+        // 重做后仍可再次撤销；连续两次撤销后历史耗尽。
+        assert_eq!(h.undo(snap("abc", 3)), Some(before.clone()));
+        assert_eq!(h.undo(snap("", 0)), None);
+        assert_eq!(h.redo(snap("", 0)), Some(snap("abc", 3)));
+    }
+
+    #[test]
+    fn undo_history_separates_distinct_edits_and_clears_redo() {
+        let mut h = EditHistory::default();
+        let t0 = Instant::now();
+        let a = snap("hello", 5);
+        h.record(a.clone(), EditKind::Insert, 5, 6, t0);
+        let b = snap("hello ", 6);
+        h.record(b.clone(), EditKind::Other, 6, 7, t0 + Duration::from_millis(100));
+        assert_eq!(h.undo.len(), 2);
+        assert_eq!(h.undo(snap("hello world", 11)), Some(b));
+        assert_eq!(h.undo(snap("hello ", 6)), Some(a));
+        assert_eq!(h.redo.len(), 2);
+        // 撤销后产生新编辑：重做栈必须清空。
+        h.record(snap("", 0), EditKind::Insert, 0, 1, t0 + Duration::from_millis(200));
+        assert!(h.redo.is_empty());
+        assert_eq!(h.undo.len(), 1);
+        h.clear();
+        assert_eq!(h.undo(snap("x", 1)), None);
+    }
+
+    #[test]
+    fn undo_history_respects_limit_and_coalesce_window() {
+        let mut h = EditHistory::default();
+        let t0 = Instant::now();
+        for i in 0..UNDO_LIMIT + 5 {
+            h.record(
+                snap(&format!("v{i}"), 2),
+                EditKind::Insert,
+                0,
+                1,
+                t0 + Duration::from_millis((i * 600) as u64),
+            );
+        }
+        assert_eq!(h.undo.len(), UNDO_LIMIT);
+        assert_eq!(h.undo.first().unwrap().text, "v5");
     }
 }

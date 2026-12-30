@@ -221,16 +221,21 @@ mod imp {
         }
     }
 
-    /// 设置窗口整体不透明度（0.35 - 1.00），用于启动器半透明配置。
-    pub fn set_window_opacity(hwnd: HWND, opacity: f32) {
+    /// 设置窗口整体不透明度（0.00 - 1.00），用于淡入 / 淡出动画。
+    pub fn set_window_alpha(hwnd: HWND, opacity: f32) {
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if (ex & WS_EX_LAYERED as isize) == 0 {
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
             }
-            let alpha = (opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
+            let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
         }
+    }
+
+    /// 设置窗口整体不透明度（0.35 - 1.00），用于启动器半透明配置。
+    pub fn set_window_opacity(hwnd: HWND, opacity: f32) {
+        set_window_alpha(hwnd, opacity.clamp(0.35, 1.0));
     }
 
     /// 光标所在显示器的整屏矩形、工作区矩形与有效 DPI（按显示器 DPI 感知）。
@@ -1894,8 +1899,8 @@ pub use imp::{
     nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder, place_hidden,
     place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
-    set_overlay_tool_window, set_window_icon, set_window_opacity, set_window_region,
-    set_window_regions, show_centered, show_overlay_no_activate, show_ready,
+    set_overlay_tool_window, set_window_alpha, set_window_icon, set_window_opacity,
+    set_window_region, set_window_regions, show_centered, show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
     window_rect_logical,
 };
@@ -1923,6 +1928,7 @@ mod stub {
     pub fn apply_flat_overlay(_hwnd: *mut core::ffi::c_void) {}
     pub fn make_borderless_popup(_hwnd: *mut core::ffi::c_void) {}
     pub fn nudge_overlay(_hwnd: *mut core::ffi::c_void) {}
+    pub fn set_window_alpha(_hwnd: *mut core::ffi::c_void, _opacity: f32) {}
     pub fn set_window_opacity(_hwnd: *mut core::ffi::c_void, _opacity: f32) {}
     pub fn is_visible(_hwnd: *mut core::ffi::c_void) -> bool {
         false
@@ -2036,8 +2042,8 @@ pub use stub::{
     nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder, place_hidden,
     place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
-    set_overlay_tool_window, set_window_icon, set_window_opacity, set_window_region,
-    set_window_regions, show_centered, show_overlay_no_activate, show_ready,
+    set_overlay_tool_window, set_window_alpha, set_window_icon, set_window_opacity,
+    set_window_region, set_window_regions, show_centered, show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
     window_rect_logical,
 };

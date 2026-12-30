@@ -1,10 +1,12 @@
 //! 健康工作服务：单线程定时检测久坐 / 连续使用 / 护眼并弹出温馨提醒卡片。
 //!
 //! 提醒卡片为屏幕右下角置顶小窗，支持手动点击「×」关闭，30 秒倒计时自动关闭。
+//! 计时基于单调时钟按真实经过时间推进；全屏或锁屏期间冻结计时并收起弹窗，恢复后从冻结点继续。
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::settings::{self, HealthSettings};
 
@@ -23,6 +25,12 @@ static THEME_ACCENT: AtomicU32 = AtomicU32::new(0x60a5fa);
 static SEDENTARY_MESSAGE: Mutex<String> = Mutex::new(String::new());
 static CONTINUOUS_MESSAGE: Mutex<String> = Mutex::new(String::new());
 static EYE_MESSAGE: Mutex<String> = Mutex::new(String::new());
+
+/// 配置变更位掩码：仅发生变化的类型才重置累计器与清理队列，主题变更不重置计时。
+const DIFF_SEDENTARY: u32 = 1 << 0;
+const DIFF_CONTINUOUS: u32 = 1 << 1;
+const DIFF_EYE: u32 = 1 << 2;
+const DIFF_FULLSCREEN_SUPPRESS: u32 = 1 << 3;
 
 fn set_message(slot: &Mutex<String>, text: &str) {
     if let Ok(mut guard) = slot.lock() {
@@ -43,68 +51,111 @@ fn custom_message(slot: &Mutex<String>, default: &str) -> String {
     }
 }
 
-fn store_settings(settings: &HealthSettings) {
-    SEDENTARY_ENABLED.store(settings.sedentary_enabled, Ordering::Relaxed);
-    SEDENTARY_MINUTES.store(settings.sedentary_minutes, Ordering::Relaxed);
-    CONTINUOUS_ENABLED.store(settings.continuous_enabled, Ordering::Relaxed);
-    CONTINUOUS_MINUTES.store(settings.continuous_minutes, Ordering::Relaxed);
-    EYE_ENABLED.store(settings.eye_enabled, Ordering::Relaxed);
-    EYE_MINUTES.store(settings.eye_minutes, Ordering::Relaxed);
+/// 写入运行时配置，返回发生变化的提醒类型位掩码。
+fn store_settings(settings: &HealthSettings) -> u32 {
+    let old_sed_en = SEDENTARY_ENABLED.swap(settings.sedentary_enabled, Ordering::Relaxed);
+    let old_sed_min = SEDENTARY_MINUTES.swap(settings.sedentary_minutes, Ordering::Relaxed);
+    let old_con_en = CONTINUOUS_ENABLED.swap(settings.continuous_enabled, Ordering::Relaxed);
+    let old_con_min = CONTINUOUS_MINUTES.swap(settings.continuous_minutes, Ordering::Relaxed);
+    let old_eye_en = EYE_ENABLED.swap(settings.eye_enabled, Ordering::Relaxed);
+    let old_eye_min = EYE_MINUTES.swap(settings.eye_minutes, Ordering::Relaxed);
     set_message(&SEDENTARY_MESSAGE, &settings.sedentary_message);
     set_message(&CONTINUOUS_MESSAGE, &settings.continuous_message);
     set_message(&EYE_MESSAGE, &settings.eye_message);
-    SUPPRESS_FULLSCREEN.store(settings.suppress_in_fullscreen, Ordering::Relaxed);
+    let old_fullscreen =
+        SUPPRESS_FULLSCREEN.swap(settings.suppress_in_fullscreen, Ordering::Relaxed);
     THEME_DARK.store(settings.theme_dark, Ordering::Relaxed);
     THEME_ACCENT.store(settings.theme_accent & 0x00ff_ffff, Ordering::Relaxed);
+
+    let mut diff = 0;
+    if old_sed_en != settings.sedentary_enabled || old_sed_min != settings.sedentary_minutes {
+        diff |= DIFF_SEDENTARY;
+    }
+    if old_con_en != settings.continuous_enabled || old_con_min != settings.continuous_minutes {
+        diff |= DIFF_CONTINUOUS;
+    }
+    if old_eye_en != settings.eye_enabled || old_eye_min != settings.eye_minutes {
+        diff |= DIFF_EYE;
+    }
+    if old_fullscreen != settings.suppress_in_fullscreen {
+        diff |= DIFF_FULLSCREEN_SUPPRESS;
+    }
     #[cfg(target_os = "windows")]
     platform::theme_changed();
+    diff
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
     use crate::settings::{
-        CONTINUOUS_IDLE_RESET_SECS, REMINDER_AUTO_CLOSE_SECS, SEDENTARY_BREAK_RESET_SECS,
+        CONTINUOUS_IDLE_PAUSE_SECS, CONTINUOUS_IDLE_RESET_SECS, REMINDER_AUTO_CLOSE_SECS,
+        SEDENTARY_BREAK_RESET_SECS, SEDENTARY_IDLE_PAUSE_SECS,
     };
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::c_void;
+    use std::path::PathBuf;
     use std::ptr;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering as AtomicOrdering};
     use std::sync::mpsc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateRoundRectRgn,
         CreateSolidBrush, DEFAULT_CHARSET, DT_LEFT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject,
-        DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject, HOLLOW_BRUSH,
-        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
-        PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+        DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetStockObject, HMONITOR,
+        HOLLOW_BRUSH,
+        InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, PS_SOLID, RoundRect, ScreenToClient,
+        SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::System::RemoteDesktop::{
+        NOTIFY_FOR_THIS_SESSION, ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+        WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW,
-        GetClientRect, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
-        IsWindowVisible, KillTimer, LoadCursorW, MSG, PostQuitMessage, PostThreadMessageW,
-        RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        TranslateMessage, UnregisterClassW, WM_DESTROY, WM_LBUTTONDOWN, WM_PAINT, WM_QUIT,
-        WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST,
+        HTCLIENT, IDC_ARROW, IDC_HAND, IsWindowVisible, KillTimer, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, UnregisterClassW, WM_DESTROY,
+        WM_LBUTTONDOWN, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
     const WM_APP_QUIT: u32 = 0x8000 + 7;
     const WM_APP_PREVIEW: u32 = 0x8000 + 8;
+    const WM_APP_RECONFIGURE: u32 = 0x8000 + 9;
     /// 弹窗圆角直径（GDI RoundRect / 窗口区域均使用该值）。
     const POPUP_ROUND: i32 = 24;
     const TIMER_TICK: usize = 1;
     const WIN_W: i32 = 372;
     const WIN_H: i32 = 140;
     const MARGIN: i32 = 16;
+    /// 关闭按钮命中区域（与绘制区域共用基准，略放大便于点击）。
+    const CLOSE_HIT_X: i32 = WIN_W - 46;
+    const CLOSE_HIT_Y: i32 = 42;
+    /// 相邻两次 tick 超过该间隔视为系统休眠/严重拥塞，忽略该段时长而非补算。
+    const MAX_TICK_GAP: Duration = Duration::from_secs(5);
+    /// 排队提醒上限与最长有效期，防止提醒风暴与过期提醒集中弹出。
+    const MAX_QUEUE_LEN: usize = 3;
+    const REMINDER_MAX_AGE: Duration = Duration::from_secs(60);
+    /// 计时状态写盘周期与跨重启恢复的有效期，避免关机很久后重启误恢复旧计时。
+    const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+    const STATE_RESUME_MAX_AGE_SECS: u64 = 5 * 60;
 
     static HOOK_TID: AtomicU32 = AtomicU32::new(0);
     static WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// 会话锁定 / 断开时冻结计时，由 WM_WTSSESSION_CHANGE 维护。
+    static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 
     /// 主题变化后让已创建的提醒窗口重绘。
     pub(super) fn theme_changed() {
@@ -178,44 +229,176 @@ mod platform {
         Eye,
     }
 
+    impl ReminderKind {
+        fn enabled(self) -> bool {
+            match self {
+                Self::Sedentary => SEDENTARY_ENABLED.load(AtomicOrdering::Relaxed),
+                Self::Continuous => CONTINUOUS_ENABLED.load(AtomicOrdering::Relaxed),
+                Self::Eye => EYE_ENABLED.load(AtomicOrdering::Relaxed),
+            }
+        }
+
+        fn diff_flag(self) -> u32 {
+            match self {
+                Self::Sedentary => DIFF_SEDENTARY,
+                Self::Continuous => DIFF_CONTINUOUS,
+                Self::Eye => DIFF_EYE,
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Copy)]
     struct Reminder {
         kind: ReminderKind,
         minutes: u32,
+        created_at: Instant,
     }
 
     #[derive(Debug, Clone, Copy)]
     struct ActiveReminder {
         kind: ReminderKind,
         minutes: u32,
-        remaining: u32,
+        shown_at: Instant,
+        /// 示例弹窗不参与真实提醒的周期重置。
+        is_preview: bool,
+    }
+
+    /// 有效工作时长累计器：仅在启用、未暂停且有输入活动时按真实经过时间推进。
+    #[derive(Debug, Default)]
+    struct Accumulator {
+        elapsed: Duration,
+    }
+
+    impl Accumulator {
+        fn advance(&mut self, dt: Duration, active: bool) {
+            if active {
+                self.elapsed += dt;
+            }
+        }
+
+        fn reset(&mut self) {
+            self.elapsed = Duration::ZERO;
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct PopupAction {
+        show: bool,
+        paint: bool,
+        hide: bool,
+    }
+
+    impl PopupAction {
+        fn apply(self, hwnd: HWND) {
+            unsafe {
+                if self.show {
+                    position_window(hwnd);
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                } else if self.paint {
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                } else if self.hide && IsWindowVisible(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
     }
 
     struct UiState {
-        sedentary_acc: u64,
-        continuous_acc: u64,
-        eye_acc: u64,
+        sedentary: Accumulator,
+        continuous: Accumulator,
+        eye: Accumulator,
         current: Option<ActiveReminder>,
         queue: VecDeque<Reminder>,
         seq: u32,
+        last_tick: Option<Instant>,
+        last_save: Option<Instant>,
+        /// 上一 tick 的暂停状态，用于识别进入/退出暂停的边界。
+        paused: bool,
     }
 
     thread_local! {
         static STATE: RefCell<UiState> = RefCell::new(UiState {
-            sedentary_acc: 0,
-            continuous_acc: 0,
-            eye_acc: 0,
+            sedentary: Accumulator::default(),
+            continuous: Accumulator::default(),
+            eye: Accumulator::default(),
             current: None,
             queue: VecDeque::new(),
             seq: 0,
+            last_tick: None,
+            last_save: None,
+            paused: false,
         });
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, Default)]
+    struct PersistedState {
+        saved_at: u64,
+        sedentary_secs: u64,
+        continuous_secs: u64,
+        eye_secs: u64,
+    }
+
+    fn unix_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    /// 状态文件：`<运行目录>/data/health_work/state.json`，与项目其他工具的数据目录一致。
+    fn state_file() -> Option<PathBuf> {
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| std::env::current_dir().ok())?;
+        Some(dir.join("data").join(crate::FEATURE_DIR).join("state.json"))
+    }
+
+    fn load_state() -> Option<PersistedState> {
+        let path = state_file()?;
+        let state: PersistedState =
+            serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+        if unix_now().saturating_sub(state.saved_at) > STATE_RESUME_MAX_AGE_SECS {
+            return None;
+        }
+        Some(state)
+    }
+
+    fn save_state(st: &UiState) {
+        let Some(path) = state_file() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let state = PersistedState {
+            saved_at: unix_now(),
+            sedentary_secs: st.sedentary.elapsed.as_secs(),
+            continuous_secs: st.continuous.elapsed.as_secs(),
+            eye_secs: st.eye.elapsed.as_secs(),
+        };
+        if let Ok(json) = serde_json::to_string(&state) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn restore_state() {
+        if let Some(saved) = load_state() {
+            STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.sedentary.elapsed = Duration::from_secs(saved.sedentary_secs);
+                st.continuous.elapsed = Duration::from_secs(saved.continuous_secs);
+                st.eye.elapsed = Duration::from_secs(saved.eye_secs);
+                st.last_save = Some(Instant::now());
+            });
+        }
     }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// 当前无输入时长（秒）。
+    /// 当前无输入时长（秒），使用 64 位 tick 避免 32 位回绕误差。
     fn idle_seconds() -> u64 {
         unsafe {
             let mut info: LASTINPUTINFO = std::mem::zeroed();
@@ -223,9 +406,13 @@ mod platform {
             if GetLastInputInfo(&mut info) == 0 {
                 return 0;
             }
-            let now = GetTickCount();
-            let idle_ms = now.wrapping_sub(info.dwTime);
-            (idle_ms / 1000) as u64
+            let now = GetTickCount64();
+            let delta = now.wrapping_sub(info.dwTime as u64);
+            if delta > u32::MAX as u64 {
+                0
+            } else {
+                delta / 1000
+            }
         }
     }
 
@@ -258,18 +445,54 @@ mod platform {
         }
     }
 
+    /// 弹窗跟随前台窗口所在显示器；无前台程序时回退主显示器。
+    fn popup_monitor() -> HMONITOR {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() && IsWindowVisible(fg) != 0 {
+                let mut cls = [0u16; 64];
+                let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
+                if n > 0 {
+                    let name = String::from_utf16_lossy(&cls[..n as usize]);
+                    if !matches!(
+                        name.as_str(),
+                        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                    ) {
+                        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                        if !mon.is_null() {
+                            return mon;
+                        }
+                    }
+                }
+            }
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        }
+    }
+
     fn position_window(hwnd: HWND) {
         unsafe {
-            let mut rc: RECT = std::mem::zeroed();
-            let ok =
-                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0);
-            let (right, bottom) = if ok != 0 {
-                (rc.right, rc.bottom)
+            let mon = popup_monitor();
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let (right, bottom) = if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+                (mi.rcWork.right, mi.rcWork.bottom)
             } else {
-                (1920, 1080)
+                let mut rc: RECT = std::mem::zeroed();
+                if SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    &mut rc as *mut RECT as *mut c_void,
+                    0,
+                ) != 0
+                {
+                    (rc.right, rc.bottom)
+                } else {
+                    (1920, 1080)
+                }
             };
-            let x = (right - WIN_W - MARGIN).max(0);
-            let y = (bottom - WIN_H - MARGIN).max(0);
+            // 多显示器坐标系允许负值，不做 max(0) 截断。
+            let x = right - WIN_W - MARGIN;
+            let y = bottom - WIN_H - MARGIN;
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -314,7 +537,11 @@ mod platform {
                 let st = cell.borrow();
                 if let Some(cur) = st.current {
                     let (t, b) = reminder_copy(cur.kind, cur.minutes, st.seq);
-                    (t, b, cur.remaining)
+                    let elapsed = Instant::now()
+                        .saturating_duration_since(cur.shown_at)
+                        .as_secs();
+                    let remaining = (REMINDER_AUTO_CLOSE_SECS as u64).saturating_sub(elapsed);
+                    (t, b, remaining)
                 } else {
                     (String::new(), String::new(), 0)
                 }
@@ -471,34 +698,78 @@ mod platform {
         }
     }
 
-    fn pop_next(hwnd: HWND) {
-        let (show, hide) = STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            if let Some(next) = st.queue.pop_front() {
-                st.current = Some(ActiveReminder {
-                    kind: next.kind,
-                    minutes: next.minutes,
-                    remaining: REMINDER_AUTO_CLOSE_SECS,
-                });
-                (true, false)
-            } else {
-                (false, true)
-            }
-        });
-        if show {
-            position_window(hwnd);
-            unsafe {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                InvalidateRect(hwnd, ptr::null(), 1);
-            }
-        } else if hide {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
-            }
+    fn reset_counter(st: &mut UiState, kind: ReminderKind) {
+        match kind {
+            ReminderKind::Sedentary => st.sedentary.reset(),
+            ReminderKind::Continuous => st.continuous.reset(),
+            ReminderKind::Eye => st.eye.reset(),
         }
     }
 
+    /// 入队提醒：同类去重、容量上限，避免提醒风暴。
+    fn enqueue(st: &mut UiState, kind: ReminderKind, minutes: u32, now: Instant) {
+        if !kind.enabled() || st.queue.len() >= MAX_QUEUE_LEN {
+            return;
+        }
+        if st.queue.iter().any(|r| r.kind == kind) {
+            return;
+        }
+        if st.current.is_some_and(|c| c.kind == kind) {
+            return;
+        }
+        st.queue.push_back(Reminder {
+            kind,
+            minutes,
+            created_at: now,
+        });
+    }
+
+    /// 统一的弹窗推进逻辑：`tick`、`WM_LBUTTONDOWN`、`WM_APP_RECONFIGURE`、`WM_APP_PREVIEW` 共用。
+    fn advance_popup(st: &mut UiState, now: Instant, allow_show: bool) -> PopupAction {
+        st.queue
+            .retain(|r| now.saturating_duration_since(r.created_at) <= REMINDER_MAX_AGE);
+
+        let mut action = PopupAction::default();
+        if let Some(cur) = st.current {
+            if !allow_show {
+                st.current = None;
+                action.hide = true;
+            } else if now.saturating_duration_since(cur.shown_at)
+                >= Duration::from_secs(REMINDER_AUTO_CLOSE_SECS as u64)
+            {
+                // 已展示完毕：重置该类型累计器，下一周期从完整间隔重新开始。
+                if !cur.is_preview {
+                    reset_counter(st, cur.kind);
+                }
+                st.current = None;
+            } else {
+                action.paint = true;
+            }
+        }
+
+        if st.current.is_none() && allow_show {
+            if let Some(next) = st.queue.pop_front() {
+                st.seq = st.seq.wrapping_add(1);
+                st.current = Some(ActiveReminder {
+                    kind: next.kind,
+                    minutes: next.minutes,
+                    shown_at: now,
+                    is_preview: false,
+                });
+                action.show = true;
+                action.paint = false;
+                action.hide = false;
+            } else {
+                action.hide = true;
+            }
+        } else if st.current.is_none() && !allow_show {
+            action.hide = true;
+        }
+        action
+    }
+
     /// 当前前台窗口是否覆盖整个显示器（全屏程序 / 全屏视频 / 游戏）。
+    /// 弹窗定位与全屏判定共用前台显示器，避免多屏误抑制。
     fn foreground_is_fullscreen() -> bool {
         unsafe {
             let fg = GetForegroundWindow();
@@ -539,114 +810,107 @@ mod platform {
     }
 
     fn tick(hwnd: HWND) {
+        let now = Instant::now();
         let idle = idle_seconds();
-        let suppress_fullscreen =
-            SUPPRESS_FULLSCREEN.load(AtomicOrdering::Relaxed) && foreground_is_fullscreen();
-        let sedentary_on = SEDENTARY_ENABLED.load(AtomicOrdering::Relaxed);
-        let sedentary_min = SEDENTARY_MINUTES.load(AtomicOrdering::Relaxed) as u64;
-        let continuous_on = CONTINUOUS_ENABLED.load(AtomicOrdering::Relaxed);
-        let continuous_min = CONTINUOUS_MINUTES.load(AtomicOrdering::Relaxed) as u64;
-        let eye_on = EYE_ENABLED.load(AtomicOrdering::Relaxed);
-        let eye_min = EYE_MINUTES.load(AtomicOrdering::Relaxed) as u64;
+        let fullscreen = foreground_is_fullscreen();
+        let paused = SESSION_LOCKED.load(AtomicOrdering::Acquire)
+            || (SUPPRESS_FULLSCREEN.load(AtomicOrdering::Relaxed) && fullscreen);
 
-        let outcome = STATE.with(|cell| {
+        let action = STATE.with(|cell| {
             let mut st = cell.borrow_mut();
-            // 久坐累计：离开（无输入）达到阈值时视为起身休息并清零。
-            if idle >= SEDENTARY_BREAK_RESET_SECS {
-                st.sedentary_acc = 0;
+            let dt = st
+                .last_tick
+                .map(|t| now.saturating_duration_since(t))
+                .unwrap_or(Duration::ZERO);
+            st.last_tick = Some(now);
+            // 休眠/严重拥塞导致的大跳变不补算，避免出现虚假超时或过期提醒。
+            let dt = if dt > MAX_TICK_GAP {
+                Duration::ZERO
             } else {
-                st.sedentary_acc += 1;
-            }
-            // 连续使用：无输入达到阈值时视为中断并清零。
-            if idle >= CONTINUOUS_IDLE_RESET_SECS {
-                st.continuous_acc = 0;
-            } else {
-                st.continuous_acc += 1;
-            }
-            // 护眼：按墙上时间累计。
-            st.eye_acc += 1;
+                dt
+            };
 
-            if sedentary_on && st.sedentary_acc >= sedentary_min * 60 {
-                let minutes = (st.sedentary_acc / 60) as u32;
-                st.sedentary_acc = 0;
-                if !suppress_fullscreen {
-                    st.queue.push_back(Reminder {
-                        kind: ReminderKind::Sedentary,
-                        minutes,
-                    });
-                }
-            }
-            if continuous_on && st.continuous_acc >= continuous_min * 60 {
-                let minutes = (st.continuous_acc / 60) as u32;
-                st.continuous_acc = 0;
-                if !suppress_fullscreen {
-                    st.queue.push_back(Reminder {
-                        kind: ReminderKind::Continuous,
-                        minutes,
-                    });
-                }
-            }
-            if eye_on && st.eye_acc >= eye_min * 60 {
-                let minutes = (st.eye_acc / 60) as u32;
-                st.eye_acc = 0;
-                if !suppress_fullscreen {
-                    st.queue.push_back(Reminder {
-                        kind: ReminderKind::Eye,
-                        minutes,
-                    });
-                }
-            }
-
-            let mut paint = false;
-            let mut show_new = false;
-            let mut hide = false;
-            if let Some(cur) = st.current.as_mut() {
-                if cur.remaining > 1 {
-                    cur.remaining -= 1;
-                    paint = true;
-                } else {
+            let entering_pause = paused && !st.paused;
+            st.paused = paused;
+            if paused {
+                // 冻结三类计时；进入暂停时清空队列与当前弹窗，退出后从冻结点继续。
+                if entering_pause {
+                    st.queue.clear();
                     st.current = None;
-                    hide = true;
                 }
+                return PopupAction {
+                    show: false,
+                    paint: false,
+                    hide: entering_pause,
+                };
             }
-            // 全屏程序运行时不弹出新提醒；已有的提醒也立即收起。
-            if suppress_fullscreen && st.current.is_some() {
-                st.current = None;
-                paint = false;
-                hide = true;
-            }
-            if st.current.is_none() && !suppress_fullscreen {
-                if let Some(next) = st.queue.pop_front() {
-                    st.seq = st.seq.wrapping_add(1);
-                    st.current = Some(ActiveReminder {
-                        kind: next.kind,
-                        minutes: next.minutes,
-                        remaining: REMINDER_AUTO_CLOSE_SECS,
-                    });
-                    show_new = true;
-                    paint = true;
-                    hide = false;
-                }
-            }
-            (show_new, paint, hide)
-        });
 
-        let (show_new, paint_now, hide) = outcome;
-        if show_new {
-            position_window(hwnd);
-            unsafe {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                InvalidateRect(hwnd, ptr::null(), 1);
+            let sedentary_on = SEDENTARY_ENABLED.load(AtomicOrdering::Relaxed);
+            let continuous_on = CONTINUOUS_ENABLED.load(AtomicOrdering::Relaxed);
+            let eye_on = EYE_ENABLED.load(AtomicOrdering::Relaxed);
+
+            // 久坐：短暂离席（>= 3 分钟）暂停累计，>= 10 分钟清零重算。
+            if !sedentary_on || idle >= SEDENTARY_BREAK_RESET_SECS {
+                st.sedentary.reset();
+            } else {
+                st.sedentary
+                    .advance(dt, idle < SEDENTARY_IDLE_PAUSE_SECS);
             }
-        } else if paint_now {
-            unsafe {
-                InvalidateRect(hwnd, ptr::null(), 1);
+            // 连续使用：短暂离开（>= 1 分钟）暂停累计，>= 2 分钟清零重算。
+            if !continuous_on || idle >= CONTINUOUS_IDLE_RESET_SECS {
+                st.continuous.reset();
+            } else {
+                st.continuous
+                    .advance(dt, idle < CONTINUOUS_IDLE_PAUSE_SECS);
             }
-        } else if hide {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
+            // 护眼：按固定时间间隔累计，仅受全屏/锁屏暂停影响。
+            if !eye_on {
+                st.eye.reset();
+            } else {
+                st.eye.advance(dt, true);
             }
-        }
+
+            if sedentary_on
+                && st.sedentary.elapsed
+                    >= Duration::from_secs(
+                        SEDENTARY_MINUTES.load(AtomicOrdering::Relaxed) as u64 * 60,
+                    )
+            {
+                let minutes = (st.sedentary.elapsed.as_secs() / 60) as u32;
+                st.sedentary.reset();
+                enqueue(&mut st, ReminderKind::Sedentary, minutes, now);
+            }
+            if continuous_on
+                && st.continuous.elapsed
+                    >= Duration::from_secs(
+                        CONTINUOUS_MINUTES.load(AtomicOrdering::Relaxed) as u64 * 60,
+                    )
+            {
+                let minutes = (st.continuous.elapsed.as_secs() / 60) as u32;
+                st.continuous.reset();
+                enqueue(&mut st, ReminderKind::Continuous, minutes, now);
+            }
+            if eye_on
+                && st.eye.elapsed
+                    >= Duration::from_secs(EYE_MINUTES.load(AtomicOrdering::Relaxed) as u64 * 60)
+            {
+                let minutes = (st.eye.elapsed.as_secs() / 60) as u32;
+                st.eye.reset();
+                enqueue(&mut st, ReminderKind::Eye, minutes, now);
+            }
+
+            let should_save = st
+                .last_save
+                .map(|t| now.saturating_duration_since(t) >= STATE_SAVE_INTERVAL)
+                .unwrap_or(true);
+            if should_save {
+                save_state(&st);
+                st.last_save = Some(now);
+            }
+
+            advance_popup(&mut st, now, true)
+        });
+        action.apply(hwnd);
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -663,30 +927,142 @@ mod platform {
                     }
                     0
                 }
-                WM_APP_PREVIEW => {
-                    STATE.with(|cell| {
+                WM_WTSSESSION_CHANGE => {
+                    match wparam as u32 {
+                        WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT => {
+                            SESSION_LOCKED.store(true, AtomicOrdering::Release);
+                            let action = STATE.with(|cell| {
+                                let mut st = cell.borrow_mut();
+                                st.paused = true;
+                                st.queue.clear();
+                                st.current = None;
+                                PopupAction {
+                                    show: false,
+                                    paint: false,
+                                    hide: true,
+                                }
+                            });
+                            action.apply(hwnd);
+                        }
+                        WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT => {
+                            SESSION_LOCKED.store(false, AtomicOrdering::Release);
+                            STATE.with(|cell| {
+                                let mut st = cell.borrow_mut();
+                                st.paused = SUPPRESS_FULLSCREEN.load(AtomicOrdering::Relaxed)
+                                    && foreground_is_fullscreen();
+                                st.last_tick = Some(Instant::now());
+                            });
+                        }
+                        _ => {}
+                    }
+                    0
+                }
+                WM_APP_RECONFIGURE => {
+                    let diff = wparam as u32;
+                    let now = Instant::now();
+                    let action = STATE.with(|cell| {
                         let mut st = cell.borrow_mut();
+                        // 清理已关闭或间隔变更的排队提醒。
+                        st.queue.retain(|r| {
+                            diff & r.kind.diff_flag() == 0 && r.kind.enabled()
+                        });
+                        if let Some(cur) = st.current {
+                            if diff & cur.kind.diff_flag() != 0 || !cur.kind.enabled() {
+                                st.current = None;
+                            }
+                        }
+                        if diff & DIFF_SEDENTARY != 0 {
+                            st.sedentary.reset();
+                        }
+                        if diff & DIFF_CONTINUOUS != 0 {
+                            st.continuous.reset();
+                        }
+                        if diff & DIFF_EYE != 0 {
+                            st.eye.reset();
+                        }
+                        if diff & DIFF_FULLSCREEN_SUPPRESS != 0 {
+                            st.paused = SESSION_LOCKED.load(AtomicOrdering::Acquire)
+                                || (SUPPRESS_FULLSCREEN.load(AtomicOrdering::Relaxed)
+                                    && foreground_is_fullscreen());
+                            if st.paused {
+                                st.queue.clear();
+                                st.current = None;
+                            }
+                        }
+                        st.last_tick = Some(now);
+                        let allow_show = !st.paused;
+                        advance_popup(&mut st, now, allow_show)
+                    });
+                    action.apply(hwnd);
+                    0
+                }
+                WM_APP_PREVIEW => {
+                    let now = Instant::now();
+                    let action = STATE.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        if st.paused {
+                            return PopupAction::default();
+                        }
+                        // 把当前真实提醒放回队列前端，示例结束后仍会显示，不丢失。
+                        if let Some(cur) = st.current.take() {
+                            if st.queue.len() >= MAX_QUEUE_LEN {
+                                st.queue.pop_back();
+                            }
+                            st.queue.push_front(Reminder {
+                                kind: cur.kind,
+                                minutes: cur.minutes,
+                                created_at: now,
+                            });
+                        }
                         st.seq = st.seq.wrapping_add(1);
                         st.current = Some(ActiveReminder {
                             kind: ReminderKind::Sedentary,
                             minutes: 40,
-                            remaining: REMINDER_AUTO_CLOSE_SECS,
+                            shown_at: now,
+                            is_preview: true,
                         });
+                        PopupAction {
+                            show: true,
+                            paint: false,
+                            hide: false,
+                        }
                     });
-                    position_window(hwnd);
-                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                    InvalidateRect(hwnd, ptr::null(), 1);
+                    action.apply(hwnd);
                     0
+                }
+                WM_SETCURSOR => {
+                    let in_close = if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                        let mut pt: POINT = std::mem::zeroed();
+                        if GetCursorPos(&mut pt) != 0 && ScreenToClient(hwnd, &mut pt) != 0 {
+                            pt.x >= CLOSE_HIT_X && pt.y <= CLOSE_HIT_Y
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if in_close {
+                        SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
+                        return 1;
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 WM_LBUTTONDOWN => {
                     let x = (lparam & 0xFFFF) as i32;
                     let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                    if x >= WIN_W - 46 && y <= 42 {
-                        STATE.with(|cell| {
+                    if x >= CLOSE_HIT_X && y <= CLOSE_HIT_Y {
+                        let action = STATE.with(|cell| {
                             let mut st = cell.borrow_mut();
-                            st.current = None;
+                            if let Some(cur) = st.current.take() {
+                                // 手动关闭真实提醒视为一次确认，重置该类型累计器。
+                                if !cur.is_preview {
+                                    reset_counter(&mut st, cur.kind);
+                                }
+                            }
+                            let allow_show = !st.paused;
+                            advance_popup(&mut st, Instant::now(), allow_show)
                         });
-                        pop_next(hwnd);
+                        action.apply(hwnd);
                     }
                     0
                 }
@@ -708,10 +1084,7 @@ mod platform {
     }
 
     fn service_loop(ready: mpsc::SyncSender<Result<(), String>>) {
-        HOOK_TID.store(
-            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
-            AtomicOrdering::Release,
-        );
+        HOOK_TID.store(unsafe { GetCurrentThreadId() }, AtomicOrdering::Release);
         unsafe {
             let hmod = GetModuleHandleW(ptr::null());
             let class_name = wide("WanxHealthReminderWindow");
@@ -750,6 +1123,18 @@ mod platform {
                 return;
             }
             WINDOW_HWND.store(hwnd as isize, AtomicOrdering::Release);
+            restore_state();
+
+            // 监听本会话的锁屏/解锁；启动时若已处于断开会话则先冻结。
+            let mut my_session = 0u32;
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session) == 0 {
+                my_session = 0;
+            }
+            let active_console = WTSGetActiveConsoleSessionId();
+            SESSION_LOCKED.store(my_session != active_console, AtomicOrdering::Release);
+            let session_notify_ok =
+                WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+
             let rgn = CreateRoundRectRgn(0, 0, WIN_W + 1, WIN_H + 1, POPUP_ROUND, POPUP_ROUND);
             if !rgn.is_null() {
                 SetWindowRgn(hwnd, rgn, 1);
@@ -761,8 +1146,13 @@ mod platform {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            if session_notify_ok {
+                WTSUnRegisterSessionNotification(hwnd);
+            }
+            STATE.with(|cell| save_state(&cell.borrow()));
             KillTimer(hwnd, TIMER_TICK);
             WINDOW_HWND.store(0, AtomicOrdering::Release);
+            SESSION_LOCKED.store(false, AtomicOrdering::Release);
             DestroyWindow(hwnd);
             UnregisterClassW(class_name.as_ptr(), hmod);
         }
@@ -774,12 +1164,17 @@ mod platform {
         let hwnd = WINDOW_HWND.load(AtomicOrdering::Acquire) as HWND;
         if !hwnd.is_null() {
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    hwnd,
-                    WM_APP_PREVIEW,
-                    0,
-                    0,
-                );
+                PostMessageW(hwnd, WM_APP_PREVIEW, 0, 0);
+            }
+        }
+    }
+
+    /// 通知服务线程应用配置变更（清理队列、重置累计器、重算暂停状态）。
+    fn post_reconfigure(diff: u32) {
+        let hwnd = WINDOW_HWND.load(AtomicOrdering::Acquire) as HWND;
+        if !hwnd.is_null() {
+            unsafe {
+                PostMessageW(hwnd, WM_APP_RECONFIGURE, diff as WPARAM, 0);
             }
         }
     }
@@ -790,7 +1185,7 @@ mod platform {
 
     impl HealthService {
         pub fn start(settings: HealthSettings) -> Result<Self, String> {
-            store_settings(&settings);
+            let _ = store_settings(&settings);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
             let thread = std::thread::Builder::new()
                 .name("wanx-health".into())
@@ -813,7 +1208,10 @@ mod platform {
         }
 
         pub fn update(&self, settings: HealthSettings) {
-            store_settings(&settings);
+            let diff = store_settings(&settings);
+            if diff != 0 {
+                post_reconfigure(diff);
+            }
         }
     }
 
