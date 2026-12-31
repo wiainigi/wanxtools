@@ -5,7 +5,9 @@ use crate::index::{
     BuiltinCommand, LauncherAction, LauncherItem, build_index, filter_items, history_items,
     icon_for_render, quick_matches_target, search_files, warm_icons_in_background,
 };
-use crate::settings::{HISTORY_MAX, LaunchHistoryEntry, LauncherSettings, QuickLaunchItem};
+use crate::settings::{
+    HISTORY_MAX, LaunchHistoryEntry, LauncherSettings, QuickDirItem, QuickLaunchItem,
+};
 use gpui::{
     Animation, AnimationExt, Bounds, ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity,
     Focusable, FontWeight, MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point,
@@ -83,6 +85,8 @@ pub enum LauncherCommand {
     ReorderQuick(Vec<String>),
     /// 搜索结果收藏到快速启动：由设置页持久化并同步。
     AddQuick(QuickLaunchItem),
+    /// 快捷目录新增（启动器「+」按钮选择目录）：由设置页持久化并同步。
+    AddQuickDir(QuickDirItem),
     /// 记录一次启动历史：由设置页持久化并同步。
     RecordHistory(LaunchHistoryEntry),
     /// 移除单条启动历史（目标路径）：由设置页持久化并同步。
@@ -186,6 +190,38 @@ fn quick_slot_at(pos: Point<Pixels>, bounds: Bounds<Pixels>, cols: usize, len: u
     (row * cols.max(1) + col).min(len - 1)
 }
 
+/// 宫格方向键导航：上下按列移动、左右线性移动，边界处循环。
+fn grid_step(cur: usize, len: usize, cols: usize, step: QuickStep) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let cur = cur.min(len - 1);
+    match step {
+        QuickStep::Up => {
+            if cur >= cols {
+                cur - cols
+            } else {
+                let last_row_start = ((len - 1) / cols) * cols;
+                let cand = last_row_start + cur % cols;
+                if cand < len { cand } else { len - 1 }
+            }
+        }
+        QuickStep::Down => {
+            let down = cur + cols;
+            if down < len { down } else { cur % cols }
+        }
+        QuickStep::Left => {
+            if cur == 0 {
+                len - 1
+            } else {
+                cur - 1
+            }
+        }
+        QuickStep::Right => (cur + 1) % len,
+    }
+}
+
 pub struct LauncherView {
     input: Entity<TextInput>,
     input_subscription: Option<Subscription>,
@@ -215,6 +251,11 @@ pub struct LauncherView {
     /// 当前宫格每行列数（渲染时按窗口宽度更新）。
     quick_cols: usize,
     quick_scroll: ScrollHandle,
+    /// 「快捷目录」宫格中由方向键选中的项（下标等于目录数量时表示末尾的「+」按钮）。
+    dir_active: usize,
+    dir_scroll: ScrollHandle,
+    /// 目录选择对话框是否已打开，避免重复触发。
+    dir_picking: bool,
     search_scroll: ScrollHandle,
     /// 即时计算结果 / 命令执行动态条目在 `items` 中的下标。
     dynamic_indices: Vec<usize>,
@@ -307,6 +348,9 @@ impl LauncherView {
                 quick_active: 0,
                 quick_cols: 1,
                 quick_scroll: ScrollHandle::new(),
+                dir_active: 0,
+                dir_scroll: ScrollHandle::new(),
+                dir_picking: false,
                 search_scroll: ScrollHandle::new(),
                 dynamic_indices: Vec::new(),
             };
@@ -386,7 +430,7 @@ impl LauncherView {
                 .iter()
                 .filter_map(|item| match &item.action {
                     LauncherAction::Open(target)
-                        if matches!(item.tab.as_str(), "quick" | "apps") =>
+                        if matches!(item.tab.as_str(), "quick" | "dirs" | "apps") =>
                     {
                         Some(target.as_str())
                     }
@@ -446,6 +490,11 @@ impl LauncherView {
             self.quick_active = 0;
         } else if self.quick_active >= quick_len {
             self.quick_active = quick_len - 1;
+        }
+        // 快捷键目录宫格末位固定为「+」按钮，合法选中范围为 0..=目录数量。
+        let dir_slots = self.settings.quick_dirs.len() + 1;
+        if self.dir_active >= dir_slots {
+            self.dir_active = dir_slots - 1;
         }
         self.recompute_matches(query);
     }
@@ -574,9 +623,9 @@ impl LauncherView {
             return;
         }
         self.notice = None;
-        if self.active_tab == "quick" {
-            // 快速启动页：仅 Ctrl+1-9 启动对应项（由快捷键动作处理），
-            // 普通数字输入不再触发启动，避免中文输入法选字时误启动应用。
+        if matches!(self.active_tab.as_str(), "quick" | "dirs") {
+            // 快速启动 / 快捷目录页：输入非空内容即跳转到搜索页统一检索；
+            // 普通数字输入不触发启动，避免中文输入法选字时误启动应用。
             let trimmed = q.trim();
             if !trimmed.is_empty() {
                 self.active_tab = "search".into();
@@ -608,7 +657,9 @@ impl LauncherView {
         self.notice = None;
         self.active = 0;
         self.quick_active = 0;
+        self.dir_active = 0;
         self.quick_scroll.set_offset(point(px(0.), px(0.)));
+        self.dir_scroll.set_offset(point(px(0.), px(0.)));
         self.search_scroll.set_offset(point(px(0.), px(0.)));
         self.suppress_input = true;
         self.input.update(cx, |input, cx| input.clear(window, cx));
@@ -624,6 +675,10 @@ impl LauncherView {
     fn on_move_up(&mut self, _: &MoveUp, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == "quick" {
             self.move_quick_selection(QuickStep::Up, cx);
+            return;
+        }
+        if self.active_tab == "dirs" {
+            self.move_dir_selection(QuickStep::Up, cx);
             return;
         }
         if !self.matches.is_empty() {
@@ -642,6 +697,10 @@ impl LauncherView {
             self.move_quick_selection(QuickStep::Down, cx);
             return;
         }
+        if self.active_tab == "dirs" {
+            self.move_dir_selection(QuickStep::Down, cx);
+            return;
+        }
         if !self.matches.is_empty() {
             self.active = (self.active + 1) % self.matches.len();
             self.search_scroll.scroll_to_item(self.active);
@@ -652,19 +711,31 @@ impl LauncherView {
     fn on_move_left(&mut self, _: &MoveLeft, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == "quick" {
             self.move_quick_selection(QuickStep::Left, cx);
+        } else if self.active_tab == "dirs" {
+            self.move_dir_selection(QuickStep::Left, cx);
         }
     }
 
     fn on_move_right(&mut self, _: &MoveRight, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == "quick" {
             self.move_quick_selection(QuickStep::Right, cx);
+        } else if self.active_tab == "dirs" {
+            self.move_dir_selection(QuickStep::Right, cx);
         }
     }
 
-    fn on_confirm(&mut self, _: &Confirm, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == "quick" {
             if self.quick_active < self.settings.quick_items.len() {
                 self.launch_quick(self.quick_active, cx);
+            }
+            return;
+        }
+        if self.active_tab == "dirs" {
+            if self.dir_active < self.settings.quick_dirs.len() {
+                self.launch_quick_dir(self.dir_active, cx);
+            } else {
+                self.on_add_dir_click(window, cx);
             }
             return;
         }
@@ -674,13 +745,21 @@ impl LauncherView {
         self.execute(ix, cx);
     }
 
-    /// Ctrl+1-9 快捷键：仅在「快速启动」页启动对应序号的固定项。
-    fn launch_quick_by_action(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.active_tab != "quick" {
-            return;
-        }
+    /// Ctrl+1-9 快捷键：按当前选项卡可见列表的序号启动对应条目
+    /// （快速启动项 / 快捷目录 / 搜索结果 / 历史记录），序号超出范围时忽略。
+    fn launch_by_action(&mut self, ix: usize, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        self.launch_quick(ix, cx);
+        match self.active_tab.as_str() {
+            "quick" => self.launch_quick(ix, cx),
+            "dirs" => self.launch_quick_dir(ix, cx),
+            "history" | "search" | "all" => {
+                let Some(&item_ix) = self.matches.get(ix) else {
+                    return;
+                };
+                self.execute(item_ix, cx);
+            }
+            _ => {}
+        }
     }
 
     /// 快速启动宫格方向键导航：上下按列移动、左右线性移动，边界处循环。
@@ -690,33 +769,22 @@ impl LauncherView {
             return;
         }
         let cols = self.quick_cols.max(1);
-        let cur = self.quick_active.min(len - 1);
-        let next = match step {
-            QuickStep::Up => {
-                if cur >= cols {
-                    cur - cols
-                } else {
-                    let last_row_start = ((len - 1) / cols) * cols;
-                    let cand = last_row_start + cur % cols;
-                    if cand < len { cand } else { len - 1 }
-                }
-            }
-            QuickStep::Down => {
-                let down = cur + cols;
-                if down < len { down } else { cur % cols }
-            }
-            QuickStep::Left => {
-                if cur == 0 {
-                    len - 1
-                } else {
-                    cur - 1
-                }
-            }
-            QuickStep::Right => (cur + 1) % len,
-        };
+        let next = grid_step(self.quick_active.min(len - 1), len, cols, step);
         if next != self.quick_active {
             self.quick_active = next;
             self.quick_scroll.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    /// 快捷目录宫格方向键导航：末尾包含「+」按钮（下标为目录数量）。
+    fn move_dir_selection(&mut self, step: QuickStep, cx: &mut Context<Self>) {
+        let len = self.settings.quick_dirs.len() + 1;
+        let cols = self.quick_cols.max(1);
+        let next = grid_step(self.dir_active.min(len - 1), len, cols, step);
+        if next != self.dir_active {
+            self.dir_active = next;
+            self.dir_scroll.scroll_to_item(next);
             cx.notify();
         }
     }
@@ -904,6 +972,88 @@ impl LauncherView {
             return;
         };
         self.spawn_launch(q.name, q.target, cx);
+    }
+
+    /// 打开快捷目录宫中第 `ix` 个目录。
+    fn launch_quick_dir(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(d) = self.settings.quick_dirs.get(ix).cloned() else {
+            return;
+        };
+        self.spawn_launch(d.name, d.path, cx);
+    }
+
+    /// 点击「+」按钮：在后台打开系统文件夹选择对话框，选中后加入快捷目录。
+    fn on_add_dir_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dir_picking {
+            return;
+        }
+        self.dir_picking = true;
+        let hwnd = wanx_ui::win32::window_hwnd(window)
+            .map(|h| h as isize)
+            .unwrap_or(0);
+        // 启动器窗口以置顶方式显示，系统文件夹选择框会被其遮挡：
+        // 打开对话框前临时取消置顶并屏蔽「点击外部」隐藏，选择结束后恢复。
+        if hwnd != 0 {
+            wanx_ui::win32::set_topmost(hwnd as *mut core::ffi::c_void, false);
+        }
+        wanx_hotkey::set_click_outside_hold(true);
+        cx.spawn(async move |this, cx| {
+            // 无论正常返回还是实体销毁等异常路径，都恢复置顶并解除点击外部屏蔽。
+            struct PickGuard(isize);
+            impl Drop for PickGuard {
+                fn drop(&mut self) {
+                    wanx_hotkey::set_click_outside_hold(false);
+                    if self.0 != 0 {
+                        wanx_ui::win32::set_topmost(self.0 as *mut core::ffi::c_void, true);
+                    }
+                }
+            }
+            let _guard = PickGuard(hwnd);
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    wanx_ui::win32::pick_folder_with_title(
+                        hwnd as *mut core::ffi::c_void,
+                        "选择要添加到快捷目录的文件夹",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.dir_picking = false;
+                if let Some(path) = picked {
+                    this.add_quick_dir_local(path, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 本地先加入快捷目录（立即显示），并交由设置页持久化与同步；索引同步更新以支持搜索。
+    fn add_quick_dir_local(&mut self, path: String, cx: &mut Context<Self>) {
+        let path = path.trim().trim_matches('"').to_string();
+        if path.is_empty()
+            || self
+                .settings
+                .quick_dirs
+                .iter()
+                .any(|d| d.path.eq_ignore_ascii_case(&path))
+        {
+            return;
+        }
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| path.clone());
+        let item = QuickDirItem { name, path };
+        self.settings.quick_dirs.push(item.clone());
+        let _ = self.tx.send(LauncherCommand::AddQuickDir(item));
+        let q = self.input.read(cx).text();
+        self.refresh(&q);
+        cx.notify();
     }
 
     /// 右键打开快速启动项的安装目录。
@@ -1228,11 +1378,7 @@ impl LauncherView {
                         .absolute()
                         .top(px(3.))
                         .left(px(5.))
-                        .line_height(px(11.))
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.accent_soft()))
-                        .child(SharedString::from((ix + 1).to_string())),
+                        .child(shortcut_number(ix + 1, p)),
                 );
             }
             if is_dragged {
@@ -1261,6 +1407,164 @@ impl LauncherView {
         }
         grid
     }
+
+    /// 「快捷目录」宫格：与快速启动一致的单格布局，末尾固定为「+」图标按钮。
+    fn render_dir_grid(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let p = self.palette;
+        let mut grid = div()
+            .id("dir-grid")
+            .flex()
+            .flex_wrap()
+            .content_start()
+            .gap(px(QUICK_GAP))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.dir_scroll);
+        for (ix, d) in self.settings.quick_dirs.iter().enumerate() {
+            let icon = icon_for_render(&d.path);
+            let name: SharedString = d.name.clone().into();
+            let is_selected = ix == self.dir_active;
+            let mut tile = div()
+                .id(SharedString::from(format!("dir-tile-{ix}")))
+                .relative()
+                .w(px(QUICK_TILE_WIDTH))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .p(px(7.))
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(if is_selected {
+                    rgb(p.accent)
+                } else {
+                    rgba(0x00000000)
+                })
+                .cursor_pointer()
+                .hover(move |s| s.border_color(rgb(p.accent)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    this.launch_quick_dir(ix, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(QUICK_ICON_SIZE))
+                        .h(px(QUICK_ICON_SIZE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_tile(icon, &d.name, &p)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(4.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(p.text_dim))
+                                .child(name),
+                        ),
+                );
+            if ix < QUICK_HOTKEY_COUNT {
+                // 快捷键指示器：与快速启动项一致，卡片左上角显示序号（对应 Ctrl+N）。
+                tile = tile.child(
+                    div()
+                        .absolute()
+                        .top(px(3.))
+                        .left(px(5.))
+                        .child(shortcut_number(ix + 1, p)),
+                );
+            }
+            grid = grid.child(tile);
+        }
+        // 末尾「+」图标按钮：点击选择目录加入快捷目录。
+        let plus_selected = self.dir_active >= self.settings.quick_dirs.len();
+        let bar = |w: f32, h: f32| {
+            div()
+                .absolute()
+                .left(px((24.0 - w) * 0.5))
+                .top(px((24.0 - h) * 0.5))
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(1.5))
+                .bg(rgb(p.muted))
+        };
+        let plus_glyph = div()
+            .relative()
+            .w(px(24.))
+            .h(px(24.))
+            .child(bar(24., 2.4))
+            .child(bar(2.4, 24.));
+        let plus_tile = div()
+            .id("dir-tile-add")
+            .relative()
+            .w(px(QUICK_TILE_WIDTH))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .p(px(7.))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(if plus_selected {
+                rgb(p.accent)
+            } else {
+                rgba(0x00000000)
+            })
+            .cursor_pointer()
+            .hover(move |s| s.border_color(rgb(p.accent)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.on_add_dir_click(window, cx);
+            }))
+            .child(
+                div()
+                    .w(px(QUICK_ICON_SIZE))
+                    .h(px(QUICK_ICON_SIZE))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .h(px(48.))
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border_hi))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(plus_glyph),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(32.))
+                    .px(px(4.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(p.text_dim))
+                            .child("添加目录"),
+                    ),
+            );
+        grid.child(plus_tile)
+    }
 }
 
 impl Render for LauncherView {
@@ -1280,40 +1584,41 @@ impl Render for LauncherView {
             .on_action(cx.listener(Self::on_dismiss))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab));
-        // 仅「快速启动」选项卡接管左右方向键与 Ctrl+1-9；搜索页不注册处理器，
-        // 动作未被处理时会自然回落到输入框的默认行为。
-        if tab_id == "quick" {
-            root =
-                root.on_action(cx.listener(Self::on_move_left))
-                    .on_action(cx.listener(Self::on_move_right))
-                    .on_action(cx.listener(|this, _: &QuickLaunch1, _w, cx| {
-                        this.launch_quick_by_action(0, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch2, _w, cx| {
-                        this.launch_quick_by_action(1, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch3, _w, cx| {
-                        this.launch_quick_by_action(2, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch4, _w, cx| {
-                        this.launch_quick_by_action(3, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch5, _w, cx| {
-                        this.launch_quick_by_action(4, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch6, _w, cx| {
-                        this.launch_quick_by_action(5, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch7, _w, cx| {
-                        this.launch_quick_by_action(6, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch8, _w, cx| {
-                        this.launch_quick_by_action(7, cx)
-                    }))
-                    .on_action(cx.listener(|this, _: &QuickLaunch9, _w, cx| {
-                        this.launch_quick_by_action(8, cx)
-                    }));
+        // 「快速启动」「快捷目录」选项卡接管左右方向键；搜索页不注册左右键处理器，
+        // 动作未被处理时会自然回落到输入框的默认行为。Ctrl+1-9 在所有选项卡生效。
+        if tab_id == "quick" || tab_id == "dirs" {
+            root = root
+                .on_action(cx.listener(Self::on_move_left))
+                .on_action(cx.listener(Self::on_move_right));
         }
+        root = root
+            .on_action(cx.listener(|this, _: &QuickLaunch1, _w, cx| {
+                this.launch_by_action(0, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch2, _w, cx| {
+                this.launch_by_action(1, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch3, _w, cx| {
+                this.launch_by_action(2, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch4, _w, cx| {
+                this.launch_by_action(3, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch5, _w, cx| {
+                this.launch_by_action(4, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch6, _w, cx| {
+                this.launch_by_action(5, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch7, _w, cx| {
+                this.launch_by_action(6, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch8, _w, cx| {
+                this.launch_by_action(7, cx)
+            }))
+            .on_action(cx.listener(|this, _: &QuickLaunch9, _w, cx| {
+                this.launch_by_action(8, cx)
+            }));
         let mut root = root
             .on_mouse_up(
                 MouseButton::Left,
@@ -1417,6 +1722,8 @@ impl Render for LauncherView {
 
         if tab_id == "quick" {
             root = root.child(self.render_quick_grid(cx));
+        } else if tab_id == "dirs" {
+            root = root.child(self.render_dir_grid(cx));
         } else {
             // 搜索结果列表（应用 / 文件 / 命令）：限定在剩余高度内并可上下滚动，避免遮挡底部提示。
             let mut list = div()
@@ -1548,6 +1855,17 @@ impl Render for LauncherView {
                                 .items_center()
                                 .gap(px(10.))
                                 .min_w(px(0.))
+                                // 快捷键序号列：前 9 行显示数字（对应 Ctrl+N），其余行保留同宽占位以保持对齐。
+                                .child(
+                                    div()
+                                        .w(px(12.))
+                                        .flex_none()
+                                        .flex()
+                                        .justify_end()
+                                        .when(pos < QUICK_HOTKEY_COUNT, |d| {
+                                            d.child(shortcut_number(pos + 1, p))
+                                        }),
+                                )
                                 .child(badge)
                                 .child(
                                     div()
@@ -1618,14 +1936,19 @@ impl Render for LauncherView {
                     "Ctrl+1-9 启动  ·  方向键选择  ·  Enter 打开  ·  右键打开安装目录  ·  Tab 切换  ·  拖动排序",
                     format!("{} 个快速启动项", self.settings.quick_items.len()),
                 )
+            } else if tab_id == "dirs" {
+                (
+                    "Ctrl+1-9 启动  ·  方向键选择  ·  Enter 打开  ·  点击 + 添加目录  ·  Tab 切换",
+                    format!("{} 个快捷目录", self.settings.quick_dirs.len()),
+                )
             } else if tab_id == "history" {
                 (
-                    "↑↓ 选择  ·  Enter 打开  ·  右键打开位置  ·  Tab 切换",
+                    "Ctrl+1-9 启动  ·  ↑↓ 选择  ·  Enter 打开  ·  右键打开位置  ·  Tab 切换",
                     format!("{} 条记录", self.matches.len()),
                 )
             } else {
                 (
-                    "↑↓ 选择  ·  Enter 打开  ·  ★ 收藏  ·  右键打开位置  ·  Tab 切换",
+                    "Ctrl+1-9 启动  ·  ↑↓ 选择  ·  Enter 打开  ·  ★ 收藏  ·  右键打开位置  ·  Tab 切换",
                     format!("{} 项结果", self.matches.len()),
                 )
             };
@@ -1643,6 +1966,16 @@ impl Render for LauncherView {
         };
         root.child(footer)
     }
+}
+
+/// Ctrl+N 序号指示器：与快速启动项角标同款式的纯数字文本（无背景、强调色浅色版本）。
+fn shortcut_number(n: usize, p: Palette) -> Div {
+    div()
+        .line_height(px(11.))
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(p.accent_soft()))
+        .child(SharedString::from(n.to_string()))
 }
 
 /// 五角星图标：`filled` 为填充态（已收藏），否则为镂空描边；颜色使用主题强调色。

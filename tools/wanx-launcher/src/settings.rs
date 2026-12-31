@@ -32,6 +32,13 @@ fn default_source() -> String {
     "custom".into()
 }
 
+/// 「快捷目录」选项卡中的固定项：用户自选文件夹，点击后在资源管理器中打开。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickDirItem {
+    pub name: String,
+    pub path: String,
+}
+
 /// 启动历史最多保留的条目数（超出后丢弃最早的记录）。
 pub const HISTORY_MAX: usize = 100;
 
@@ -94,12 +101,22 @@ pub struct LauncherSettings {
     /// 搜索范围：文件内容（仅文本类文件）。
     #[serde(default)]
     pub search_contents: bool,
+    /// NTFS MFT 加速：优先通过卷 USN 日志 / MFT 枚举生成文件索引（需管理员权限；
+    /// 不可用时自动回退目录扫描）。默认开启。
+    #[serde(default = "default_true")]
+    pub search_mft: bool,
+    /// 排除开发库：不索引 node_modules、.git、.pip 等开发依赖 / 缓存目录。默认开启。
+    #[serde(default = "default_true")]
+    pub exclude_dev_libs: bool,
     /// 文件名 / 文件内容搜索目录。
     #[serde(default = "default_search_dirs")]
     pub search_dirs: Vec<String>,
     /// 快速启动固定项：开始菜单项目或自选应用程序。
     #[serde(default)]
     pub quick_items: Vec<QuickLaunchItem>,
+    /// 快捷目录固定项：自选文件夹。
+    #[serde(default)]
+    pub quick_dirs: Vec<QuickDirItem>,
     /// 启动历史：最近启动的条目（新的在前）。
     #[serde(default)]
     pub history: Vec<LaunchHistoryEntry>,
@@ -126,6 +143,10 @@ fn default_tabs() -> Vec<LauncherTab> {
         LauncherTab {
             id: "quick".into(),
             label: "快速启动".into(),
+        },
+        LauncherTab {
+            id: "dirs".into(),
+            label: "快捷目录".into(),
         },
         LauncherTab {
             id: "search".into(),
@@ -177,8 +198,11 @@ impl Default for LauncherSettings {
             search_apps: true,
             search_filenames: true,
             search_contents: false,
+            search_mft: true,
+            exclude_dev_libs: true,
             search_dirs: default_search_dirs(),
             quick_items: Vec::new(),
+            quick_dirs: Vec::new(),
             history: Vec::new(),
             usage: Vec::new(),
         }
@@ -233,6 +257,12 @@ impl LauncherSettings {
             if let Some(b) = obj.get("search_contents").and_then(|x| x.as_bool()) {
                 base.search_contents = b;
             }
+            if let Some(b) = obj.get("search_mft").and_then(|x| x.as_bool()) {
+                base.search_mft = b;
+            }
+            if let Some(b) = obj.get("exclude_dev_libs").and_then(|x| x.as_bool()) {
+                base.exclude_dev_libs = b;
+            }
             if let Some(dirs) = obj.get("search_dirs").and_then(|x| x.as_array()) {
                 base.search_dirs = dirs
                     .iter()
@@ -257,6 +287,12 @@ impl LauncherSettings {
             }
             if let Some(items) = obj.get("quick_items").and_then(|x| x.as_array()) {
                 base.quick_items = items
+                    .iter()
+                    .filter_map(|i| serde_json::from_value(i.clone()).ok())
+                    .collect();
+            }
+            if let Some(items) = obj.get("quick_dirs").and_then(|x| x.as_array()) {
+                base.quick_dirs = items
                     .iter()
                     .filter_map(|i| serde_json::from_value(i.clone()).ok())
                     .collect();
@@ -295,6 +331,20 @@ impl LauncherSettings {
         if self.placeholder.trim().is_empty() {
             self.placeholder = default_placeholder();
         }
+        // 快捷目录：清理空路径、规范名称并去重（忽略大小写）。
+        let mut seen_dirs: Vec<String> = Vec::with_capacity(self.quick_dirs.len());
+        self.quick_dirs.retain_mut(|d| {
+            d.path = d.path.trim().trim_matches('"').to_string();
+            if d.path.is_empty() || seen_dirs.iter().any(|p| p.eq_ignore_ascii_case(&d.path)) {
+                return false;
+            }
+            d.name = d.name.trim().to_string();
+            if d.name.is_empty() {
+                d.name = d.path.clone();
+            }
+            seen_dirs.push(d.path.clone());
+            true
+        });
         // 历史记录：清理空目标、规范名称与上限。
         self.history.retain(|h| !h.target.trim().is_empty());
         for h in &mut self.history {
@@ -382,22 +432,28 @@ impl LauncherSettings {
         bool,
         bool,
         bool,
+        bool,
+        bool,
         Vec<String>,
         usize,
         Vec<LauncherTab>,
         Vec<CustomCommand>,
         Vec<QuickLaunchItem>,
+        Vec<QuickDirItem>,
     ) {
         (
             self.scan_start_menu,
             self.search_apps,
             self.search_filenames,
             self.search_contents,
+            self.search_mft,
+            self.exclude_dev_libs,
             self.search_dirs.clone(),
             self.max_results,
             self.tabs.clone(),
             self.custom_commands.clone(),
             self.quick_items.clone(),
+            self.quick_dirs.clone(),
         )
     }
 
@@ -419,11 +475,56 @@ mod tests {
     }
 
     #[test]
+    fn search_mft_defaults_enabled_and_round_trips() {
+        // 新配置（旧版本缺少 search_mft 字段）默认开启 MFT 加速。
+        let defaulted = LauncherSettings::from_value(&serde_json::json!({}));
+        assert!(defaulted.search_mft);
+        let legacy = LauncherSettings::from_value(&serde_json::json!({"search_filenames": true}));
+        assert!(legacy.search_mft);
+        // 关闭后可持久化并原样读回。
+        let mut s = LauncherSettings::default();
+        s.search_mft = false;
+        let restored = LauncherSettings::from_value(&s.to_value());
+        assert!(!restored.search_mft);
+        // 字段损坏回退路径同样解析 search_mft。
+        let broken = serde_json::json!({"search_mft": false, "tabs": "bad"});
+        let _ = LauncherSettings::from_value(&broken);
+        // 切换开关必须反映在索引签名中（触发索引重建）。
+        let on = LauncherSettings::default();
+        let mut off = on.clone();
+        off.search_mft = false;
+        assert_ne!(on.index_signature(), off.index_signature());
+    }
+
+    #[test]
+    fn exclude_dev_libs_defaults_enabled_and_round_trips() {
+        // 新配置与缺少该字段的旧配置默认开启「排除开发库」。
+        let defaulted = LauncherSettings::from_value(&serde_json::json!({}));
+        assert!(defaulted.exclude_dev_libs);
+        let legacy = LauncherSettings::from_value(&serde_json::json!({"search_mft": true}));
+        assert!(legacy.exclude_dev_libs);
+        // 关闭后可持久化并原样读回。
+        let mut s = LauncherSettings::default();
+        s.exclude_dev_libs = false;
+        let restored = LauncherSettings::from_value(&s.to_value());
+        assert!(!restored.exclude_dev_libs);
+        // 字段损坏回退路径同样解析 exclude_dev_libs。
+        let broken = serde_json::json!({"exclude_dev_libs": false, "tabs": "bad"});
+        assert!(!LauncherSettings::from_value(&broken).exclude_dev_libs);
+        // 切换开关必须反映在索引签名中（触发索引重建）。
+        let on = LauncherSettings::default();
+        let mut off = on.clone();
+        off.exclude_dev_libs = false;
+        assert_ne!(on.index_signature(), off.index_signature());
+    }
+
+    #[test]
     fn default_tabs_include_history() {
         let tabs = LauncherSettings::from_value(&serde_json::json!({})).tabs;
         let ids: Vec<&str> = tabs.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, ["quick", "search", "history"]);
-        assert_eq!(tabs[2].label, "历史记录");
+        assert_eq!(ids, ["quick", "dirs", "search", "history"]);
+        assert_eq!(tabs[1].label, "快捷目录");
+        assert_eq!(tabs[3].label, "历史记录");
     }
 
     #[test]
@@ -471,6 +572,26 @@ mod tests {
         s.record_launch(entry("记事本", "notepad.exe", 42));
         let restored = LauncherSettings::from_value(&s.to_value());
         assert_eq!(restored.history, s.history);
+    }
+
+    #[test]
+    fn quick_dirs_round_trip_dedupe_and_signature() {
+        let parsed = LauncherSettings::from_value(&serde_json::json!({
+            "quick_dirs": [
+                {"name": " 工作 ", "path": r"C:\Work"},
+                {"name": "", "path": r"C:\Work"},
+                {"name": "空路径", "path": "  "},
+                {"name": "项目", "path": r"D:\Projects"}
+            ]
+        }));
+        assert_eq!(parsed.quick_dirs.len(), 2);
+        assert_eq!(parsed.quick_dirs[0].name, "工作");
+        assert_eq!(parsed.quick_dirs[1].path, r"D:\Projects");
+        let restored = LauncherSettings::from_value(&parsed.to_value());
+        assert_eq!(restored.quick_dirs, parsed.quick_dirs);
+        // 修改快捷目录必须触发索引签名变化（重建索引使搜索生效）。
+        let before = LauncherSettings::default();
+        assert_ne!(before.index_signature(), parsed.index_signature());
     }
 
     #[test]

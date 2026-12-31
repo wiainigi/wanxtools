@@ -565,6 +565,17 @@ pub fn add_quick_item(windows: &HostWindows, cx: &mut App, item: QuickLaunchItem
     }
 }
 
+/// 启动器快捷目录「+」选择目录后：由设置页更新配置、持久化并同步回启动器。
+pub fn add_quick_dir(windows: &HostWindows, cx: &mut App, item: wanx_launcher::QuickDirItem) {
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                view.add_quick_dir_from_launcher(item, cx);
+            });
+        }
+    }
+}
+
 /// 启动器宫格拖动排序后，把新的顺序同步回设置界面并持久化。
 pub fn reorder_quick_items(windows: &HostWindows, cx: &mut App, order: Vec<String>) {
     if let Ok(guard) = windows.settings_view.lock() {

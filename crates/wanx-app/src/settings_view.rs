@@ -28,8 +28,8 @@ use wanx_core::{
 use wanx_hotkey::RouteTable;
 use wanx_launcher::index::refresh_start_menu_cache;
 use wanx_launcher::{
-    CustomCommand, LaunchHistoryEntry, LauncherCommand, LauncherSettings, QuickLaunchItem,
-    StartMenuApp,
+    CustomCommand, LaunchHistoryEntry, LauncherCommand, LauncherSettings, QuickDirItem,
+    QuickLaunchItem, StartMenuApp,
 };
 use wanx_shot::ShotSettings;
 use wanx_stats::{
@@ -101,6 +101,14 @@ fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
             QuickToggle {
                 field: "search_contents",
                 label: "文件内容",
+            },
+            QuickToggle {
+                field: "search_mft",
+                label: "NTFS MFT 加速",
+            },
+            QuickToggle {
+                field: "exclude_dev_libs",
+                label: "排除开发库",
             },
         ],
         wanx_mouse::TOOL_ID => &[
@@ -582,6 +590,7 @@ pub struct SettingsView {
     cmd_target: Entity<TextInput>,
     search_dir_input: Entity<TextInput>,
     quick_target_input: Entity<TextInput>,
+    quick_dir_input: Entity<TextInput>,
     start_menu_filter: Entity<TextInput>,
     /// 统计工具：鼠标历史折线图的显示范围、键盘按键排序方向与应用统计报告周期。
     stats_range: ChartRange,
@@ -699,6 +708,7 @@ impl SettingsView {
             let cmd_target = cx.new(|cx| TextInput::new(cx, "目标路径 / URL / shell:Downloads"));
             let search_dir_input = cx.new(|cx| TextInput::new(cx, "输入搜索目录路径"));
             let quick_target_input = cx.new(|cx| TextInput::new(cx, "应用程序路径 / .lnk / .exe"));
+            let quick_dir_input = cx.new(|cx| TextInput::new(cx, "文件夹路径"));
             let start_menu_filter = cx.new(|cx| TextInput::new(cx, "筛选开始菜单应用…"));
             let keymap_capture = None;
             let clipboard_phrase_input = cx.new(|cx| TextInput::new(cx, "输入要添加的自定义短语"));
@@ -770,6 +780,7 @@ impl SettingsView {
                 cmd_target,
                 search_dir_input,
                 quick_target_input,
+                quick_dir_input,
                 start_menu_filter,
                 stats_range: ChartRange::Last7Days,
                 stats_sort_asc: false,
@@ -1456,6 +1467,10 @@ impl SettingsView {
 
     fn toggle_general(&mut self, field: &'static str, cx: &mut Context<Self>) {
         match field {
+            "run_as_admin" => {
+                self.toggle_run_as_admin(cx);
+                return;
+            }
             "start_minimized" => {
                 let next = !self.config.general.start_minimized;
                 self.config.general.start_minimized = next;
@@ -1467,8 +1482,9 @@ impl SettingsView {
             }
             "auto_start" => {
                 let next = !self.config.general.auto_start;
-                // 先写 / 删注册表，成功后再持久化配置，失败时保留原状态并提示。
-                match wanx_core::autostart::set_enabled(next) {
+                // 先写 / 删自启项，成功后再持久化配置，失败时保留原状态并提示。
+                // 已开启「以管理员身份启动」时使用最高权限计划任务，否则使用普通 Run 项。
+                match wanx_core::autostart::set_enabled(next, self.config.general.run_as_admin) {
                     Ok(()) => {
                         self.config.general.auto_start = next;
                         self.error = None;
@@ -1491,6 +1507,72 @@ impl SettingsView {
             _ => {}
         }
         self.persist(cx);
+    }
+
+    /// 切换「以管理员身份启动」：
+    /// - 开启：同时启用开机自启（保证后续均以管理员身份自启动）。当前进程非管理员时先落盘配置，
+    ///   再以管理员身份重启自身，由新实例启动流程写入最高权限计划任务；已是管理员则立即写入。
+    /// - 关闭：移除管理员自启计划任务，若仍开启开机自启则回退为普通 Run 项；当前会话权限保持到重启。
+    fn toggle_run_as_admin(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.general.run_as_admin;
+        let elevated = wanx_core::autostart::is_elevated();
+        if next {
+            let prev_auto = self.config.general.auto_start;
+            self.config.general.run_as_admin = true;
+            // 开启即同时启用开机自启，保证以后均以管理员身份自启动。
+            self.config.general.auto_start = true;
+            if !elevated {
+                // 非管理员进程无法创建最高权限计划任务：落盘后提权重启，
+                // 新实例启动流程会按新配置写入计划任务并清理普通 Run 项。
+                self.error = None;
+                self.persist(cx);
+                self.saver.flush();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    // 先释放单实例锁，新管理员实例才能通过单例检查接管。
+                    wanx_ui::win32::release_single_instance_lock();
+                    let exe = std::env::current_exe()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    match wanx_ui::win32::launch_elevated(&exe) {
+                        Ok(()) => {
+                            // 交由主循环统一清理托盘 / 钩子后退出当前实例。
+                            let _ = tx.send(HostEvent::TrayQuit);
+                        }
+                        Err(e) => {
+                            // 提权被取消或失败：重新持有单例锁，保留当前进程。
+                            wanx_ui::win32::acquire_single_instance_lock();
+                            eprintln!("[WanxTools] 以管理员身份启动失败：{e}");
+                        }
+                    }
+                });
+                return;
+            }
+            // 已是管理员：立即切换为最高权限计划任务自启；失败则恢复两项开关。
+            if let Err(e) = wanx_core::autostart::set_enabled(true, true) {
+                self.config.general.run_as_admin = false;
+                self.config.general.auto_start = prev_auto;
+                self.error = Some(format!("以管理员身份自启设置失败：{e}"));
+                cx.notify();
+                return;
+            }
+            self.error = None;
+            self.persist(cx);
+            return;
+        }
+        // 关闭：取消管理员自启；若开机自启仍开启，回退为普通 Run 项。
+        // 当前会话权限保持到重启后恢复普通权限。
+        match wanx_core::autostart::set_enabled(self.config.general.auto_start, false) {
+            Ok(()) => {
+                self.config.general.run_as_admin = false;
+                self.error = None;
+                self.persist(cx);
+            }
+            Err(e) => {
+                self.error = Some(format!("以管理员身份自启设置失败：{e}"));
+                cx.notify();
+            }
+        }
     }
 
     fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -2008,6 +2090,18 @@ impl SettingsView {
 
     /// 工具卡片上的快捷内部功能开关：按工具分发到对应的布尔配置切换。
     fn toggle_tool_quick(&mut self, id: &str, field: &'static str, cx: &mut Context<Self>) {
+        // MFT 加速依赖管理员权限：未提权时快捷开关同样不可用。
+        if id == wanx_launcher::TOOL_ID
+            && field == "search_mft"
+            && !wanx_core::autostart::is_elevated()
+        {
+            self.error = Some(
+                "NTFS MFT 加速需以管理员身份启动后可用（系统设置 → 运行行为 → 以管理员身份启动）"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         match id {
             wanx_launcher::TOOL_ID => self.toggle_launcher_bool(field, cx),
             wanx_mouse::TOOL_ID => self.toggle_mouse_bool(field, cx),
@@ -2036,6 +2130,8 @@ impl SettingsView {
                     "search_apps" => ls.search_apps,
                     "search_filenames" => ls.search_filenames,
                     "search_contents" => ls.search_contents,
+                    "search_mft" => ls.search_mft,
+                    "exclude_dev_libs" => ls.exclude_dev_libs,
                     _ => false,
                 }
             }
@@ -2124,6 +2220,15 @@ impl SettingsView {
     }
 
     fn toggle_launcher_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        // MFT 加速需管理员权限：非管理员启动时开关不可用，直接拦截避免状态与能力不一致。
+        if field == "search_mft" && !wanx_core::autostart::is_elevated() {
+            self.error = Some(
+                "NTFS MFT 加速需以管理员身份启动后可用（系统设置 → 运行行为 → 以管理员身份启动）"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let mut ls = self.ls.clone();
         match field {
             "scan" => ls.scan_start_menu = !ls.scan_start_menu,
@@ -2131,6 +2236,8 @@ impl SettingsView {
             "search_apps" => ls.search_apps = !ls.search_apps,
             "search_filenames" => ls.search_filenames = !ls.search_filenames,
             "search_contents" => ls.search_contents = !ls.search_contents,
+            "search_mft" => ls.search_mft = !ls.search_mft,
+            "exclude_dev_libs" => ls.exclude_dev_libs = !ls.exclude_dev_libs,
             _ => {}
         }
         self.commit_launcher_settings(ls, cx);
@@ -3602,6 +3709,93 @@ impl SettingsView {
         }
     }
 
+    /// 添加快捷目录：`dir` 为系统文件夹选择结果，为 None 时读取输入框内容。
+    fn on_add_quick_dir(
+        &mut self,
+        dir: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = dir.unwrap_or_else(|| self.quick_dir_input.read(cx).text().trim().to_string());
+        let raw = raw.trim().trim_matches('"').to_string();
+        if raw.is_empty() || !std::path::Path::new(&raw).is_dir() {
+            self.error = Some("目录不存在，请选择或填写有效文件夹路径".into());
+            cx.notify();
+            return;
+        }
+        let mut ls = self.ls.clone();
+        if ls
+            .quick_dirs
+            .iter()
+            .any(|d| d.path.eq_ignore_ascii_case(&raw))
+        {
+            self.error = None;
+            cx.notify();
+            return;
+        }
+        let name = std::path::Path::new(&raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| raw.clone());
+        ls.quick_dirs.push(QuickDirItem { name, path: raw });
+        self.quick_dir_input
+            .update(cx, |i, cx| i.clear(window, cx));
+        self.error = None;
+        self.commit_launcher_settings(ls, cx);
+    }
+
+    fn on_browse_quick_dir(&mut self, cx: &mut Context<Self>) {
+        run_system_dialog(
+            cx,
+            || {
+                win32::pick_folder_with_title(
+                    std::ptr::null_mut(),
+                    "选择要添加到快捷目录的文件夹",
+                )
+            },
+            |this, dir, window, cx| this.on_add_quick_dir(Some(dir), window, cx),
+        );
+    }
+
+    fn on_remove_quick_dir(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let mut ls = self.ls.clone();
+        if ix < ls.quick_dirs.len() {
+            ls.quick_dirs.remove(ix);
+            self.commit_launcher_settings(ls, cx);
+        }
+    }
+
+    /// 启动器「+」按钮选择目录后：由设置页统一持久化并同步回启动器。
+    pub fn add_quick_dir_from_launcher(&mut self, item: QuickDirItem, cx: &mut Context<Self>) {
+        let path = item.path.trim().trim_matches('"').to_string();
+        if path.is_empty()
+            || self
+                .ls
+                .quick_dirs
+                .iter()
+                .any(|d| d.path.eq_ignore_ascii_case(&path))
+        {
+            return;
+        }
+        let name = item.name.trim().to_string();
+        let name = if name.is_empty() {
+            std::path::Path::new(&path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.clone())
+        } else {
+            name
+        };
+        let mut ls = self.ls.clone();
+        ls.quick_dirs.push(QuickDirItem { name, path });
+        self.error = None;
+        self.commit_launcher_settings(ls, cx);
+    }
+
     /// 接收启动器宫格拖动排序结果，同步设置界面与配置并持久化。
     pub fn apply_quick_items_order(&mut self, order: Vec<String>, cx: &mut Context<Self>) {
         let mut ls = self.ls.clone();
@@ -4407,6 +4601,15 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(10.))
                     .child(toggle_row(
+                        "run_as_admin",
+                        "以管理员身份启动",
+                        "开启后立即以管理员身份重启（或请求提权），并始终以管理员权限开机自启动（最高权限计划任务，静默提权不弹 UAC）；关闭后下次启动恢复普通权限",
+                        g.run_as_admin,
+                        &self.palette,
+                        cx,
+                        |this, _w, cx| this.toggle_general("run_as_admin", cx),
+                    ))
+                    .child(toggle_row(
                         "start_minimized",
                         "启动时最小化到系统托盘",
                         "启动后不显示主窗口，仅保留任务栏托盘图标，可双击托盘图标或使用快捷键唤出",
@@ -5089,56 +5292,82 @@ impl SettingsView {
                 .flex_col()
                 .gap(px(TOOL_QUICK_ROW_GAP))
                 .w_full();
+            let admin = wanx_core::autostart::is_elevated();
             for qt in tool_quick_toggles(id) {
                 let field = qt.field;
                 let on = self.tool_quick_value(id, field);
-                let label_color = if on { p.text } else { p.muted };
-                let track_bg = if on { p.accent } else { p.border_hi };
-                let knob_bg = if on { p.panel } else { p.muted };
+                // MFT 加速依赖管理员权限：未提权时该快捷开关置灰且不可点击。
+                let locked =
+                    id == wanx_launcher::TOOL_ID && field == "search_mft" && !admin;
+                let label_color = if locked {
+                    p.faint
+                } else if on {
+                    p.text
+                } else {
+                    p.muted
+                };
+                let track_bg = if locked {
+                    p.panel_3
+                } else if on {
+                    p.accent
+                } else {
+                    p.border_hi
+                };
+                let knob_bg = if locked {
+                    p.border_hi
+                } else if on {
+                    p.panel
+                } else {
+                    p.muted
+                };
                 let knob_ml = if on { px(12.) } else { px(0.) };
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("tool-quick-{id}-{field}")))
-                        .w_full()
-                        .h(px(TOOL_QUICK_ROW_H))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                let row = div()
+                    .id(SharedString::from(format!("tool-quick-{id}-{field}")))
+                    .w_full()
+                    .h(px(TOOL_QUICK_ROW_H))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(10.))
+                            .text_color(rgb(label_color))
+                            .text_ellipsis()
+                            .child(qt.label),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(26.))
+                            .h(px(14.))
+                            .rounded(px(7.))
+                            .bg(rgb(track_bg))
+                            .flex()
+                            .items_center()
+                            .px(px(2.))
+                            .child(
+                                div()
+                                    .w(px(10.))
+                                    .h(px(10.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(knob_bg))
+                                    .ml(knob_ml),
+                            ),
+                    );
+                let row = if locked {
+                    row
+                } else {
+                    row.cursor_pointer().on_click(cx.listener(
+                        move |this, _: &ClickEvent, _w, cx| {
                             cx.stop_propagation();
                             this.toggle_tool_quick(id, field, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .text_size(px(10.))
-                                .text_color(rgb(label_color))
-                                .text_ellipsis()
-                                .child(qt.label),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(26.))
-                                .h(px(14.))
-                                .rounded(px(7.))
-                                .bg(rgb(track_bg))
-                                .flex()
-                                .items_center()
-                                .px(px(2.))
-                                .child(
-                                    div()
-                                        .w(px(10.))
-                                        .h(px(10.))
-                                        .rounded(px(5.))
-                                        .bg(rgb(knob_bg))
-                                        .ml(knob_ml),
-                                ),
-                        ),
-                );
+                        },
+                    ))
+                };
+                list = list.child(row);
             }
             list
         } else {
@@ -8585,6 +8814,8 @@ impl SettingsView {
 
     fn render_launcher(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
+        // MFT 加速依赖管理员权限：未以管理员身份启动时开关置灰不可用。
+        let admin = wanx_core::autostart::is_elevated();
         let ls = &self.ls;
 
         // ── 快捷键 ──
@@ -8719,6 +8950,29 @@ impl SettingsView {
         }
         if ls.quick_items.is_empty() {
             quick_rows = quick_rows.child(empty_hint("暂无快速启动项", &p));
+        }
+
+        // ── 快捷目录：宫格图标（图标 / 名称两行 / 移除按钮），布局与快速启动项一致 ──
+        let mut quick_dir_rows = div()
+            .id("settings-quick-dir-rows")
+            .flex()
+            .flex_wrap()
+            .gap(px(QUICK_GAP));
+        for (ix, d) in ls.quick_dirs.iter().enumerate() {
+            let ix_copy = ix;
+            let icon = wanx_launcher::icon_for_render(&d.path);
+            quick_dir_rows = quick_dir_rows.child(grid_tile(
+                format!("quick-dir-{ix}"),
+                &d.name,
+                icon,
+                &p,
+                "-",
+                cx,
+                move |this, _w, cx| this.on_remove_quick_dir(ix_copy, cx),
+            ));
+        }
+        if ls.quick_dirs.is_empty() {
+            quick_dir_rows = quick_dir_rows.child(empty_hint("暂无快捷目录", &p));
         }
 
         // ── 开始菜单项目列表：宫格图标（图标 / 名称两行 / 添加或移除按钮） ──
@@ -8922,6 +9176,37 @@ impl SettingsView {
                                 |this, _w, cx| this.toggle_launcher_bool("search_contents", cx),
                             ))),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .child(setting_cell(toggle_row_state(
+                                "scope-mft",
+                                "NTFS MFT 加速",
+                                if !admin {
+                                    "未以管理员身份启动，暂不可用；可在「系统设置 → 运行行为」开启“以管理员身份启动”"
+                                } else if wanx_launcher::mft::available() {
+                                    "优先读取 NTFS MFT/USN 生成索引；当前已具备管理员权限"
+                                } else {
+                                    "优先读取 NTFS MFT/USN 生成索引；当前卷未启用 USN 更改日志，将回退目录扫描"
+                                },
+                                ls.search_mft,
+                                admin,
+                                &p,
+                                cx,
+                                |this, _w, cx| this.toggle_launcher_bool("search_mft", cx),
+                            )))
+                            .child(setting_cell(toggle_row(
+                                "scope-devlibs",
+                                "排除开发库",
+                                "跳过 node_modules、.git、.pip 等开发依赖 / 缓存目录；关闭后这些目录内的文件也会被索引",
+                                ls.exclude_dev_libs,
+                                &p,
+                                cx,
+                                |this, _w, cx| this.toggle_launcher_bool("exclude_dev_libs", cx),
+                            ))),
+                    )
                     .child(section_label_small("搜索目录", &p))
                     .child(dir_rows)
                     .child(
@@ -9008,6 +9293,43 @@ impl SettingsView {
                                 &p,
                                 cx,
                                 |this, window, cx| this.on_add_quick_from_input(window, cx),
+                            )),
+                    ),
+            ))
+            .child(card(
+                &p,
+                "快捷目录",
+                "在启动器「快捷目录」选项卡中以宫格展示所选文件夹，点击即可打开；同时加入搜索范围",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(quick_dir_rows)
+                    .child(
+                        div().flex().items_center().gap(px(8.)).child(small_button(
+                            "browse-quick-dir",
+                            "选择文件夹…",
+                            &p,
+                            cx,
+                            |this, _w, cx| this.on_browse_quick_dir(cx),
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w(px(0.)).child(field(
+                                "目录路径",
+                                self.quick_dir_input.clone(),
+                                &p,
+                            )))
+                            .child(small_button(
+                                "add-quick-dir",
+                                "添加",
+                                &p,
+                                cx,
+                                |this, window, cx| this.on_add_quick_dir(None, window, cx),
                             )),
                     ),
             ))
@@ -9580,13 +9902,33 @@ fn toggle_row(
     cx: &mut Context<SettingsView>,
     handler: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
 ) -> Div {
+    toggle_row_state(field, label, desc, on, true, p, cx, handler)
+}
+
+/// 带可用状态的开关行：`enabled = false` 时置灰且不响应点击（用于依赖管理员权限的开关）。
+#[allow(clippy::too_many_arguments)]
+fn toggle_row_state(
+    field: &'static str,
+    label: &str,
+    desc: &str,
+    on: bool,
+    enabled: bool,
+    p: &Palette,
+    cx: &mut Context<SettingsView>,
+    handler: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) -> Div {
     let mut text = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_w(px(0.))
         .gap(px(2.))
-        .child(div().text_size(px(12.)).child(label.to_string()));
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(if enabled { p.text } else { p.muted }))
+                .child(label.to_string()),
+        );
     if !desc.is_empty() {
         text = text.child(
             div()
@@ -9595,6 +9937,45 @@ fn toggle_row(
                 .child(desc.to_string()),
         );
     }
+    let track = if !enabled {
+        p.panel_3
+    } else if on {
+        p.accent
+    } else {
+        p.panel_3
+    };
+    let knob = if !enabled {
+        p.border_hi
+    } else if on {
+        p.bg
+    } else {
+        p.muted
+    };
+    let mut switch = div()
+        .id(SharedString::from(format!("toggle-{field}")))
+        .flex_none()
+        .w(px(40.))
+        .h(px(22.))
+        .rounded(px(RADIUS))
+        .bg(rgb(track))
+        .flex()
+        .items_center()
+        .px(px(3.))
+        .child(
+            div()
+                .w(px(16.))
+                .h(px(16.))
+                .rounded(px(RADIUS))
+                .bg(rgb(knob))
+                .ml(if on { px(18.) } else { px(0.) }),
+        );
+    if enabled {
+        switch = switch
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                handler(this, window, cx);
+            }));
+    }
     div()
         .w_full()
         .flex()
@@ -9602,30 +9983,7 @@ fn toggle_row(
         .justify_between()
         .gap(px(10.))
         .child(text)
-        .child(
-            div()
-                .id(SharedString::from(format!("toggle-{field}")))
-                .flex_none()
-                .w(px(40.))
-                .h(px(22.))
-                .rounded(px(RADIUS))
-                .bg(rgb(if on { p.accent } else { p.panel_3 }))
-                .flex()
-                .items_center()
-                .px(px(3.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    handler(this, window, cx);
-                }))
-                .child(
-                    div()
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded(px(RADIUS))
-                        .bg(rgb(if on { p.bg } else { p.muted }))
-                        .ml(if on { px(18.) } else { px(0.) }),
-                ),
-        )
+        .child(switch)
 }
 
 fn input_shell(input: Entity<TextInput>, p: &Palette) -> Div {

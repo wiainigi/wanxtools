@@ -48,6 +48,10 @@ pub struct GeneralConfig {
     /// 随 Windows 开机启动：开启时写入当前用户注册表 Run 项，关闭时清除。
     #[serde(default)]
     pub auto_start: bool,
+    /// 以管理员身份启动：开启后进程始终以管理员权限运行（未提权时自动请求提权重启），
+    /// 且开机自启动转为任务计划程序中的最高权限登录任务（静默提权，不弹 UAC）。
+    #[serde(default)]
+    pub run_as_admin: bool,
     /// 关闭主窗口时隐藏到后台而不是退出进程。
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -298,6 +302,7 @@ impl Default for GeneralConfig {
         Self {
             start_minimized: false,
             auto_start: false,
+            run_as_admin: false,
             close_to_tray: true,
             show_tray_icon: true,
             language: default_language(),
@@ -763,6 +768,7 @@ mod tests {
         assert!(cfg.general.start_minimized);
         assert!(!cfg.general.show_tray_icon);
         assert!(!cfg.general.auto_start);
+        assert!(!cfg.general.run_as_admin);
     }
 
     #[test]

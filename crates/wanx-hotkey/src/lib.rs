@@ -31,6 +31,15 @@ pub fn suppress_click_outside(ms: u64) {
     let _ = ms;
 }
 
+/// 按住「点击外部」检测：期间即使点击面板外也不投递 `ClickOutside`。
+/// 用于面板之上打开系统对话框（如文件夹选择框）时，避免操作对话框导致面板被隐藏。
+pub fn set_click_outside_hold(hold: bool) {
+    #[cfg(target_os = "windows")]
+    windows::set_click_outside_hold(hold);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hold;
+}
+
 /// 被全局热键钩子吞掉的按键回调：参数为虚拟键码与是否按下。
 /// 供按键回显等旁路功能感知被热键抢占的按键（如默认启动器快捷键 Alt+Space）。
 pub fn set_key_observer(f: impl Fn(u32, bool) + Send + Sync + 'static) {
@@ -174,6 +183,7 @@ mod windows {
     static WATCHED_HWND: AtomicIsize = AtomicIsize::new(0);
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+    static HOLD_CLICK_OUTSIDE: AtomicBool = AtomicBool::new(false);
     static CAPTURE_MODE: AtomicBool = AtomicBool::new(false);
 
     pub fn set_capture_mode(active: bool) {
@@ -187,6 +197,10 @@ mod windows {
 
     pub fn suppress_click_outside(ms: u64) {
         SUPPRESS_UNTIL_MS.store(now_ms().saturating_add(ms), Ordering::Relaxed);
+    }
+
+    pub fn set_click_outside_hold(hold: bool) {
+        HOLD_CLICK_OUTSIDE.store(hold, Ordering::SeqCst);
     }
 
     pub fn set_watched_hwnd(hwnd: isize) {
@@ -318,7 +332,10 @@ mod windows {
                 && (w_param == WM_LBUTTONDOWN as usize || w_param == WM_RBUTTONDOWN as usize)
             {
                 let hwnd = WATCHED_HWND.load(Ordering::Relaxed);
-                if hwnd != 0 && now_ms() >= SUPPRESS_UNTIL_MS.load(Ordering::Relaxed) {
+                if hwnd != 0
+                    && now_ms() >= SUPPRESS_UNTIL_MS.load(Ordering::Relaxed)
+                    && !HOLD_CLICK_OUTSIDE.load(Ordering::SeqCst)
+                {
                     let target = hwnd as HWND;
                     if IsWindowVisible(target) != 0 {
                         let mh = &*(l_param as *const MOUSEHOOKSTRUCT);

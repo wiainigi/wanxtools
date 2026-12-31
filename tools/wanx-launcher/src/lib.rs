@@ -5,7 +5,9 @@
 pub mod cache;
 pub mod calc;
 pub mod index;
+pub mod mft;
 pub mod pinyin;
+mod quota;
 pub mod settings;
 pub mod view;
 
@@ -19,8 +21,8 @@ pub use pinyin::{
 };
 pub use settings::{
     CustomCommand, HISTORY_MAX, LAUNCHER_TRANSPARENCY_DEFAULT, LAUNCHER_TRANSPARENCY_MAX,
-    LAUNCHER_TRANSPARENCY_MIN, LaunchHistoryEntry, LauncherSettings, LauncherTab, QuickLaunchItem,
-    USAGE_MAX, UsageStat, default_placeholder,
+    LAUNCHER_TRANSPARENCY_MIN, LaunchHistoryEntry, LauncherSettings, LauncherTab, QuickDirItem,
+    QuickLaunchItem, USAGE_MAX, UsageStat, default_placeholder,
 };
 pub use view::{LauncherCommand, LauncherView, file_work_pending};
 

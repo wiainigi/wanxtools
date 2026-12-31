@@ -15,7 +15,9 @@ use wanx_core::Config;
 
 /// 缓存结构版本；不兼容变更时递增，旧缓存自动失效。
 /// 3：文件索引新增全拼检索键 `full_pinyin`。
-pub const CACHE_VERSION: u32 = 3;
+/// 4：文件索引新增 NTFS USN 增量游标 `mft_cursors`。
+/// 5：文件索引记录构建时的「排除开发库」开关 `exclude_dev_libs`。
+pub const CACHE_VERSION: u32 = 5;
 /// 开始菜单索引版本：枚举范围变化（如加入固定到开始菜单的快捷方式）时递增。
 pub const START_MENU_VERSION: u32 = 3;
 
@@ -23,7 +25,7 @@ pub const START_MENU_VERSION: u32 = 3;
 pub const START_MENU_TTL_SECS: u64 = 6 * 60 * 60;
 /// 搜索目录文件索引有效期（秒）。
 pub const FILE_INDEX_TTL_SECS: u64 = 10 * 60;
-/// 文件索引最大条目数，避免超大目录拖慢扫描与搜索。
+/// 文件索引最大条目数（总上限；按搜索根目录公平分配配额，避免靠前目录独占）。
 pub const MAX_INDEX_ENTRIES: usize = 20_000;
 /// 文件索引最大目录深度。
 pub const MAX_INDEX_DEPTH: usize = 5;
@@ -69,7 +71,7 @@ impl StartMenuIndex {
 }
 
 /// 文件索引条目：仅保存搜索所需元数据，文件内容在命中时按需读取。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub path: String,
     pub name: String,
@@ -84,6 +86,18 @@ pub struct FileEntry {
     pub full_pinyin: Vec<String>,
 }
 
+/// NTFS USN 增量游标：记录某卷上次索引完成时的更改日志 ID 与下一个待检查 USN。
+/// 仅由 MFT/USN 索引生成；目录扫描生成的索引 `mft_cursors` 为空。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MftCursor {
+    /// 盘符，如 `C:`。
+    pub volume: String,
+    /// USN 更改日志 ID：日志被重置 / 删除重建后会变化。
+    pub journal_id: u64,
+    /// 下一次增量检查的起始 USN。
+    pub next_usn: u64,
+}
+
 /// 搜索目录文件索引。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileIndex {
@@ -92,6 +106,16 @@ pub struct FileIndex {
     /// 建立索引时的搜索目录列表，用于判断缓存是否仍适用。
     pub dirs: Vec<String>,
     pub entries: Vec<FileEntry>,
+    /// NTFS USN 增量游标（目录扫描生成的索引为空）。
+    #[serde(default)]
+    pub mft_cursors: Vec<MftCursor>,
+    /// 建立索引时是否开启了「排除开发库」；与当前配置不一致时缓存需要重建。
+    #[serde(default = "default_exclude_dev_libs")]
+    pub exclude_dev_libs: bool,
+}
+
+fn default_exclude_dev_libs() -> bool {
+    true
 }
 
 impl FileIndex {
@@ -161,12 +185,19 @@ pub fn load_file_index(dirs: &[String]) -> Option<FileIndex> {
     Some(idx)
 }
 
-pub fn save_file_index(dirs: &[String], entries: Vec<FileEntry>) -> bool {
+pub fn save_file_index(
+    dirs: &[String],
+    entries: Vec<FileEntry>,
+    mft_cursors: Vec<MftCursor>,
+    exclude_dev_libs: bool,
+) -> bool {
     let idx = FileIndex {
         version: CACHE_VERSION,
         built_at: now_secs(),
         dirs: dirs.to_vec(),
         entries,
+        mft_cursors,
+        exclude_dev_libs,
     };
     let Ok(bytes) = serde_json::to_vec(&idx) else {
         return false;

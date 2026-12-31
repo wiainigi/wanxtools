@@ -4,13 +4,14 @@
 //! （缓存根目录默认位于程序运行目录的 `cache`），
 //! 启动时优先复用磁盘缓存，过期或缺失时再扫描并在后台刷新。
 
-use crate::cache::{self, FileEntry, FileIndex};
+use crate::cache::{self, FileEntry, FileIndex, MftCursor};
 use crate::pinyin;
+use crate::quota::RootQuotaCollector;
 use crate::settings::LauncherSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -435,6 +436,30 @@ pub fn build_index(settings: &LauncherSettings) -> Vec<LauncherItem> {
         });
     }
 
+    // 「快捷目录」固定项：用户自选文件夹。
+    for (i, dir) in settings.quick_dirs.iter().enumerate() {
+        let path = dir.path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let name = if dir.name.trim().is_empty() {
+            path.to_string()
+        } else {
+            dir.name.clone()
+        };
+        items.push(LauncherItem {
+            id: format!("dir-{i}"),
+            title: name.clone(),
+            subtitle: path.to_string(),
+            keywords: "快捷目录 目录 文件夹 folder".into(),
+            initials: pinyin::initials(&name),
+            full_pinyin: pinyin::full_pinyin(&name),
+            tab: "dirs".into(),
+            tag: "快捷目录".into(),
+            action: LauncherAction::Open(path.to_string()),
+        });
+    }
+
     let builtins: &[(&str, &str, &str, BuiltinCommand)] = &[
         (
             "打开设置",
@@ -694,21 +719,77 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "csproj",
     "rc",
 ];
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
+/// 系统 / 回收站等目录：始终不参与文件索引。
+pub(crate) const ALWAYS_SKIP_DIRS: &[&str] = &[
     "AppData",
     "$Recycle.Bin",
     "System Volume Information",
-    "__pycache__",
-    "venv",
-    ".venv",
 ];
+/// 开发依赖 / 缓存 / 构建产物目录：开启「排除开发库」时不参与索引。
+pub(crate) const DEV_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "bower_components",
+    "vendor",
+    ".git",
+    ".svn",
+    ".hg",
+    ".pip",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".conda",
+    "conda-meta",
+    "target",
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".pnpm-store",
+    ".yarn",
+    ".bun",
+    ".gradle",
+    ".m2",
+    ".sbt",
+    ".ivy2",
+    ".nuget",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+];
+
+/// 目录名是否应跳过索引：
+/// - 系统目录（`ALWAYS_SKIP_DIRS`）始终跳过；
+/// - 开发库目录（`DEV_SKIP_DIRS`）仅在 `exclude_dev_libs` 开启时跳过；
+/// - 其余点开头的隐藏目录始终跳过。
+pub(crate) fn should_skip_dir(name: &str, exclude_dev_libs: bool) -> bool {
+    if ALWAYS_SKIP_DIRS
+        .iter()
+        .any(|skip| name.eq_ignore_ascii_case(skip))
+    {
+        return true;
+    }
+    if DEV_SKIP_DIRS
+        .iter()
+        .any(|skip| name.eq_ignore_ascii_case(skip))
+    {
+        return exclude_dev_libs;
+    }
+    name.starts_with('.')
+}
 
 /// 搜索目录文件索引内存快照。
 static FILE_INDEX_CACHE: OnceLock<RwLock<Option<Arc<FileIndex>>>> = OnceLock::new();
 static FILE_INDEX_REFRESHING: AtomicBool = AtomicBool::new(false);
+/// 上次 USN 增量检查时间（Unix 秒）：无变化时在 TTL 内跳过重复检查。
+static LAST_USN_CHECK_SECS: AtomicU64 = AtomicU64::new(0);
+/// 上次文件索引缓存写盘时间（Unix 秒）：写入节流用。
+static LAST_INDEX_SAVE_SECS: AtomicU64 = AtomicU64::new(0);
+/// 两次文件索引缓存写盘的最小间隔（秒）：避免短时间内反复重建造成重复写入。
+const INDEX_SAVE_MIN_INTERVAL_SECS: u64 = 60;
 
 fn file_index_cache() -> &'static RwLock<Option<Arc<FileIndex>>> {
     FILE_INDEX_CACHE.get_or_init(|| RwLock::new(None))
@@ -719,11 +800,60 @@ fn reset_file_index() {
     if let Ok(mut g) = file_index_cache().write() {
         *g = None;
     }
+    LAST_USN_CHECK_SECS.store(0, Ordering::Release);
+    LAST_INDEX_SAVE_SECS.store(0, Ordering::Release);
     cache::remove_file_index();
 }
 
-/// 后台重建过期的搜索目录文件索引。
-fn refresh_file_index_in_background(dirs: Vec<String>) {
+/// 构建文件索引：`search_mft` 开启时优先走 NTFS MFT/USN 枚举；任何失败
+/// （无管理员权限、非 NTFS、无 USN 日志、UNC / 非盘符目录等）自动回退现有目录扫描。
+/// `exclude_dev_libs` 为「排除开发库」开关：开启时不收录开发依赖 / 缓存目录。
+fn build_file_index(
+    dirs: &[String],
+    search_mft: bool,
+    exclude_dev_libs: bool,
+) -> (Vec<FileEntry>, Vec<MftCursor>) {
+    if search_mft && crate::mft::available() {
+        if let Ok(res) = crate::mft::scan(
+            dirs,
+            cache::MAX_INDEX_ENTRIES,
+            cache::MAX_INDEX_DEPTH,
+            exclude_dev_libs,
+        ) {
+            return (res.entries, res.cursors);
+        }
+    }
+    (scan_file_index(dirs, exclude_dev_libs), Vec::new())
+}
+
+/// 按需写盘：仅当条目内容与旧索引不同、且距离上次写盘超过最小间隔时才写入 `files.json`。
+fn persist_file_index(dirs: &[String], idx: &FileIndex, previous: Option<&FileIndex>) {
+    if let Some(prev) = previous {
+        if prev.dirs == idx.dirs && prev.entries == idx.entries {
+            return; // 内容未变化：跳过写盘
+        }
+    }
+    let now = cache::now_secs();
+    let last = LAST_INDEX_SAVE_SECS.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) < INDEX_SAVE_MIN_INTERVAL_SECS {
+        return; // 写入节流
+    }
+    if cache::save_file_index(
+        dirs,
+        idx.entries.clone(),
+        idx.mft_cursors.clone(),
+        idx.exclude_dev_libs,
+    ) {
+        LAST_INDEX_SAVE_SECS.store(now.max(1), Ordering::Release);
+    }
+}
+
+/// 后台重建搜索目录文件索引（MFT 或目录扫描，由 `search_mft` 决定）。
+fn refresh_file_index_in_background(
+    dirs: Vec<String>,
+    search_mft: bool,
+    exclude_dev_libs: bool,
+) {
     if FILE_INDEX_REFRESHING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -732,77 +862,146 @@ fn refresh_file_index_in_background(dirs: Vec<String>) {
         .name("wanx-file-index".into())
         .spawn(move || {
             let _guard = guard;
-            let entries = scan_file_index(&dirs);
-            cache::save_file_index(&dirs, entries.clone());
+            let previous = file_index_cache()
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().cloned());
+            let (entries, cursors) = build_file_index(&dirs, search_mft, exclude_dev_libs);
             let fresh = Arc::new(FileIndex {
                 version: cache::CACHE_VERSION,
                 built_at: cache::now_secs(),
-                dirs,
+                dirs: dirs.clone(),
                 entries,
+                mft_cursors: cursors,
+                exclude_dev_libs,
             });
+            persist_file_index(&dirs, &fresh, previous.as_deref());
             if let Ok(mut g) = file_index_cache().write() {
                 *g = Some(fresh);
             }
+            LAST_USN_CHECK_SECS.store(cache::now_secs(), Ordering::Release);
         });
 }
 
+/// 索引过期时的刷新决策：若索引由 MFT 构建且卷上没有任何 USN 增量变化，
+/// 只更新检查时间、不重建；否则（有变化 / 游标失效 / 目录扫描索引）后台重建。
+fn maybe_refresh_file_index(
+    dirs: &[String],
+    search_mft: bool,
+    exclude_dev_libs: bool,
+    idx: &FileIndex,
+) {
+    if search_mft && !idx.mft_cursors.is_empty() {
+        let now = cache::now_secs();
+        let last = LAST_USN_CHECK_SECS.load(Ordering::Acquire);
+        if last != 0 && now.saturating_sub(last) < cache::FILE_INDEX_TTL_SECS {
+            return; // 刚检查过，等待下一周期或后台重建完成
+        }
+        LAST_USN_CHECK_SECS.store(now, Ordering::Release);
+        if crate::mft::volumes_unchanged(&idx.mft_cursors) {
+            return; // 卷上无相关变化：复用现有索引
+        }
+    }
+    refresh_file_index_in_background(dirs.to_vec(), search_mft, exclude_dev_libs);
+}
+
 /// 取得与当前搜索目录匹配的文件索引：内存 → 磁盘 → 同步扫描（调用方位于后台线程）。
-fn current_file_index(dirs: &[String]) -> Arc<FileIndex> {
+fn current_file_index(
+    dirs: &[String],
+    search_mft: bool,
+    exclude_dev_libs: bool,
+) -> Arc<FileIndex> {
+    // 关闭 MFT 加速时忽略由 MFT 构建的旧缓存（按目录扫描重新生成）；
+    // 「排除开发库」开关不同则索引内容不同，必须重建。
+    let usable =
+        |idx: &FileIndex| (search_mft || idx.mft_cursors.is_empty()) && idx.exclude_dev_libs == exclude_dev_libs;
     if let Ok(g) = file_index_cache().read() {
         if let Some(idx) = g.as_ref() {
-            if idx.dirs == dirs {
+            if idx.dirs == dirs && usable(idx) {
                 let idx = idx.clone();
                 let fresh = idx.is_fresh();
                 drop(g);
                 if !fresh {
-                    refresh_file_index_in_background(dirs.to_vec());
+                    maybe_refresh_file_index(dirs, search_mft, exclude_dev_libs, &idx);
                 }
                 return idx;
             }
         }
     }
     if let Some(idx) = cache::load_file_index(dirs) {
-        let idx = Arc::new(idx);
-        if let Ok(mut g) = file_index_cache().write() {
-            *g = Some(idx.clone());
+        if usable(&idx) {
+            let idx = Arc::new(idx);
+            if let Ok(mut g) = file_index_cache().write() {
+                *g = Some(idx.clone());
+            }
+            if !idx.is_fresh() {
+                maybe_refresh_file_index(dirs, search_mft, exclude_dev_libs, &idx);
+            }
+            return idx;
         }
-        if !idx.is_fresh() {
-            refresh_file_index_in_background(dirs.to_vec());
-        }
-        return idx;
     }
-    let entries = scan_file_index(dirs);
-    cache::save_file_index(dirs, entries.clone());
+    let (entries, cursors) = build_file_index(dirs, search_mft, exclude_dev_libs);
     let idx = Arc::new(FileIndex {
         version: cache::CACHE_VERSION,
         built_at: cache::now_secs(),
         dirs: dirs.to_vec(),
         entries,
+        mft_cursors: cursors,
+        exclude_dev_libs,
     });
+    persist_file_index(dirs, &idx, None);
     if let Ok(mut g) = file_index_cache().write() {
         *g = Some(idx.clone());
     }
+    LAST_USN_CHECK_SECS.store(cache::now_secs(), Ordering::Release);
     idx
 }
 
 /// 扫描搜索目录生成文件索引：仅记录元数据，文件内容在搜索命中时按需读取。
-fn scan_file_index(dirs: &[String]) -> Vec<FileEntry> {
-    let mut out: Vec<FileEntry> = Vec::new();
-    for dir in dirs {
-        if out.len() >= cache::MAX_INDEX_ENTRIES {
-            break;
-        }
-        let root = PathBuf::from(dir);
-        if !root.is_dir() {
-            continue;
-        }
-        scan_index_dir(&root, 0, &mut out);
-    }
-    out
+/// 条目总上限按实际存在的搜索根目录公平分配，避免靠前目录独占全部名额。
+fn scan_file_index(dirs: &[String], exclude_dev_libs: bool) -> Vec<FileEntry> {
+    scan_file_index_with_limit(dirs, cache::MAX_INDEX_ENTRIES, exclude_dev_libs)
 }
 
-fn scan_index_dir(dir: &Path, depth: usize, out: &mut Vec<FileEntry>) {
-    if depth > cache::MAX_INDEX_DEPTH || out.len() >= cache::MAX_INDEX_ENTRIES {
+fn scan_file_index_with_limit(
+    dirs: &[String],
+    limit: usize,
+    exclude_dev_libs: bool,
+) -> Vec<FileEntry> {
+    let roots: Vec<&String> = dirs
+        .iter()
+        .filter(|d| Path::new(d.as_str()).is_dir())
+        .collect();
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let mut collector = RootQuotaCollector::new(roots.len(), limit);
+    for (root_ix, dir) in roots.iter().enumerate() {
+        if collector.all_quotas_met() {
+            break;
+        }
+        scan_index_dir(
+            Path::new(dir.as_str()),
+            0,
+            root_ix,
+            exclude_dev_libs,
+            &mut collector,
+        );
+    }
+    collector.finish()
+}
+
+fn scan_index_dir(
+    dir: &Path,
+    depth: usize,
+    root_ix: usize,
+    exclude_dev_libs: bool,
+    collector: &mut RootQuotaCollector,
+) {
+    if depth > cache::MAX_INDEX_DEPTH
+        || collector.all_quotas_met()
+        || collector.root_saturated(root_ix)
+    {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -811,7 +1010,7 @@ fn scan_index_dir(dir: &Path, depth: usize, out: &mut Vec<FileEntry>) {
     let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     children.sort();
     for path in children {
-        if out.len() >= cache::MAX_INDEX_ENTRIES {
+        if collector.all_quotas_met() || collector.root_saturated(root_ix) {
             return;
         }
         let name = path
@@ -826,27 +1025,153 @@ fn scan_index_dir(dir: &Path, depth: usize, out: &mut Vec<FileEntry>) {
             continue;
         };
         if meta.is_dir() {
-            if name.starts_with('.') || SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip))
-            {
+            if should_skip_dir(&name, exclude_dev_libs) {
                 continue;
             }
-            scan_index_dir(&path, depth + 1, out);
+            scan_index_dir(&path, depth + 1, root_ix, exclude_dev_libs, collector);
             continue;
         }
-        if !meta.is_file() {
+        if !meta.is_file() || !collector.wants(root_ix) {
             continue;
         }
         let size = meta.len();
         let is_text = size <= 1024 * 1024 && is_text_file(&name.to_ascii_lowercase());
-        out.push(FileEntry {
-            path: path.to_string_lossy().to_string(),
-            initials: pinyin::initials(&name),
-            full_pinyin: pinyin::full_pinyin(&name),
-            name,
-            size,
-            is_text,
-        });
+        collector.push(
+            root_ix,
+            FileEntry {
+                path: path.to_string_lossy().to_string(),
+                initials: pinyin::initials(&name),
+                full_pinyin: pinyin::full_pinyin(&name),
+                name,
+                size,
+                is_text,
+            },
+        );
     }
+}
+
+/// 单次文件搜索（文件名 + 内容）的总时间预算。
+const FILE_SEARCH_BUDGET: Duration = Duration::from_millis(400);
+/// 文件名匹配阶段的子预算：全部索引条目都应在此时间内完成匹配，并为内容检索留出时间。
+const FILE_NAME_SCAN_BUDGET: Duration = Duration::from_millis(260);
+/// 内容检索单次最多探测的候选文件数；候选更多时按等距抽样，避免预算被局部大文件耗尽。
+const CONTENT_PROBE_LIMIT: usize = 256;
+
+fn filename_hit(entry: &FileEntry, q: &str) -> bool {
+    contains_ignore_case_lower(&entry.name, q)
+        || subsequence_score(&entry.name, q) > 0
+        || ascii_letters_only(q)
+            && (entry.initials.contains(q) || pinyin::full_pinyin_matches(&entry.full_pinyin, q))
+}
+
+fn content_searchable(entry: &FileEntry) -> bool {
+    entry.is_text && entry.size <= 1024 * 1024
+}
+
+fn file_item(entry: &FileEntry, tab: &str, tag: &str, subtitle: String) -> LauncherItem {
+    LauncherItem {
+        id: String::new(),
+        title: entry.name.clone(),
+        subtitle,
+        keywords: String::new(),
+        initials: entry.initials.clone(),
+        full_pinyin: entry.full_pinyin.clone(),
+        tab: tab.into(),
+        tag: tag.into(),
+        action: LauncherAction::Open(entry.path.clone()),
+    }
+}
+
+/// 在给定索引条目上执行文件名与内容检索，受时间预算与结果数上限约束。
+///
+/// 检索分两阶段：
+/// 1. 文件名阶段遍历**全部**索引条目（受子预算约束），命中即收录，未命中的文本类条目
+///    登记为内容检索候选；
+/// 2. 内容阶段只探测候选条目，候选数超过 `content_probe_limit` 时按等距桶中点抽样，
+///    保证前后段均有机会被检索，同时避免时间预算被前几个大文件耗尽。
+fn search_entries_within(
+    entries: &[FileEntry],
+    settings: &LauncherSettings,
+    q: &str,
+    budget: Duration,
+    content_probe_limit: usize,
+) -> Vec<LauncherItem> {
+    let started = Instant::now();
+    let max_results = (settings.max_results * 4).max(24);
+    let mut out: Vec<LauncherItem> = Vec::new();
+    let mut content_candidates: Vec<usize> = Vec::new();
+
+    if settings.search_filenames {
+        let name_deadline = started + budget.min(FILE_NAME_SCAN_BUDGET);
+        for (ix, entry) in entries.iter().enumerate() {
+            if out.len() >= max_results || Instant::now() >= name_deadline {
+                break;
+            }
+            if filename_hit(entry, q) {
+                out.push(file_item(
+                    entry,
+                    "files",
+                    "文件名",
+                    entry.path.clone(),
+                ));
+            } else if settings.search_contents && content_searchable(entry) {
+                content_candidates.push(ix);
+            }
+        }
+    } else if settings.search_contents {
+        content_candidates.extend(
+            entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| content_searchable(e))
+                .map(|(ix, _)| ix),
+        );
+    }
+
+    if settings.search_contents
+        && !content_candidates.is_empty()
+        && out.len() < max_results
+        && content_probe_limit > 0
+    {
+        let deadline = started + budget;
+        let n = content_candidates.len();
+        let probes = content_probe_limit.min(n);
+        for k in 0..probes {
+            if out.len() >= max_results || Instant::now() >= deadline {
+                break;
+            }
+            // 候选不超过探测上限时按顺序全量探测；否则取等距桶中点，均匀覆盖全部候选。
+            let ci = if probes == n {
+                k
+            } else {
+                ((2 * k + 1) * n) / (2 * probes)
+            };
+            let Some(entry) = content_candidates
+                .get(ci)
+                .and_then(|&ix| entries.get(ix))
+            else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&entry.path) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes).to_lowercase();
+            if let Some(pos) = text.find(q) {
+                let snippet = content_snippet(&text, pos, q.len());
+                out.push(file_item(
+                    entry,
+                    "content",
+                    "内容",
+                    format!("{} · {snippet}", entry.path),
+                ));
+            }
+        }
+    }
+    for (ix, item) in out.iter_mut().enumerate() {
+        let prefix = if item.tab == "content" { "content" } else { "file" };
+        item.id = format!("{prefix}-{ix}");
+    }
+    out
 }
 
 /// 在后台线程调用：基于持久化文件索引按文件名与文件内容搜索配置目录。
@@ -858,66 +1183,22 @@ pub fn search_files(settings: &LauncherSettings, query: &str) -> Vec<LauncherIte
     {
         return Vec::new();
     }
-    let started = Instant::now();
-    let max_results = (settings.max_results * 4).max(24);
-    let index = current_file_index(&settings.search_dirs);
-    let mut out: Vec<LauncherItem> = Vec::new();
-    let mut visited = 0usize;
-
-    for entry in &index.entries {
-        if out.len() >= max_results
-            || visited >= 8000
-            || started.elapsed() > Duration::from_millis(400)
-        {
-            break;
-        }
-        visited += 1;
-        if settings.search_filenames
-            && (contains_ignore_case_lower(&entry.name, &q)
-                || subsequence_score(&entry.name, &q) > 0
-                || ascii_letters_only(&q)
-                    && (entry.initials.contains(&q)
-                        || pinyin::full_pinyin_matches(&entry.full_pinyin, &q)))
-        {
-            out.push(LauncherItem {
-                id: format!("file-{}", out.len()),
-                title: entry.name.clone(),
-                subtitle: entry.path.clone(),
-                keywords: String::new(),
-                initials: entry.initials.clone(),
-                full_pinyin: entry.full_pinyin.clone(),
-                tab: "files".into(),
-                tag: "文件名".into(),
-                action: LauncherAction::Open(entry.path.clone()),
-            });
-            continue;
-        }
-        if !settings.search_contents || !entry.is_text || entry.size > 1024 * 1024 {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&entry.path) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes).to_lowercase();
-        if let Some(pos) = text.find(&q) {
-            let snippet = content_snippet(&text, pos, q.len());
-            out.push(LauncherItem {
-                id: format!("content-{}", out.len()),
-                title: entry.name.clone(),
-                subtitle: format!("{} · {snippet}", entry.path),
-                keywords: String::new(),
-                initials: entry.initials.clone(),
-                full_pinyin: entry.full_pinyin.clone(),
-                tab: "content".into(),
-                tag: "内容".into(),
-                action: LauncherAction::Open(entry.path.clone()),
-            });
-        }
-    }
-    out
+    let index = current_file_index(
+        &settings.search_dirs,
+        settings.search_mft,
+        settings.exclude_dev_libs,
+    );
+    // 索引构建（首次扫描 / 重建等待）不计入 400ms 的查询预算，避免首次搜索直接空结果。
+    search_entries_within(
+        &index.entries,
+        settings,
+        &q,
+        FILE_SEARCH_BUDGET,
+        CONTENT_PROBE_LIMIT,
+    )
 }
 
-fn is_text_file(lower_name: &str) -> bool {
+pub(crate) fn is_text_file(lower_name: &str) -> bool {
     let ext = lower_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     TEXT_EXTENSIONS.contains(&ext)
 }
@@ -992,6 +1273,7 @@ pub fn filter_items(
                 // 空查询：自然顺序（应用 → 自定义项 → 命令 → 文件），不置顶固定项。
                 match item.tab.as_str() {
                     "apps" => 80,
+                    "dirs" => 75,
                     "quick" => 70,
                     "commands" => 60,
                     "files" => 50,
@@ -1001,6 +1283,7 @@ pub fn filter_items(
             } else {
                 match item.tab.as_str() {
                     "quick" => 100,
+                    "dirs" => 95,
                     "commands" => 80,
                     "files" | "content" => 60,
                     _ => 40,
@@ -1060,12 +1343,14 @@ fn tab_allows(tab: &str, item: &LauncherItem, q: &str, settings: &LauncherSettin
             }
             match item.tab.as_str() {
                 "apps" => settings.search_apps,
+                "dirs" => true,
                 "files" => settings.search_filenames,
                 "content" => settings.search_contents,
                 "commands" | "all" => true,
                 _ => false,
             }
         }
+        "dirs" => item.tab == "dirs",
         "apps" => item.tab == "apps",
         "files" => {
             matches!(item.tab.as_str(), "files" | "content")
@@ -1073,9 +1358,10 @@ fn tab_allows(tab: &str, item: &LauncherItem, q: &str, settings: &LauncherSettin
         }
         "commands" => item.tab == "commands",
         "history" => item.tab == "history",
-        // 搜索选项卡：应用（含快速启动固定项）、文件、命令统一检索。
+        // 搜索选项卡：应用（含快速启动固定项）、快捷目录、文件、命令统一检索。
         "search" | "all" => match item.tab.as_str() {
             "quick" | "apps" => settings.search_apps,
+            "dirs" => true,
             "content" => settings.search_contents,
             "files" => settings.search_filenames,
             "history" => false,
@@ -1331,9 +1617,15 @@ pub fn memory_estimate_bytes() -> usize {
                         bytes += p.capacity();
                     }
                 }
+                bytes += idx.mft_cursors.capacity() * std::mem::size_of::<MftCursor>();
+                for c in &idx.mft_cursors {
+                    bytes += c.volume.capacity();
+                }
             }
         }
     }
+    // MFT 扫描期间的目录路径表临时占用（扫描结束后归零）。
+    bytes += crate::mft::working_bytes();
     bytes
 }
 
@@ -1421,6 +1713,30 @@ mod tests {
     }
 
     #[test]
+    fn quick_dir_items_show_in_dirs_tab_and_search() {
+        let items = vec![
+            item("dirs", "项目仓库", r"D:/Projects", "xmck"),
+            item("apps", "计算器", r"shell:AppsFolder\Calc!App", "jsq"),
+        ];
+        let settings = LauncherSettings::default();
+        let titles = |q: &str, tab: &str| -> Vec<String> {
+            filter_items(&items, q, tab, 20, &settings)
+                .into_iter()
+                .map(|ix| items[ix].title.clone())
+                .collect()
+        };
+        assert_eq!(titles("", "dirs"), ["项目仓库"]);
+        assert_eq!(titles("项目", "search"), ["项目仓库"]);
+        assert_eq!(titles("xmck", "search"), ["项目仓库"]);
+        // 即使关闭应用搜索范围，快捷目录仍参与搜索。
+        let mut no_apps = LauncherSettings::default();
+        no_apps.search_apps = false;
+        let hits = filter_items(&items, "项目", "search", 20, &no_apps);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(items[hits[0]].tab, "dirs");
+    }
+
+    #[test]
     fn history_tab_orders_by_recency_and_stays_out_of_search() {
         let mut settings = LauncherSettings::default();
         settings.record_launch(crate::settings::LaunchHistoryEntry {
@@ -1449,6 +1765,165 @@ mod tests {
         // 「搜索」选项卡不重复展示历史条目。
         assert!(!titles("新", "search").iter().any(|t| t == "新应用"));
         assert!(!titles("应用", "search").iter().any(|t| t == "新应用"));
+    }
+
+    #[test]
+    fn filename_search_scans_entries_beyond_8000() {
+        // 20,000 条满额索引中，位于末尾的条目也必须参与文件名匹配（不再有 8,000 条扫描上限）。
+        let mut entries: Vec<FileEntry> = (0..20_000)
+            .map(|i| FileEntry {
+                path: format!(r"C:\idx\filler-{i:05}.txt"),
+                name: format!("filler-{i:05}.txt"),
+                size: 1,
+                is_text: false,
+                initials: String::new(),
+                full_pinyin: Vec::new(),
+            })
+            .collect();
+        entries[19_999].name = "deep-target-omega.txt".into();
+        entries[19_999].path = r"C:\idx\deep-target-omega.txt".into();
+
+        let settings = LauncherSettings {
+            search_filenames: true,
+            search_contents: false,
+            ..Default::default()
+        };
+        let hits = search_entries_within(
+            &entries,
+            &settings,
+            "deep-target-omega",
+            Duration::from_secs(5),
+            0,
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.title == "deep-target-omega.txt" && h.tab == "files"),
+            "末尾条目未被检索：{}",
+            hits.len()
+        );
+    }
+
+    #[test]
+    fn content_search_samples_candidates_uniformly() {
+        let base = std::env::temp_dir().join(format!("wanx_content_probe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut entries: Vec<FileEntry> = Vec::new();
+        for i in 0..10 {
+            let path = base.join(format!("file-{i:02}.txt"));
+            let body = if i == 0 || i == 8 { "needle inside" } else { "nothing" };
+            std::fs::write(&path, body).unwrap();
+            entries.push(FileEntry {
+                path: path.to_string_lossy().to_string(),
+                name: format!("file-{i:02}.txt"),
+                size: body.len() as u64,
+                is_text: true,
+                initials: String::new(),
+                full_pinyin: Vec::new(),
+            });
+        }
+        let settings = LauncherSettings {
+            search_filenames: false,
+            search_contents: true,
+            ..Default::default()
+        };
+        // 候选 10 个、探测上限 4：按等距桶中点抽到下标 1、3、6、8，
+        // 末尾段的 file-08 应被命中，开头未抽到的 file-00 不命中。
+        let hits = search_entries_within(
+            &entries,
+            &settings,
+            "needle",
+            Duration::from_secs(5),
+            4,
+        );
+        assert!(hits.iter().any(|h| h.title == "file-08.txt"), "抽样未覆盖后段候选");
+        assert!(hits.iter().all(|h| h.title != "file-00.txt"), "未抽中的候选不应被检索");
+        assert!(hits.iter().all(|h| h.tab == "content"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn content_search_skips_entries_matched_by_filename() {
+        let base = std::env::temp_dir().join(format!("wanx_content_skip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("needle-note.txt");
+        std::fs::write(&path, "needle in body").unwrap();
+        let entries = vec![FileEntry {
+            path: path.to_string_lossy().to_string(),
+            name: "needle-note.txt".into(),
+            size: 14,
+            is_text: true,
+            initials: String::new(),
+            full_pinyin: Vec::new(),
+        }];
+        let settings = LauncherSettings {
+            search_filenames: true,
+            search_contents: true,
+            ..Default::default()
+        };
+        let hits = search_entries_within(&entries, &settings, "needle", Duration::from_secs(5), 8);
+        // 文件名已命中的条目不再进入内容检索，不产生重复结果。
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tab, "files");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn directory_scan_distributes_quota_across_roots() {
+        let base = std::env::temp_dir().join(format!("wanx_dir_quota_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let a = base.join("a");
+        let b = base.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for i in 0..20 {
+            std::fs::write(a.join(format!("a{i:02}.txt")), "x").unwrap();
+        }
+        for i in 0..3 {
+            std::fs::write(b.join(format!("b{i:02}.txt")), "x").unwrap();
+        }
+        let dirs = vec![
+            a.to_string_lossy().to_string(),
+            b.to_string_lossy().to_string(),
+        ];
+        let entries = scan_file_index_with_limit(&dirs, 10, true);
+        assert_eq!(entries.len(), 10);
+        let a_count = entries.iter().filter(|e| e.name.starts_with('a')).count();
+        let b_count = entries.iter().filter(|e| e.name.starts_with('b')).count();
+        // 两目录各 5 条配额；第二个目录仅 3 个文件全部保留，剩余名额由第一个目录溢出池补齐。
+        assert_eq!(b_count, 3, "靠后的小目录不应被靠前目录挤掉");
+        assert_eq!(a_count, 7, "未被使用的配额应由溢出的目录补齐");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn directory_scan_respects_exclude_dev_libs_switch() {
+        let base = std::env::temp_dir().join(format!("wanx_dir_devlibs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("node_modules")).unwrap();
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::create_dir_all(base.join(".pip")).unwrap();
+        std::fs::create_dir_all(base.join(".hidden")).unwrap();
+        std::fs::write(base.join("src").join("main.rs"), "x").unwrap();
+        std::fs::write(base.join("node_modules").join("pkg.js"), "x").unwrap();
+        std::fs::write(base.join(".git").join("config"), "x").unwrap();
+        std::fs::write(base.join(".pip").join("cache.txt"), "x").unwrap();
+        std::fs::write(base.join(".hidden").join("h.txt"), "x").unwrap();
+        let dirs = vec![base.to_string_lossy().to_string()];
+
+        // 默认开启：node_modules / .git / .pip 等开发库目录及其文件不收录。
+        let on = scan_file_index_with_limit(&dirs, 100, true);
+        let names: Vec<&str> = on.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["main.rs"]);
+
+        // 关闭后开发库目录内文件被收录；普通隐藏目录仍跳过。
+        let off = scan_file_index_with_limit(&dirs, 100, false);
+        let mut names: Vec<&str> = off.iter().map(|e| e.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["cache.txt", "config", "main.rs", "pkg.js"]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

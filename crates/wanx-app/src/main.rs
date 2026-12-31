@@ -152,10 +152,28 @@ fn main() {
         return;
     }
     let config = Config::load();
+    // 配置要求以管理员身份启动且当前未提权：释放单实例锁并以管理员身份重启自身；
+    // 用户取消 UAC 或启动失败时重新获取锁并继续普通启动。
+    if config.general.run_as_admin && !wanx_core::autostart::is_elevated() {
+        if let Ok(exe) = std::env::current_exe() {
+            win32::release_single_instance_lock();
+            match win32::launch_elevated(&exe.to_string_lossy()) {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("[WanxTools] 以管理员身份启动失败：{e}");
+                    if !win32::acquire_single_instance_lock() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     // 应用缓存位置：默认运行目录的 cache；旧版配置目录缓存会自动迁移一次。
     config.init_cache();
-    // 同步开机启动注册表项：开启时指向当前 exe，关闭时清除残留记录。
-    if let Err(e) = wanx_core::autostart::apply(config.general.auto_start) {
+    // 同步开机启动项：普通模式写注册表 Run 项，管理员模式写最高权限计划任务。
+    if let Err(e) =
+        wanx_core::autostart::apply(config.general.auto_start, config.general.run_as_admin)
+    {
         eprintln!("[WanxTools] 同步开机启动项失败：{e}");
     }
     let hook = match HotkeyHook::start() {
@@ -245,7 +263,7 @@ fn main() {
             // 仅启动器「快速启动」选项卡注册对应处理器，其余场景自动回落到输入框光标移动。
             KeyBinding::new("left", MoveLeft, None),
             KeyBinding::new("right", MoveRight, None),
-            // 快速启动项 Ctrl+1-9：绑定到启动器上下文，避免中文输入法选字（裸数字）误触发。
+            // 当前选项卡列表项 Ctrl+1-9：绑定到启动器上下文，避免中文输入法选字（裸数字）误触发。
             KeyBinding::new("ctrl-1", QuickLaunch1, Some("WanxLauncher")),
             KeyBinding::new("ctrl-2", QuickLaunch2, Some("WanxLauncher")),
             KeyBinding::new("ctrl-3", QuickLaunch3, Some("WanxLauncher")),
@@ -555,6 +573,9 @@ fn main() {
                                 }
                                 LauncherCommand::AddQuick(item) => {
                                     host::add_quick_item(&win_loop, cx, item);
+                                }
+                                LauncherCommand::AddQuickDir(item) => {
+                                    host::add_quick_dir(&win_loop, cx, item);
                                 }
                                 LauncherCommand::RecordHistory(entry) => {
                                     host::record_launch_history(&win_loop, cx, entry);

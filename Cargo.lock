@@ -5002,7 +5002,9 @@ dependencies = [
  "serde",
  "serde_json",
  "wanx-core",
+ "wanx-hotkey",
  "wanx-ui",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

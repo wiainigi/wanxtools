@@ -55,7 +55,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, DestroyIcon, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
         GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOP, HWND_TOPMOST, ICON_BIG,
+        GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+        ICON_BIG,
         ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LWA_ALPHA, LoadImageW,
         PostMessageW, PrivateExtractIconsW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
         SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
@@ -66,6 +67,10 @@ mod imp {
         WS_THICKFRAME,
     };
     use windows_sys::core::GUID;
+
+    use std::sync::atomic::{AtomicIsize, Ordering as AtomicOrdering};
+    /// 单实例互斥体句柄（0 表示未持有），供提权重启前手动释放。
+    static SINGLE_INSTANCE_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
     /// 光标所在显示器的物理尺寸（monitor：整屏，work：工作区）与有效 DPI。
     #[derive(Clone, Copy)]
@@ -78,9 +83,10 @@ mod imp {
     const DWMWCP_ROUND: u32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
-    /// 当前登录会话内的进程单例锁：基于命名互斥体。
+    /// 当前会话内的进程单例锁：基于命名互斥体。
     /// 返回 true 表示本进程获得锁；已有实例或创建失败时返回 false（调用方静默退出）。
-    /// 句柄刻意不关闭，由操作系统在进程退出时统一回收，避免运行期间锁被提前释放。
+    /// 句柄记录在模块级静态变量中，进程退出时由系统回收；提权重启前可调用
+    /// [`release_single_instance_lock`] 提前释放，让新实例接管。
     pub fn acquire_single_instance_lock() -> bool {
         const NAME: &str = "Local\\WanxTools.SingleInstance.Mutex";
         let name: Vec<u16> = OsStr::new(NAME).encode_wide().chain(Some(0)).collect();
@@ -93,9 +99,16 @@ mod imp {
                 CloseHandle(handle);
                 return false;
             }
-            // HANDLE 是裸指针、无 Drop；不调用 CloseHandle，由进程退出时 OS 回收。
-            let _ = handle;
+            SINGLE_INSTANCE_HANDLE.store(handle as isize, AtomicOrdering::Release);
             true
+        }
+    }
+
+    /// 释放单实例锁（提权重启前调用，使新实例能获得锁）；未持有时无操作。
+    pub fn release_single_instance_lock() {
+        let handle = SINGLE_INSTANCE_HANDLE.swap(0, AtomicOrdering::AcqRel);
+        if handle != 0 {
+            unsafe { CloseHandle(handle as usize as *mut core::ffi::c_void) };
         }
     }
 
@@ -897,6 +910,22 @@ mod imp {
         }
     }
 
+    /// 切换窗口置顶状态，不改变位置、尺寸与激活状态。
+    pub fn set_topmost(hwnd: HWND, topmost: bool) {
+        unsafe {
+            let z = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            SetWindowPos(
+                hwnd,
+                z,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn is_visible(hwnd: HWND) -> bool {
         unsafe { IsWindowVisible(hwnd) != 0 }
     }
@@ -960,6 +989,11 @@ mod imp {
     /// 打开系统「选择文件夹」对话框，用于配置搜索范围目录。
     /// 在独立线程调用时 `owner` 传空，且本函数会自行初始化 COM 套间。
     pub fn pick_folder(owner: HWND) -> Option<String> {
+        pick_folder_with_title(owner, "选择搜索目录")
+    }
+
+    /// 打开系统「选择文件夹」对话框并指定标题，返回所选文件夹路径。
+    pub fn pick_folder_with_title(owner: HWND, title_text: &str) -> Option<String> {
         struct ComInit(i32);
         impl ComInit {
             fn new() -> Self {
@@ -975,7 +1009,7 @@ mod imp {
             }
         }
         let _com = ComInit::new();
-        let title = to_wide("选择搜索目录");
+        let title = to_wide(title_text);
         let mut display = vec![0u16; 260];
         let bi = BROWSEINFOW {
             hwndOwner: owner,
@@ -1850,6 +1884,30 @@ mod imp {
         launch_target(&dir_str)
     }
 
+    /// 以管理员身份（UAC 提权）启动目标程序；成功返回 Ok。
+    pub fn launch_elevated(target: &str) -> Result<(), String> {
+        let wide: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
+        let verb: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if ret as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "无法以管理员身份启动：{target}（ShellExecute 返回 {}）",
+                ret as isize
+            ))
+        }
+    }
+
     /// 通过 ShellExecute 打开应用、快捷方式、文件夹或 URL。
     pub fn launch_target(target: &str) -> Result<(), String> {
         let wide: Vec<u16> = OsStr::new(target).encode_wide().chain(Some(0)).collect();
@@ -1894,15 +1952,16 @@ pub use imp::{
     acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
     app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
     clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
-    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_target,
-    launcher_logical_size, launcher_target_rect, left_button_down, make_borderless_popup,
-    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder, place_hidden,
-    place_hidden_centered, position_overlay_window, primary_layout_metrics,
-    primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
-    set_overlay_tool_window, set_window_alpha, set_window_icon, set_window_opacity,
-    set_window_region, set_window_regions, show_centered, show_overlay_no_activate, show_ready,
-    system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
-    window_rect_logical,
+    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_elevated,
+    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
+    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
+    pick_folder, pick_folder_with_title, place_hidden, place_hidden_centered, position_overlay_window,
+    primary_layout_metrics, primary_work_area_logical, release_single_instance_lock,
+    request_repaint, request_repaint_async, set_high_res_timer, set_overlay_tool_window,
+    set_topmost, set_window_alpha, set_window_icon, set_window_opacity, set_window_region,
+    set_window_regions, show_centered, show_overlay_no_activate, show_ready,
+    system_uses_light_theme,
+    window_client_rect_logical, window_hwnd, window_origin_logical, window_rect_logical,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -1911,6 +1970,12 @@ mod stub {
 
     pub fn acquire_single_instance_lock() -> bool {
         true
+    }
+
+    pub fn release_single_instance_lock() {}
+
+    pub fn launch_elevated(_target: &str) -> Result<(), String> {
+        Err("仅 Windows 支持以管理员身份启动".into())
     }
 
     pub fn window_hwnd(_window: &Window) -> Option<*mut core::ffi::c_void> {
@@ -1930,6 +1995,7 @@ mod stub {
     pub fn nudge_overlay(_hwnd: *mut core::ffi::c_void) {}
     pub fn set_window_alpha(_hwnd: *mut core::ffi::c_void, _opacity: f32) {}
     pub fn set_window_opacity(_hwnd: *mut core::ffi::c_void, _opacity: f32) {}
+    pub fn set_topmost(_hwnd: *mut core::ffi::c_void, _topmost: bool) {}
     pub fn is_visible(_hwnd: *mut core::ffi::c_void) -> bool {
         false
     }
@@ -1960,6 +2026,12 @@ mod stub {
         None
     }
     pub fn pick_folder(_owner: *mut core::ffi::c_void) -> Option<String> {
+        None
+    }
+    pub fn pick_folder_with_title(
+        _owner: *mut core::ffi::c_void,
+        _title: &str,
+    ) -> Option<String> {
         None
     }
     pub fn primary_layout_metrics() -> (i32, i32, i32, i32, f32) {
@@ -2037,11 +2109,14 @@ pub use stub::{
     acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
     app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
     clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
-    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_target,
+    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_elevated,
+    launch_target,
     launcher_logical_size, launcher_target_rect, left_button_down, make_borderless_popup,
-    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder, place_hidden,
+    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder,
+    pick_folder_with_title, place_hidden,
     place_hidden_centered, position_overlay_window, primary_layout_metrics,
-    primary_work_area_logical, request_repaint, request_repaint_async, set_high_res_timer,
+    primary_work_area_logical, release_single_instance_lock, request_repaint,
+    request_repaint_async, set_high_res_timer,
     set_overlay_tool_window, set_window_alpha, set_window_icon, set_window_opacity,
     set_window_region, set_window_regions, show_centered, show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
