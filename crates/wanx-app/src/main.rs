@@ -41,34 +41,85 @@ use wanx_ui::{Palette, win32};
 /// 前台为 WanxTools 自有窗口时暂时撤销键盘原始输入。
 ///
 /// Windows 在本进程注册了键盘 Raw Input 且自有窗口位于前台时，会跳过本进程的
-/// `WH_KEYBOARD_LL` 钩子（Win+V 替换、全局热键等会失效）。后台线程轮询前台窗口，
-/// 属于本进程时暂停键盘 Raw Input，离开后恢复；剪贴板面板抢前台前也会主动暂停。
+/// `WH_KEYBOARD_LL` 钩子（Win+V 替换、全局热键等会失效）。后台线程通过
+/// `EVENT_SYSTEM_FOREGROUND` 系统事件（而非轮询）感知前台切换，前台属于本进程时
+/// 暂停键盘 Raw Input，离开后恢复；剪贴板面板抢前台前也会主动暂停。
+/// 事件驱动在空闲时零 CPU 占用（原实现为 50ms 轮询线程，每秒约 20 次唤醒），
+/// 且前台切换的响应延迟更低；钩子注册失败时回退为轮询以保持行为一致。
 #[cfg(target_os = "windows")]
 fn spawn_foreground_raw_input_watch() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId,
+        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+        GetWindowThreadProcessId, MSG, WINEVENT_OUTOFCONTEXT,
     };
+
+    static PAUSED: AtomicBool = AtomicBool::new(false);
+
+    /// 前台窗口属于本进程则暂停键盘 Raw Input，离开后恢复（按状态去重，仅在变化时调用）。
+    fn sync_foreground_state() {
+        let self_foreground = unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                false
+            } else {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(fg, &mut pid);
+                pid == std::process::id()
+            }
+        };
+        if PAUSED.swap(self_foreground, Ordering::Relaxed) != self_foreground {
+            wanx_keymap::set_keyboard_raw_input_enabled(!self_foreground);
+        }
+    }
+
+    /// `EVENT_SYSTEM_FOREGROUND` 回调：任何前台窗口切换都会触发。
+    unsafe extern "system" fn on_foreground(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        _hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        sync_foreground_state();
+    }
+
     let _ = std::thread::Builder::new()
         .name("wanx-foreground-raw-input".into())
-        .spawn(|| {
-            let self_pid = std::process::id();
-            let mut paused = false;
-            loop {
-                let self_foreground = unsafe {
-                    let fg = GetForegroundWindow();
-                    if fg.is_null() {
-                        false
-                    } else {
-                        let mut pid = 0u32;
-                        GetWindowThreadProcessId(fg, &mut pid);
-                        pid == self_pid
+        .spawn(move || {
+            // 启动时先同步一次初始状态（例如开机自启后直接被唤起主窗口的场景）。
+            sync_foreground_state();
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    std::ptr::null_mut(),
+                    Some(on_foreground),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if !hook.is_null() {
+                // 事件驱动：WINEVENT_OUTOFCONTEXT 回调经本线程消息循环投递，
+                // GetMessageW 无消息时阻塞，空闲零唤醒。
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        DispatchMessageW(&msg);
                     }
-                };
-                if self_foreground != paused {
-                    paused = self_foreground;
-                    wanx_keymap::set_keyboard_raw_input_enabled(!paused);
                 }
-                std::thread::sleep(Duration::from_millis(50));
+            } else {
+                // 钩子注册失败（理论上仅系统资源耗尽）：回退 50ms 轮询，行为不变。
+                loop {
+                    sync_foreground_state();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         });
 }
