@@ -20,6 +20,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Verify tag matches workspace version
+        id: version
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}".TrimStart("v")
@@ -31,6 +32,7 @@ jobs:
           if ($tag -ne $version) {
             throw "Tag v$tag does not match workspace version $version. Bump Cargo.toml first."
           }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Version verified: $version"
 
       - name: Install Rust toolchain
@@ -44,17 +46,44 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package release assets
+      - name: Ensure NSIS is available
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd) { $makensis = $cmd.Source }
+          }
+          if (-not (Test-Path $makensis)) {
+            Write-Host "NSIS not found, installing via Chocolatey..."
+            choco install nsis -y --no-progress
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) {
+            throw "makensis.exe not found"
+          }
+          "MAKENSIS=$makensis" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using $makensis"
+
+      - name: Build x64 setup installer
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/WanxTools.exe dist/WanxTools.exe
-          $zip = "dist/WanXTools-$tag-windows-x64.zip"
-          Compress-Archive -Path dist/WanxTools.exe -DestinationPath $zip -Force
-          Get-FileHash $zip -Algorithm SHA256 |
+          $src = (Resolve-Path "target\release\WanxTools.exe").Path
+          $out = (Resolve-Path "dist").Path
+          & $env:MAKENSIS "/DVERSION=$version" "/DSOURCE_EXE=$src" "/DOUTPUT_DIR=$out" "installer\wanxtools.nsi"
+          if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+          }
+          $setup = "dist\WanXTools_${version}_x64-setup.exe"
+          if (-not (Test-Path $setup)) {
+            throw "Installer not found: $setup"
+          }
+          Get-FileHash $setup -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem dist | Format-Table Name, Length
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -63,5 +92,5 @@ jobs:
           generate_release_notes: true
           draft: false
           files: |
-            dist/WanXTools-${{ github.ref_name }}-windows-x64.zip
+            dist/WanXTools_${{ steps.version.outputs.version }}_x64-setup.exe
             dist/SHA256SUMS.txt

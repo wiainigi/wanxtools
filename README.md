@@ -134,11 +134,19 @@ cargo test --workspace
 
 ## 版本发布
 
-发布由 GitHub Actions 自动完成（`.github/workflows/release.yml`），采用标签驱动：
+发布由 GitHub Actions 自动完成（`.github/workflows/release.yml`），采用标签驱动，发布产物为 64 位安装包 `WanXTools_X.Y.Z_x64-setup.exe`（NSIS 按用户安装到 `%LOCALAPPDATA%\Programs\WanXTools`，无需管理员权限，卸载时可选是否清除配置与数据）：
 
 1. 将 `Cargo.toml` 中 `[workspace.package].version` 更新为目标版本并提交；
-2. 创建与版本号一致的标签（如 `v0.1.0`）并推送到远端：`git tag v0.1.0 && git push origin v0.1.0`；
-3. 工作流在 `windows-latest` 上校验标签与版本号一致后执行 `cargo build --release --locked`，生成 `WanXTools-vX.Y.Z-windows-x64.zip` 与 `SHA256SUMS.txt`，并发布 GitHub Release。
+2. 创建与版本号一致的标签（如 `v0.0.1`）并推送到远端：`git tag v0.0.1 && git push origin v0.0.1`；
+3. 工作流在 `windows-latest` 上校验标签与版本号一致后执行 `cargo build --release --locked`，并用 `installer/wanxtools.nsi` 编译安装包，生成 `WanXTools_X.Y.Z_x64-setup.exe` 与 `SHA256SUMS.txt`，发布 GitHub Release。
+
+本地构建安装包（需安装 NSIS 3）：
+
+```powershell
+cargo build --release
+New-Item -ItemType Directory -Force dist | Out-Null
+makensis /DVERSION=0.0.1 /DSOURCE_EXE="$PWD\target\release\WanxTools.exe" /DOUTPUT_DIR="$PWD\dist" installer\wanxtools.nsi
+```
 
 ## 配置与数据目录
 
@@ -170,6 +178,8 @@ tools/
   wanx-clipboard/ 剪贴板
   wanx-todo/      待办记事
   wanx-shot/      屏幕工具（截图 / 标注 / 贴图 / 录制 / 二维码）与查词工具（词典 / 离线翻译 / 朗读）
+installer/
+  wanxtools.nsi   NSIS 安装包脚本（x64-setup 安装包与卸载程序）
 ```
 
 ## 开发与测试
