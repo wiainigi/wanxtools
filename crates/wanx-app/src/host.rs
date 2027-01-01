@@ -25,6 +25,7 @@ use wanx_todo::{
     editor_target_rect_for,
 };
 use wanx_ui::{Palette, win32};
+use wanx_window::WindowSettings;
 
 pub const SETTINGS_WIDTH: f32 = 1040.0;
 pub const SETTINGS_HEIGHT: f32 = 680.0;
@@ -55,6 +56,8 @@ pub struct HostWindows {
     pub health_service: Arc<Mutex<Option<HealthService>>>,
     /// 已挂载的按键映射服务；None 表示未启用或挂载失败。
     pub keymap_service: Arc<Mutex<Option<KeymapService>>>,
+    /// 已挂载的窗口工具服务；None 表示未启用或挂载失败。
+    pub window_service: Arc<Mutex<Option<wanx_window::WindowService>>>,
     /// 已挂载的剪贴板服务；None 表示未启用或挂载失败。
     pub clipboard_service: Arc<Mutex<Option<ClipboardService>>>,
     /// 待办记事共享状态；None 表示未启用或已卸载。
@@ -250,6 +253,10 @@ pub enum HostEvent {
     /// 按键映射配置变化：运行时更新映射规则。
     SyncKeymap {
         settings: KeymapSettings,
+    },
+    /// 窗口工具配置变化：运行时更新排布 / 辅助开关与触发快捷键、布局与主题。
+    SyncWindow {
+        settings: WindowSettings,
     },
     /// 剪贴板配置变化：运行时更新最大数量、Win+V 替换开关并刷新面板。
     SyncClipboard {
@@ -970,6 +977,40 @@ pub fn unmount_keymap(windows: &HostWindows) {
 /// 按键映射配置变化：更新已挂载服务的映射规则。
 pub fn sync_keymap(windows: &HostWindows, settings: KeymapSettings) {
     if let Ok(guard) = windows.keymap_service.lock() {
+        if let Some(service) = guard.as_ref() {
+            service.update(settings);
+        }
+    }
+}
+
+// ───────────────────────────── 窗口工具 ─────────────────────────────
+
+/// 挂载窗口工具：安装全局鼠标钩子与自绘覆盖层。已挂载时忽略重复请求。
+pub fn mount_window(windows: &HostWindows, settings: WindowSettings) {
+    let Ok(mut guard) = windows.window_service.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    match wanx_window::WindowService::start(settings) {
+        Ok(service) => *guard = Some(service),
+        Err(e) => eprintln!("[WanxTools] 窗口工具启动失败：{e}"),
+    }
+}
+
+/// 卸载窗口工具：移除全局鼠标钩子并关闭覆盖层窗口。
+pub fn unmount_window(windows: &HostWindows) {
+    if let Ok(mut guard) = windows.window_service.lock() {
+        let service = guard.take();
+        drop(guard);
+        drop(service);
+    }
+}
+
+/// 窗口工具配置变化：更新已挂载服务的开关、快捷键、布局与主题；未挂载时不处理。
+pub fn sync_window(windows: &HostWindows, settings: WindowSettings) {
+    if let Ok(guard) = windows.window_service.lock() {
         if let Some(service) = guard.as_ref() {
             service.update(settings);
         }

@@ -13,6 +13,7 @@ members = [
     "tools/wanx-health",
     "tools/wanx-clipboard",
     "tools/wanx-todo",
+    "tools/wanx-window",
 ]
 
 [workspace.package]
@@ -41,6 +42,7 @@ wanx-keymap = { path = "tools/wanx-keymap" }
 wanx-health = { path = "tools/wanx-health" }
 wanx-clipboard = { path = "tools/wanx-clipboard" }
 wanx-todo = { path = "tools/wanx-todo" }
+wanx-window = { path = "tools/wanx-window" }
 
 [profile.dev]
 debug = "line-tables-only"

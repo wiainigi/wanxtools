@@ -3,9 +3,9 @@
 
 use crate::host::{
     HostEvent, HostWindows, hide_settings, mount_clipboard, mount_health, mount_keymap,
-    mount_launcher, mount_mouse, mount_shot, mount_stats, mount_todo, unmount_clipboard,
-    unmount_health, unmount_keymap, unmount_launcher, unmount_mouse, unmount_shot, unmount_stats,
-    unmount_todo,
+    mount_launcher, mount_mouse, mount_shot, mount_stats, mount_todo, mount_window,
+    unmount_clipboard, unmount_health, unmount_keymap, unmount_launcher, unmount_mouse,
+    unmount_shot, unmount_stats, unmount_todo, unmount_window,
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners,
@@ -189,6 +189,16 @@ fn tool_quick_toggles(id: &str) -> &'static [QuickToggle] {
             field: KEYMAP_ECHO_FIELD,
             label: "按键回显",
         }],
+        wanx_window::TOOL_ID => &[
+            QuickToggle {
+                field: "arrange",
+                label: "窗口排布",
+            },
+            QuickToggle {
+                field: "assist",
+                label: "窗口辅助",
+            },
+        ],
         wanx_clipboard::TOOL_ID => &[QuickToggle {
             field: "replace_win_v",
             label: "替换 Win+V 热键",
@@ -314,6 +324,13 @@ enum KeymapCaptureField {
     SingleTo,
     ComboFrom,
     ComboTo,
+}
+
+/// 窗口工具正在录制的触发快捷键字段。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowCaptureField {
+    ArrangeHotkey,
+    AssistHotkey,
 }
 
 fn scrollbar_geometry(scroll: &ScrollHandle) -> Option<ScrollbarGeometry> {
@@ -604,6 +621,10 @@ pub struct SettingsView {
     keymap_combo_to: Vec<String>,
     /// 本次按键检测中最近一次按键所属的键盘（本机 / 外部）。
     keymap_device: Option<String>,
+    /// 窗口工具正在录制的触发快捷键字段（None 表示未录制窗口工具快捷键）。
+    window_capture: Option<WindowCaptureField>,
+    /// 窗口工具纯修饰键录制的防抖版本号（修饰键变化时递增，用于取消过期确认）。
+    capture_mod_gen: u64,
     /// 进入检测时记录的 CapsLock 状态，用于识别 CapsLock 按键切换。
     capture_last_capslock: bool,
     /// 检测期间已按下、尚未与主键组合的修饰键（松开后作为独立修饰键被检测）。
@@ -658,6 +679,8 @@ pub struct SettingsView {
     scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     scrollbar_hover: bool,
     scrollbar_drag: Option<ScrollbarDrag>,
+    /// 左侧菜单区域纵向滚动句柄（工具设置项较多时可上下滚动）。
+    sidebar_scroll: ScrollHandle,
     /// 剪贴板设置弹窗右侧列表的滚动句柄与自绘滚动条状态。
     clip_settings_scroll: ScrollHandle,
     clip_scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -791,6 +814,8 @@ impl SettingsView {
                 keymap_combo_from: Vec::new(),
                 keymap_combo_to: Vec::new(),
                 keymap_device: None,
+                window_capture: None,
+                capture_mod_gen: 0,
                 capture_last_capslock: false,
                 capture_mod_held: Vec::new(),
                 clipboard_phrase_input,
@@ -831,6 +856,7 @@ impl SettingsView {
                 scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
                 scrollbar_hover: false,
                 scrollbar_drag: None,
+                sidebar_scroll: ScrollHandle::new(),
                 clip_settings_scroll: ScrollHandle::new(),
                 clip_scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
                 clip_scrollbar_hover: false,
@@ -911,6 +937,10 @@ impl SettingsView {
         let _ = self.tx.send(HostEvent::SyncTodo {
             settings: todo_settings(&self.config),
             palette: self.palette,
+        });
+        // 窗口工具自绘覆盖层（顶部感应条 / 布局选择 / 扩展菜单）配色跟随主题。
+        let _ = self.tx.send(HostEvent::SyncWindow {
+            settings: window_settings(&self.config),
         });
     }
 
@@ -1018,6 +1048,7 @@ impl SettingsView {
         self.capture_open = false;
         self.capture_error = None;
         self.keymap_capture = None;
+        self.window_capture = None;
         self.capture_mod_held.clear();
         wanx_hotkey::set_capture_mode(false);
         wanx_keymap::set_capture_mode(false);
@@ -1138,6 +1169,38 @@ impl SettingsView {
         cx.stop_propagation();
         let ks = &event.keystroke;
         let key = ks.key.to_ascii_lowercase();
+        if let Some(field) = self.window_capture {
+            if key == "escape" || key == "esc" {
+                self.cancel_shortcut_capture(cx);
+                return;
+            }
+            if is_modifier_key(&key) {
+                // 纯修饰键由 modifiers_changed 延时确认。
+                return;
+            }
+            let mut parts: Vec<String> = Vec::new();
+            if ks.modifiers.control {
+                parts.push("ctrl".into());
+            }
+            if ks.modifiers.alt {
+                parts.push("alt".into());
+            }
+            if ks.modifiers.shift {
+                parts.push("shift".into());
+            }
+            if ks.modifiers.platform {
+                parts.push("win".into());
+            }
+            parts.push(key);
+            match wanx_window::trigger_from_keys(&parts) {
+                Ok(canonical) => self.apply_window_hotkey(field, canonical, cx),
+                Err(e) => {
+                    self.capture_error = Some(e);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         if self.keymap_capture.is_some() {
             if is_modifier_key(&key) {
                 return;
@@ -1243,7 +1306,48 @@ impl SettingsView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.capture_open || self.keymap_capture.is_none() {
+        if !self.capture_open {
+            return;
+        }
+        if let Some(field) = self.window_capture {
+            // 纯修饰键录制：记录当前按下的修饰键组合，稳定按下约 650ms 后确认为触发快捷键；
+            // 期间按下普通键会直接进入组合键录制，收起修饰键会取消本次确认。
+            let mut parts: Vec<String> = Vec::new();
+            if event.modifiers.control {
+                parts.push("ctrl".into());
+            }
+            if event.modifiers.alt {
+                parts.push("alt".into());
+            }
+            if event.modifiers.shift {
+                parts.push("shift".into());
+            }
+            if event.modifiers.platform {
+                parts.push("win".into());
+            }
+            let seq = self.capture_mod_gen.wrapping_add(1);
+            self.capture_mod_gen = seq;
+            if parts.is_empty() {
+                return;
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(650))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.capture_open
+                        && this.window_capture == Some(field)
+                        && this.capture_mod_gen == seq
+                        && let Ok(canonical) = wanx_window::trigger_from_keys(&parts)
+                    {
+                        this.apply_window_hotkey(field, canonical, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.keymap_capture.is_none() {
             return;
         }
         let on = event.capslock.on;
@@ -1978,6 +2082,13 @@ impl SettingsView {
                 unmount_todo(&self.host, cx);
             }
         }
+        if id == wanx_window::TOOL_ID {
+            if enabled {
+                mount_window(&self.host, window_settings(&self.config));
+            } else {
+                unmount_window(&self.host);
+            }
+        }
         self.persist(cx);
         // 卡片在「已开启 / 未开启」分组间迁移，登记位移补位动画。
         self.schedule_tool_group_move(cx);
@@ -2110,6 +2221,7 @@ impl SettingsView {
                     self.toggle_keymap_echo(cx);
                 }
             }
+            wanx_window::TOOL_ID => self.toggle_window_bool(field, cx),
             wanx_clipboard::TOOL_ID => self.toggle_clipboard_bool(field, cx),
             wanx_shot::TOOL_ID => self.toggle_shot_bool(field, cx),
             wanx_todo::TOOL_ID => self.toggle_todo_bool(field, cx),
@@ -2169,6 +2281,14 @@ impl SettingsView {
                 }
             }
             wanx_keymap::TOOL_ID => keymap_settings(&self.config).key_echo_enabled,
+            wanx_window::TOOL_ID => {
+                let ws = window_settings(&self.config);
+                match field {
+                    "arrange" => ws.arrange_enabled,
+                    "assist" => ws.assist_enabled,
+                    _ => false,
+                }
+            }
             wanx_clipboard::TOOL_ID => clipboard_settings(&self.config).replace_win_v,
             wanx_shot::TOOL_ID => {
                 let ss = shot_settings(&self.config);
@@ -2415,6 +2535,355 @@ impl SettingsView {
             item.enabled = !item.enabled;
             self.commit_keymap(ks, cx);
         }
+    }
+
+    /// 提交窗口工具配置：规范化后写盘并同步到已挂载的钩子与覆盖层服务。
+    fn commit_window(&mut self, ws: wanx_window::WindowSettings, cx: &mut Context<Self>) {
+        let mut ws = ws;
+        ws.sanitize();
+        let mut tool = self.config.tool(wanx_window::TOOL_ID);
+        tool.settings = ws.to_value();
+        self.config.set_tool(wanx_window::TOOL_ID, tool);
+        self.persist(cx);
+        let _ = self.tx.send(HostEvent::SyncWindow { settings: ws });
+    }
+
+    /// 切换窗口工具的布尔设置（窗口排布 / 窗口辅助）。
+    fn toggle_window_bool(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        let mut ws = window_settings(&self.config);
+        match field {
+            "arrange" => ws.arrange_enabled = !ws.arrange_enabled,
+            "assist" => ws.assist_enabled = !ws.assist_enabled,
+            _ => return,
+        }
+        self.commit_window(ws, cx);
+    }
+
+    /// 切换某套窗口布局是否在顶部排布条中展示（至少保留一套）。
+    fn toggle_window_layout(&mut self, kind: wanx_window::LayoutKind, cx: &mut Context<Self>) {
+        let mut ws = window_settings(&self.config);
+        let id = kind.id();
+        if ws.layouts.iter().any(|x| x == id) {
+            if ws.layouts.len() <= 1 {
+                return;
+            }
+            ws.layouts.retain(|x| x != id);
+        } else {
+            ws.layouts.push(id.to_string());
+        }
+        self.commit_window(ws, cx);
+    }
+
+    /// 恢复展示全部窗口布局。
+    fn reset_window_layouts(&mut self, cx: &mut Context<Self>) {
+        let mut ws = window_settings(&self.config);
+        ws.layouts = wanx_window::LayoutKind::ALL
+            .iter()
+            .map(|k| k.id().to_string())
+            .collect();
+        self.commit_window(ws, cx);
+    }
+
+    /// 提交窗口工具触发快捷键（校验与另一项不冲突）。
+    fn apply_window_hotkey(
+        &mut self,
+        field: WindowCaptureField,
+        canonical: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ws = window_settings(&self.config);
+        let conflict = match field {
+            WindowCaptureField::ArrangeHotkey => ws.assist_hotkey == canonical,
+            WindowCaptureField::AssistHotkey => ws.arrange_hotkey == canonical,
+        };
+        if conflict {
+            self.capture_error = Some("与另一项快捷键冲突，请重新按下".into());
+            cx.notify();
+            return;
+        }
+        match field {
+            WindowCaptureField::ArrangeHotkey => ws.arrange_hotkey = canonical,
+            WindowCaptureField::AssistHotkey => ws.assist_hotkey = canonical,
+        }
+        self.capture_open = false;
+        self.window_capture = None;
+        self.capture_error = None;
+        wanx_hotkey::set_capture_mode(false);
+        wanx_keymap::set_capture_mode(false);
+        self.commit_window(ws, cx);
+        cx.notify();
+        self.repaint();
+    }
+
+    /// 将窗口工具的触发快捷键恢复默认值。
+    fn reset_window_hotkey(&mut self, field: WindowCaptureField, cx: &mut Context<Self>) {
+        let mut ws = window_settings(&self.config);
+        match field {
+            WindowCaptureField::ArrangeHotkey => {
+                ws.arrange_hotkey = wanx_window::ARRANGE_HOTKEY_DEFAULT.to_string();
+            }
+            WindowCaptureField::AssistHotkey => {
+                ws.assist_hotkey = wanx_window::ASSIST_HOTKEY_DEFAULT.to_string();
+            }
+        }
+        self.commit_window(ws, cx);
+    }
+
+    /// 进入窗口工具触发快捷键录制状态。
+    fn begin_window_hotkey_capture(
+        &mut self,
+        field: WindowCaptureField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.window_capture = Some(field);
+        self.keymap_capture = None;
+        self.capture_open = true;
+        self.capture_error = None;
+        self.error = None;
+        wanx_hotkey::set_capture_mode(true);
+        wanx_keymap::set_capture_mode(true);
+        wanx_keymap::set_printscreen_intercept(false);
+        window.focus(&self.capture_focus, cx);
+        cx.notify();
+        self.repaint();
+    }
+
+    /// 渲染窗口工具设置页：窗口排布（含布局示意图）与窗口辅助两张卡片。
+    fn render_window_tool(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let ws = window_settings(&self.config);
+        let hotkey_chip = |id: &'static str,
+                           capturing: bool,
+                           label: String,
+                           cx: &mut Context<SettingsView>,
+                           field: WindowCaptureField|
+         -> Stateful<Div> {
+            div()
+                .id(id)
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(RADIUS))
+                .bg(rgb(if capturing { p.accent } else { p.panel_2 }))
+                .border_1()
+                .border_color(rgb(p.border_hi))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(rgb(if capturing { p.bg } else { p.text }))
+                .child(if capturing {
+                    "请按下快捷键…".to_string()
+                } else {
+                    label
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.begin_window_hotkey_capture(field, window, cx);
+                }))
+        };
+        let hotkey_field_row = |title: &'static str,
+                                desc: &'static str,
+                                chip_id: &'static str,
+                                reset_id: &'static str,
+                                label: String,
+                                capturing: bool,
+                                field: WindowCaptureField,
+                                cx: &mut Context<SettingsView>|
+         -> Div {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().text_size(px(12.)).text_color(rgb(p.text)).child(title))
+                        .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(desc)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(hotkey_chip(chip_id, capturing, label, cx, field))
+                        .child(small_button(reset_id, "重置", &p, cx, move |this, _w, cx| {
+                            this.reset_window_hotkey(field, cx)
+                        })),
+                )
+        };
+
+        // ── 窗口排布卡片 ──
+        let arrange_capturing = self.window_capture == Some(WindowCaptureField::ArrangeHotkey);
+        let arrange_hotkey = wanx_window::trigger_label(&ws.arrange_hotkey);
+        let mut layout_grid = div().w_full().flex().flex_wrap().gap(px(10.));
+        for kind in wanx_window::LayoutKind::ALL {
+            let enabled = ws.layout_enabled(kind);
+            // 示意图：按布局比例在 96×60 缩略图中摆放各小区域，启用时以强调色展示。
+            let mut mini = div()
+                .relative()
+                .w(px(96.))
+                .h(px(60.))
+                .rounded(px(RADIUS))
+                .bg(rgb(p.bg))
+                .border_1()
+                .border_color(rgb(p.border));
+            for z in kind.zones() {
+                let x = (z.x * 96.0).round() as f32 + 2.0;
+                let y = (z.y * 60.0).round() as f32 + 2.0;
+                let w = ((z.w * 96.0).round() as f32 - 4.0).max(2.0);
+                let h = ((z.h * 60.0).round() as f32 - 4.0).max(2.0);
+                mini = mini.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(RADIUS))
+                        .bg(rgb(if enabled { p.accent } else { p.panel_3 })),
+                );
+            }
+            let layout_card = div()
+                .id(SharedString::from(format!("window-layout-{}", kind.id())))
+                .w(px(108.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(RADIUS))
+                .border_1()
+                .border_color(rgb(if enabled { p.accent } else { p.border }))
+                .bg(rgb(if enabled { p.panel_2 } else { p.panel }))
+                .px(px(4.))
+                .py(px(6.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                    this.toggle_window_layout(kind, cx);
+                }))
+                .child(mini);
+            layout_grid = layout_grid.child(layout_card);
+        }
+        let enabled_count = ws.enabled_layouts().len();
+        let arrange_card = card(
+            &p,
+            "窗口排布",
+            "按住触发快捷键拖动窗口时才显示布局区域；拖到顶部感应条后横向展开全部已启用布局示意（不显示布局名称），拖到某套布局的小区域后松开鼠标，窗口即按该区域排布。",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(toggle_row(
+                    "window-arrange-enabled",
+                    "窗口排布",
+                    "默认关闭；开启后按住触发快捷键并拖动窗口才会显示布局区域",
+                    ws.arrange_enabled,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_window_bool("arrange", cx),
+                ))
+                .child(hotkey_field_row(
+                    "触发快捷键",
+                    "默认 Shift（允许自定义，可为纯修饰键）；按住后拖动窗口才显示布局区域",
+                    "window-arrange-hotkey",
+                    "window-arrange-hotkey-reset",
+                    arrange_hotkey,
+                    arrange_capturing,
+                    WindowCaptureField::ArrangeHotkey,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.muted))
+                                .child(format!(
+                                    "布局选择（点击开关；已启用 {enabled_count}/{} 套）",
+                                    wanx_window::LayoutKind::ALL.len()
+                                )),
+                        )
+                        .child(small_button(
+                            "window-layouts-all",
+                            "全部启用",
+                            &p,
+                            cx,
+                            |this, _w, cx| this.reset_window_layouts(cx),
+                        )),
+                )
+                .child(layout_grid),
+        );
+
+        // ── 窗口辅助卡片 ──
+        let assist_capturing = self.window_capture == Some(WindowCaptureField::AssistHotkey);
+        let assist_hotkey = wanx_window::trigger_label(&ws.assist_hotkey);
+        let feature = |title: &str, desc: &str| -> Div {
+            div()
+                .w_full()
+                .rounded(px(RADIUS))
+                .bg(rgb(p.panel_2))
+                .px(px(10.))
+                .py(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_size(px(12.)).text_color(rgb(p.text)).child(title.to_string()))
+                .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(desc.to_string()))
+        };
+        let assist_card = card(
+            &p,
+            "窗口辅助",
+            "任意拖动、任意缩放与窗口扩展菜单共用同一个开关与统一快捷键；必须按住快捷键才会触发。",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(toggle_row(
+                    "window-assist-enabled",
+                    "窗口辅助",
+                    "默认开启；统一控制任意拖动、任意缩放与窗口扩展菜单",
+                    ws.assist_enabled,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_window_bool("assist", cx),
+                ))
+                .child(hotkey_field_row(
+                    "统一快捷键",
+                    "默认 Alt + Win（允许自定义）；按住后左键拖动 / 右键缩放 / 中键菜单",
+                    "window-assist-hotkey",
+                    "window-assist-hotkey-reset",
+                    assist_hotkey,
+                    assist_capturing,
+                    WindowCaptureField::AssistHotkey,
+                    cx,
+                ))
+                .child(feature(
+                    "任意拖动",
+                    "按住快捷键后在窗口中按鼠标左键拖动，可将窗口移动到任意位置",
+                ))
+                .child(feature(
+                    "任意缩放",
+                    "按住快捷键后按鼠标右键拖动，按窗口九宫格区域缩放：左上固定右下、左中固定右边，其余方向同理",
+                ))
+                .child(feature(
+                    "窗口扩展菜单",
+                    "按住快捷键后按鼠标中键弹出菜单：窗口置顶、窗口透明度（不透明、10%–90%）、聚焦窗口、桌面居中、|、安装位置、最大化、最小化、结束进程（需二次确认）、|、无操作；二级菜单失去焦点时即时销毁",
+                )),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(arrange_card)
+            .child(assist_card)
     }
 
     /// 提交待办记事配置：写盘并同步到已挂载的胶囊与面板。
@@ -4129,14 +4598,8 @@ impl SettingsView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
-        let mut sidebar = div()
-            .w(px(210.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .p(px(12.))
-            .bg(rgb(p.panel));
+        // 菜单内容放入独立纵向滚动区，工具设置项较多时可上下滚动查看底部条目。
+        let mut sidebar = div().flex().flex_col().gap(px(16.)).p(px(12.));
 
         let menu_item =
             |id: String, label: &str, selected: bool, cx: &mut Context<Self>| -> Stateful<Div> {
@@ -4209,7 +4672,25 @@ impl SettingsView {
                     tool_block.child(menu_item(id.clone(), meta.name, self.menu == id, cx));
             }
         }
-        sidebar.child(tool_block)
+        sidebar = sidebar.child(tool_block);
+        div()
+            .w(px(210.))
+            .h_full()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .bg(rgb(p.panel))
+            .child(
+                div()
+                    .id("settings-sidebar-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
+                    .pb(px(8.))
+                    .child(sidebar),
+            )
     }
 
     fn render_right(&self, cx: &mut Context<Self>) -> Div {
@@ -4260,6 +4741,8 @@ impl SettingsView {
                 self.render_health(cx)
             } else if tool_id == wanx_keymap::TOOL_ID {
                 self.render_keymap(cx)
+            } else if tool_id == wanx_window::TOOL_ID {
+                self.render_window_tool(cx)
             } else if tool_id == wanx_clipboard::TOOL_ID {
                 self.render_clipboard(cx)
             } else if tool_id == wanx_todo::TOOL_ID {
@@ -6049,7 +6532,16 @@ impl SettingsView {
             return div().id("shortcut-capture-empty");
         }
         let p = self.palette;
-        let (title, desc) = match self.keymap_capture {
+        let (title, desc) = match self.window_capture {
+            Some(WindowCaptureField::ArrangeHotkey) => (
+                "录制窗口排布快捷键",
+                "按下快捷键组合；可只按修饰键（如 Shift），停留片刻自动确认；Esc 取消",
+            ),
+            Some(WindowCaptureField::AssistHotkey) => (
+                "录制窗口辅助快捷键",
+                "按下快捷键组合；可只按修饰键（如 Win+Alt），停留片刻自动确认；Esc 取消",
+            ),
+            None => match self.keymap_capture {
             Some(KeymapCaptureField::SingleFrom) => (
                 "检测单键映射的源按键",
                 "请直接按下要映射的按键；点击空白处或「取消」退出",
@@ -6067,6 +6559,7 @@ impl SettingsView {
                 "请按下目标按键或组合键（如 Ctrl+C）；点击空白处或「取消」退出",
             ),
             None => ("等待按下快捷键", "按 Esc 取消"),
+            },
         };
         let mut dialog = div()
             .rounded(px(RADIUS))
@@ -9876,6 +10369,14 @@ fn keymap_settings(config: &Config) -> wanx_keymap::KeymapSettings {
     ks.theme_dark = palette.bg < 0x800000;
     ks.theme_accent = palette.accent;
     ks
+}
+
+fn window_settings(config: &Config) -> wanx_window::WindowSettings {
+    let mut ws = wanx_window::WindowSettings::from_value(&config.tool(wanx_window::TOOL_ID).settings);
+    let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+    ws.theme_dark = palette.bg < 0x800000;
+    ws.theme_accent = palette.accent;
+    ws
 }
 
 fn clipboard_settings(config: &Config) -> wanx_clipboard::ClipboardSettings {

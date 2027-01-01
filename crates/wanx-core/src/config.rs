@@ -189,6 +189,16 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         hidden: false,
     },
     ToolMeta {
+        id: "window_tool",
+        name: "窗口工具",
+        group: "工具设置",
+        description: "窗口排布（拖动窗口到屏幕顶部选择布局）、任意拖动与缩放、窗口扩展菜单",
+        default_shortcut: None,
+        default_enabled: true,
+        cache_dir: "wanx-window",
+        hidden: false,
+    },
+    ToolMeta {
         id: "clipboard_tool",
         name: "剪贴板",
         group: "工具设置",

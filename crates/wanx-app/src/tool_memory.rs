@@ -33,6 +33,7 @@ pub(crate) fn compute_tool_memory(
             wanx_stats::TOOL_ID => estimate_stats(host),
             wanx_health::TOOL_ID => TOOL_BASE_BYTES + 128 * 1024,
             wanx_keymap::TOOL_ID => TOOL_BASE_BYTES + wanx_keymap::memory_estimate_bytes(),
+            wanx_window::TOOL_ID => TOOL_BASE_BYTES + estimate_window(host),
             wanx_clipboard::TOOL_ID => TOOL_BASE_BYTES + wanx_clipboard::memory_estimate_bytes(),
             wanx_todo::TOOL_ID => estimate_todo(host),
             wanx_shot::TOOL_ID => estimate_shot(host),
@@ -84,6 +85,14 @@ fn estimate_shot(host: &HostWindows) -> u64 {
         .and_then(|g| g.as_ref().map(|s| s.memory_estimate_bytes()))
         .unwrap_or(0);
     TOOL_BASE_BYTES.saturating_add(engine)
+}
+
+fn estimate_window(host: &HostWindows) -> u64 {
+    host.window_service
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.memory_estimate_bytes()))
+        .unwrap_or(0)
 }
 
 fn estimate_todo(host: &HostWindows) -> u64 {

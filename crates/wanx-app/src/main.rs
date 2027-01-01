@@ -369,6 +369,15 @@ fn main() {
             keymap_settings.theme_accent = palette.accent;
             host::mount_keymap(&windows, keymap_settings);
         }
+        if config.is_enabled(wanx_window::TOOL_ID) {
+            let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
+            let mut window_settings = wanx_window::WindowSettings::from_value(
+                &config.tool(wanx_window::TOOL_ID).settings,
+            );
+            window_settings.theme_dark = palette.bg < 0x800000;
+            window_settings.theme_accent = palette.accent;
+            host::mount_window(&windows, window_settings);
+        }
         if config.is_enabled(wanx_clipboard::TOOL_ID) {
             let clipboard_settings = wanx_clipboard::ClipboardSettings::from_value(
                 &config.tool(wanx_clipboard::TOOL_ID).settings,
@@ -647,6 +656,9 @@ fn main() {
                             }
                             HostEvent::SyncKeymap { settings } => {
                                 host::sync_keymap(&win_loop, settings);
+                            }
+                            HostEvent::SyncWindow { settings } => {
+                                host::sync_window(&win_loop, settings);
                             }
                             HostEvent::SyncClipboard { settings } => {
                                 host::sync_clipboard(&win_loop, settings);
