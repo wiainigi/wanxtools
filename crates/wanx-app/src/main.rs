@@ -10,6 +10,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod host;
+mod hotkey_def_editor;
+mod hotkey_defs_popup;
 mod settings_view;
 mod tool_memory;
 mod tray;
@@ -542,6 +544,8 @@ fn main() {
                                     host::trigger_shot_translate_panel(&win_loop);
                                 } else if tool_id == wanx_clipboard::TOOL_ID {
                                     host::toggle_clipboard(&win_loop);
+                                } else if tool_id == "keymap_show_defs" {
+                                    host::toggle_keymap_defs_popup(&win_loop, cx);
                                 }
                             }
                             HostEvent::ClickOutside => host::hide_launcher(&win_loop),

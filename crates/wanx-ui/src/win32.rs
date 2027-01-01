@@ -35,7 +35,8 @@ mod imp {
     };
     use windows_sys::Win32::UI::Controls::Dialogs::{
         CC_ENABLEHOOK, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, GetOpenFileNameW,
-        OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     use windows_sys::Win32::UI::HiDpi::{
         GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
@@ -56,11 +57,10 @@ mod imp {
         BringWindowToTop, DestroyIcon, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
         GetCursorPos, GetForegroundWindow, GetIconInfo, GetSystemMetrics, GetWindowLongPtrW,
         GetWindowRect, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-        ICON_BIG,
-        ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LWA_ALPHA, LoadImageW,
-        PostMessageW, PrivateExtractIconsW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-        SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+        ICON_BIG, ICON_SMALL, ICONINFO, IMAGE_ICON, IsWindowVisible, LR_DEFAULTCOLOR, LWA_ALPHA,
+        LoadImageW, PostMessageW, PrivateExtractIconsW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+        SM_CYSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
         WM_ACTIVATE, WM_CLOSE, WM_INITDIALOG, WM_SETICON, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
         WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
@@ -371,6 +371,48 @@ mod imp {
             (m.work.right - m.work.left) as f32 / scale,
             (m.work.bottom - m.work.top) as f32 / scale,
         )
+    }
+
+    /// 前台窗口所在显示器的工作区逻辑矩形（前台不可用时回退光标所在显示器）：
+    /// 返回 `(x, y, width, height)`，用于把弹窗居中到「当前操作的屏幕」。
+    pub fn active_work_area_logical() -> (f32, f32, f32, f32) {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let monitor = if !fg.is_null() {
+                MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+            } else {
+                let mut cursor = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut cursor);
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+            };
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let work = if GetMonitorInfoW(monitor, &mut info) != 0 {
+                info.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                }
+            };
+            let mut dx: u32 = 0;
+            let mut dy: u32 = 0;
+            let dpi =
+                if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+                    dx
+                } else {
+                    GetDpiForSystem().max(96)
+                };
+            let scale = (dpi as f32 / 96.0).max(1.0);
+            (
+                work.left as f32 / scale,
+                work.top as f32 / scale,
+                (work.right - work.left) as f32 / scale,
+                (work.bottom - work.top) as f32 / scale,
+            )
+        }
     }
 
     /// 按逻辑坐标将无边框浮窗定位到主显示器（置顶、不激活）。
@@ -913,7 +955,11 @@ mod imp {
     /// 切换窗口置顶状态，不改变位置、尺寸与激活状态。
     pub fn set_topmost(hwnd: HWND, topmost: bool) {
         unsafe {
-            let z = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let z = if topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
             SetWindowPos(
                 hwnd,
                 z,
@@ -962,12 +1008,18 @@ mod imp {
 
     /// 打开系统「选择文件」对话框，用于添加自选应用程序。
     pub fn pick_file(owner: HWND) -> Option<String> {
+        pick_file_with_filter(
+            owner,
+            "选择应用程序",
+            "应用程序与快捷方式\0*.exe;*.lnk;*.bat;*.cmd\0所有文件\0*.*\0\0",
+        )
+    }
+
+    /// 打开系统「选择文件」对话框并指定标题与过滤器（`标题\0模式\0标题\0模式\0\0`）。
+    pub fn pick_file_with_filter(owner: HWND, title_text: &str, filter: &str) -> Option<String> {
         let mut buf = vec![0u16; 1024];
-        let filter: Vec<u16> =
-            OsStr::new("应用程序与快捷方式\0*.exe;*.lnk;*.bat;*.cmd\0所有文件\0*.*\0\0")
-                .encode_wide()
-                .collect();
-        let title = to_wide("选择应用程序");
+        let filter: Vec<u16> = OsStr::new(filter).encode_wide().collect();
+        let title = to_wide(title_text);
         let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         ofn.hwndOwner = owner;
@@ -977,6 +1029,41 @@ mod imp {
         ofn.lpstrTitle = title.as_ptr();
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
         if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let path: String = String::from_utf16_lossy(&buf[..end]);
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// 打开系统「另存为」对话框：`default_name` 为默认文件名，`default_ext` 为用户
+    /// 未输入扩展名时自动补全的扩展名（如 "json"）。返回所选保存路径。
+    pub fn save_file(
+        owner: HWND,
+        title_text: &str,
+        default_name: &str,
+        default_ext: &str,
+        filter: &str,
+    ) -> Option<String> {
+        let mut buf = vec![0u16; 1024];
+        let seed: Vec<u16> = OsStr::new(default_name).encode_wide().collect();
+        let seed_len = seed.len().min(buf.len() - 1);
+        buf[..seed_len].copy_from_slice(&seed[..seed_len]);
+        let filter: Vec<u16> = OsStr::new(filter).encode_wide().collect();
+        let title = to_wide(title_text);
+        let ext = to_wide(default_ext);
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrDefExt = ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if unsafe { GetSaveFileNameW(&mut ofn) } != 0 {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             let path: String = String::from_utf16_lossy(&buf[..end]);
             if !path.is_empty() {
@@ -1957,18 +2044,18 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
-    app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
+    acquire_single_instance_lock, active_work_area_logical, app_icon_cached, app_icon_cached_png,
+    app_icon_handle, app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
     clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
     foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_elevated,
     launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
     make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
-    pick_folder, pick_folder_with_title, place_hidden, place_hidden_centered, position_overlay_window,
-    primary_layout_metrics, primary_work_area_logical, release_single_instance_lock,
-    request_repaint, request_repaint_async, set_high_res_timer, set_overlay_tool_window,
-    set_topmost, set_window_alpha, set_window_icon, set_window_opacity, set_window_region,
-    set_window_regions, show_centered, show_overlay_no_activate, show_ready,
-    system_uses_light_theme,
+    pick_file_with_filter, pick_folder, pick_folder_with_title, place_hidden,
+    place_hidden_centered, position_overlay_window, primary_layout_metrics,
+    primary_work_area_logical, release_single_instance_lock, request_repaint,
+    request_repaint_async, save_file, set_high_res_timer, set_overlay_tool_window, set_topmost,
+    set_window_alpha, set_window_icon, set_window_opacity, set_window_region, set_window_regions,
+    show_centered, show_overlay_no_activate, show_ready, system_uses_light_theme,
     window_client_rect_logical, window_hwnd, window_origin_logical, window_rect_logical,
 };
 
@@ -2033,13 +2120,26 @@ mod stub {
     pub fn pick_file(_owner: *mut core::ffi::c_void) -> Option<String> {
         None
     }
+    pub fn pick_file_with_filter(
+        _owner: *mut core::ffi::c_void,
+        _title: &str,
+        _filter: &str,
+    ) -> Option<String> {
+        None
+    }
+    pub fn save_file(
+        _owner: *mut core::ffi::c_void,
+        _title: &str,
+        _default_name: &str,
+        _default_ext: &str,
+        _filter: &str,
+    ) -> Option<String> {
+        None
+    }
     pub fn pick_folder(_owner: *mut core::ffi::c_void) -> Option<String> {
         None
     }
-    pub fn pick_folder_with_title(
-        _owner: *mut core::ffi::c_void,
-        _title: &str,
-    ) -> Option<String> {
+    pub fn pick_folder_with_title(_owner: *mut core::ffi::c_void, _title: &str) -> Option<String> {
         None
     }
     pub fn primary_layout_metrics() -> (i32, i32, i32, i32, f32) {
@@ -2061,6 +2161,9 @@ mod stub {
     pub fn set_window_regions(_hwnd: *mut core::ffi::c_void, _rects: &[(i32, i32, i32, i32)]) {}
     pub fn set_overlay_tool_window(_hwnd: *mut core::ffi::c_void, _no_activate: bool) {}
     pub fn show_overlay_no_activate(_hwnd: *mut core::ffi::c_void) {}
+    pub fn active_work_area_logical() -> (f32, f32, f32, f32) {
+        (0.0, 0.0, 1920.0, 1040.0)
+    }
     pub fn foreground_is(_hwnd: *mut core::ffi::c_void) -> bool {
         false
     }
@@ -2114,17 +2217,15 @@ mod stub {
 
 #[cfg(not(target_os = "windows"))]
 pub use stub::{
-    acquire_single_instance_lock, app_icon_cached, app_icon_cached_png, app_icon_handle,
-    app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
+    acquire_single_instance_lock, active_work_area_logical, app_icon_cached, app_icon_cached_png,
+    app_icon_handle, app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
     clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
     foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_elevated,
-    launch_target,
-    launcher_logical_size, launcher_target_rect, left_button_down, make_borderless_popup,
-    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder,
-    pick_folder_with_title, place_hidden,
-    place_hidden_centered, position_overlay_window, primary_layout_metrics,
-    primary_work_area_logical, release_single_instance_lock, request_repaint,
-    request_repaint_async, set_high_res_timer,
+    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
+    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
+    pick_folder, pick_folder_with_title, place_hidden, place_hidden_centered,
+    position_overlay_window, primary_layout_metrics, primary_work_area_logical,
+    release_single_instance_lock, request_repaint, request_repaint_async, set_high_res_timer,
     set_overlay_tool_window, set_window_alpha, set_window_icon, set_window_opacity,
     set_window_region, set_window_regions, show_centered, show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,

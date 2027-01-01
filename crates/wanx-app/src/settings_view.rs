@@ -7,19 +7,22 @@ use crate::host::{
     unmount_clipboard, unmount_health, unmount_keymap, unmount_launcher, unmount_mouse,
     unmount_shot, unmount_stats, unmount_todo, unmount_window,
 };
+use crate::hotkey_def_editor::{EDITOR_HEIGHT, EDITOR_WIDTH, HotkeyDefEditorView};
+use crate::hotkey_defs_popup::HotkeyDefsPopupView;
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners,
     DispatchPhase, Div, DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight,
     InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Point, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
-    Subscription, Window, WindowControlArea, actions, canvas, div, fill, img, point, prelude::*,
-    px, relative, rgb, rgba, size,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowHandle,
+    WindowOptions, actions, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba,
+    size,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use wanx_core::{
     Config, ConfigSaver, Hotkey, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, TOOL_REGISTRY, ThemeMode,
@@ -68,6 +71,8 @@ const TOOL_QUICK_ROW_H: f32 = 19.0;
 const TOOL_QUICK_ROW_GAP: f32 = 3.0;
 /// 键盘工具卡片上的「按键回显」快捷开关字段名。
 const KEYMAP_ECHO_FIELD: &str = "key_echo_enabled";
+/// 快捷键定义文件对话框过滤器。
+const HOTKEY_DEF_FILE_FILTER: &str = "快捷键定义文件\0*.json\0所有文件\0*.*\0\0";
 /// 按键回显模拟屏幕尺寸（16:9），与配置归一化及实际回显计算共用同一基准。
 const ECHO_SCREEN_W: f32 = wanx_keymap::settings::KEY_ECHO_SCREEN_W;
 const ECHO_SCREEN_H: f32 = wanx_keymap::settings::KEY_ECHO_SCREEN_H;
@@ -686,6 +691,12 @@ pub struct SettingsView {
     clip_scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     clip_scrollbar_hover: bool,
     clip_scrollbar_drag: Option<ScrollbarDrag>,
+    /// 快捷键定义编辑二级窗体：已打开的窗口句柄与窗口 HWND（用于切换目标 / 聚焦）。
+    hotkey_editor_window: Arc<Mutex<Option<WindowHandle<HotkeyDefEditorView>>>>,
+    hotkey_editor_hwnd: Arc<Mutex<Option<isize>>>,
+    /// 「显示快捷键」居中弹窗：已打开的窗口句柄与窗口 HWND。
+    defs_popup_window: Arc<Mutex<Option<WindowHandle<HotkeyDefsPopupView>>>>,
+    defs_popup_hwnd: Arc<Mutex<Option<isize>>>,
     error: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -861,6 +872,10 @@ impl SettingsView {
                 clip_scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
                 clip_scrollbar_hover: false,
                 clip_scrollbar_drag: None,
+                hotkey_editor_window: Arc::new(Mutex::new(None)),
+                hotkey_editor_hwnd: Arc::new(Mutex::new(None)),
+                defs_popup_window: Arc::new(Mutex::new(None)),
+                defs_popup_hwnd: Arc::new(Mutex::new(None)),
                 error: None,
                 _subs: subs,
             };
@@ -1937,10 +1952,10 @@ impl SettingsView {
     fn set_echo_pos_preview(&mut self, center_x: f32, center_y: f32, cx: &mut Context<Self>) {
         let mut ks = keymap_settings(&self.config);
         let (mw, mh) = Self::echo_marker_size(&ks);
-        let nx = (center_x.clamp(mw * 0.5, ECHO_SCREEN_W - mw * 0.5) / ECHO_SCREEN_W)
-            .clamp(0.0, 1.0);
-        let ny = (center_y.clamp(mh * 0.5, ECHO_SCREEN_H - mh * 0.5) / ECHO_SCREEN_H)
-            .clamp(0.0, 1.0);
+        let nx =
+            (center_x.clamp(mw * 0.5, ECHO_SCREEN_W - mw * 0.5) / ECHO_SCREEN_W).clamp(0.0, 1.0);
+        let ny =
+            (center_y.clamp(mh * 0.5, ECHO_SCREEN_H - mh * 0.5) / ECHO_SCREEN_H).clamp(0.0, 1.0);
         if (ks.key_echo_pos_x - nx).abs() < 0.0005 && (ks.key_echo_pos_y - ny).abs() < 0.0005 {
             return;
         }
@@ -2701,8 +2716,18 @@ impl SettingsView {
                         .gap(px(2.))
                         .flex_1()
                         .min_w(px(0.))
-                        .child(div().text_size(px(12.)).text_color(rgb(p.text)).child(title))
-                        .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(desc)),
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(p.text))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.muted))
+                                .child(desc),
+                        ),
                 )
                 .child(
                     div()
@@ -2710,9 +2735,13 @@ impl SettingsView {
                         .items_center()
                         .gap(px(6.))
                         .child(hotkey_chip(chip_id, capturing, label, cx, field))
-                        .child(small_button(reset_id, "重置", &p, cx, move |this, _w, cx| {
-                            this.reset_window_hotkey(field, cx)
-                        })),
+                        .child(small_button(
+                            reset_id,
+                            "重置",
+                            &p,
+                            cx,
+                            move |this, _w, cx| this.reset_window_hotkey(field, cx),
+                        )),
                 )
         };
 
@@ -2834,8 +2863,18 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(12.)).text_color(rgb(p.text)).child(title.to_string()))
-                .child(div().text_size(px(11.)).text_color(rgb(p.muted)).child(desc.to_string()))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(p.text))
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child(desc.to_string()),
+                )
         };
         let assist_card = card(
             &p,
@@ -3592,6 +3631,312 @@ impl SettingsView {
         self.commit_keymap(ks, cx);
     }
 
+    /// 切换按键回显快捷键定义显示开关。
+    fn toggle_keymap_show_defs(&mut self, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        ks.key_echo_show_defs = !ks.key_echo_show_defs;
+        self.commit_keymap(ks, cx);
+    }
+
+    /// 导入快捷键定义文件：解析 JSON 并与现有定义合并（同软件覆盖，新软件追加）。
+    fn on_import_hotkey_defs(&mut self, cx: &mut Context<Self>) {
+        run_system_dialog(
+            cx,
+            || {
+                win32::pick_file_with_filter(
+                    std::ptr::null_mut(),
+                    "导入快捷键定义",
+                    HOTKEY_DEF_FILE_FILTER,
+                )
+            },
+            |this, path, _window, cx| match std::fs::read_to_string(&path) {
+                Ok(text) => match wanx_keymap::hotkey::parse_defs_json(&text) {
+                    Ok(incoming) => {
+                        let mut ks = keymap_settings(&this.config);
+                        wanx_keymap::hotkey::merge_defs(&mut ks.hotkey_defs, incoming);
+                        this.error = None;
+                        this.commit_keymap(ks, cx);
+                    }
+                    Err(e) => {
+                        this.error = Some(e);
+                        cx.notify();
+                    }
+                },
+                Err(e) => {
+                    this.error = Some(format!("无法读取文件：{e}"));
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// 导出当前快捷键定义为 JSON 文件。
+    fn on_export_hotkey_defs(&mut self, cx: &mut Context<Self>) {
+        run_system_dialog(
+            cx,
+            || {
+                win32::save_file(
+                    std::ptr::null_mut(),
+                    "导出快捷键定义",
+                    "hotkey",
+                    "json",
+                    HOTKEY_DEF_FILE_FILTER,
+                )
+            },
+            |this, path, _window, cx| {
+                let ks = keymap_settings(&this.config);
+                let text = wanx_keymap::hotkey::defs_to_json(&ks.hotkey_defs);
+                match std::fs::write(&path, text) {
+                    Ok(_) => {
+                        this.error = None;
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        this.error = Some(format!("无法写入文件：{e}"));
+                        cx.notify();
+                    }
+                }
+            },
+        );
+    }
+
+    /// 在所选位置保存软件快捷键定义文件模板（默认文件名 hotkey）。
+    fn on_save_hotkey_template(&mut self, cx: &mut Context<Self>) {
+        run_system_dialog(
+            cx,
+            || {
+                win32::save_file(
+                    std::ptr::null_mut(),
+                    "保存快捷键定义模板",
+                    "hotkey",
+                    "json",
+                    HOTKEY_DEF_FILE_FILTER,
+                )
+            },
+            |this, path, _window, cx| match std::fs::write(
+                &path,
+                wanx_keymap::hotkey::template_json(),
+            ) {
+                Ok(_) => {
+                    this.error = None;
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.error = Some(format!("无法写入文件：{e}"));
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// 读取某软件的快捷键定义（供编辑窗体读取当前内容）。
+    pub(crate) fn hotkey_def_for(&self, app: &str) -> Option<wanx_keymap::hotkey::AppHotkeyDef> {
+        let ks = keymap_settings(&self.config);
+        ks.hotkey_defs.iter().find(|d| d.app == app).cloned()
+    }
+
+    /// 编辑窗体写回：按原始软件标识替换（不存在则追加），统一持久化并同步。
+    pub(crate) fn apply_hotkey_def(
+        &mut self,
+        orig_app: &str,
+        def: wanx_keymap::hotkey::AppHotkeyDef,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ks = keymap_settings(&self.config);
+        if let Some(slot) = ks.hotkey_defs.iter_mut().find(|d| d.app == orig_app) {
+            *slot = def;
+        } else {
+            ks.hotkey_defs.push(def);
+        }
+        self.commit_keymap(ks, cx);
+    }
+
+    /// 打开（或切换）快捷键定义编辑二级窗体并聚焦。
+    fn open_hotkey_editor(&mut self, app: String, cx: &mut Context<Self>) {
+        // 已打开：切换编辑目标并抢前台。
+        if let Some(handle) = self
+            .hotkey_editor_window
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            let updated = handle.update(cx, |v, window, cx| v.load_app(app.clone(), window, cx));
+            if updated.is_ok() {
+                if let Some(hwnd) = self.hotkey_editor_hwnd.lock().ok().and_then(|g| *g) {
+                    win32::show_ready(hwnd as *mut core::ffi::c_void, false);
+                }
+                return;
+            }
+        }
+        // 未打开或旧句柄已失效：新开二级窗体。
+        let p = self.palette;
+        let settings = cx.entity();
+        let bounds = Bounds::centered(None, size(px(EDITOR_WIDTH), px(EDITOR_HEIGHT)), cx);
+        let hwnd_slot = self.hotkey_editor_hwnd.clone();
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                kind: gpui::WindowKind::PopUp,
+                titlebar: Some(TitlebarOptions {
+                    title: Some("快捷键定义".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
+                is_resizable: false,
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                if let Some(hwnd) = win32::window_hwnd(window) {
+                    win32::apply_round_borderless(hwnd);
+                    win32::set_overlay_tool_window(hwnd, false);
+                    if let Ok(mut g) = hwnd_slot.lock() {
+                        *g = Some(hwnd as isize);
+                    }
+                }
+                cx.new(|cx| HotkeyDefEditorView::new(settings, app, p, window, cx))
+            },
+        );
+        let win_slot = self.hotkey_editor_window.clone();
+        cx.spawn(async move |_this, _cx| {
+            let Some(handle) = open.await.ok() else {
+                return;
+            };
+            // 窗口创建完成后登记句柄，供后续切换编辑目标与聚焦使用（HWND 已在创建闭包中记录）。
+            if let Ok(mut g) = win_slot.lock() {
+                *g = Some(handle);
+            }
+        })
+        .detach();
+    }
+
+    /// 编辑窗体关闭后清理句柄（由编辑窗体在移除窗口前调用）。
+    pub(crate) fn close_hotkey_editor(&mut self) {
+        if let Ok(mut g) = self.hotkey_editor_window.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.hotkey_editor_hwnd.lock() {
+            *g = None;
+        }
+    }
+
+    /// 切换「显示快捷键」居中弹窗：显示前台软件的快捷键列表，再次触发时关闭。
+    pub(crate) fn toggle_defs_popup(&mut self, cx: &mut Context<Self>) {
+        // 已打开：关闭。
+        if let Some(handle) = self.defs_popup_window.lock().ok().and_then(|g| g.clone()) {
+            self.close_defs_popup();
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            return;
+        }
+        let ks = keymap_settings(&self.config);
+        let app = wanx_keymap::foreground_app().unwrap_or_default();
+        let entries = wanx_keymap::hotkey::display_entries(&ks.hotkey_defs, &app);
+        if entries.is_empty() {
+            return;
+        }
+        // 标题与来源提示：软件定义优先，回退内置表时注明。
+        let (title, source) = match ks
+            .hotkey_defs
+            .iter()
+            .find(|d| d.app == app && !d.entries.is_empty())
+        {
+            Some(def) if def.app != "windows" => {
+                let title = if def.name.is_empty() {
+                    def.app.clone()
+                } else {
+                    def.name.clone()
+                };
+                (title, def.app.clone())
+            }
+            _ => (
+                if app.is_empty() || app == "windows" {
+                    "Windows 系统快捷键".to_string()
+                } else {
+                    app.clone()
+                },
+                "Windows 系统快捷键".to_string(),
+            ),
+        };
+        let layout = wanx_keymap::hotkey::defs_popup_layout(entries.len());
+        let rows = layout.rows;
+        // 多列纵向填充：列内自上而下，列间从左到右。
+        let mut columns: Vec<Vec<(String, String)>> = vec![Vec::new(); layout.cols];
+        for (i, e) in entries.iter().enumerate() {
+            columns[i / rows].push(e.clone());
+        }
+        columns.retain(|c| !c.is_empty());
+
+        // 居中到「当前操作的屏幕」（前台窗口所在显示器）。
+        let (ax, ay, aw, ah) = win32::active_work_area_logical();
+        let pw = layout.width.min((aw - 40.0).max(320.0));
+        let ph = layout.height.min((ah - 40.0).max(240.0));
+        let origin_x = ax + (aw - pw) / 2.0;
+        let origin_y = ay + (ah - ph) / 2.0;
+
+        let p = self.palette;
+        let settings = cx.entity();
+        let hwnd_slot = self.defs_popup_hwnd.clone();
+        let open = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(origin_x), px(origin_y)),
+                    size: size(px(pw), px(ph)),
+                })),
+                kind: gpui::WindowKind::PopUp,
+                titlebar: None,
+                focus: false,
+                show: false,
+                is_resizable: false,
+                is_movable: false,
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                let hwnd = win32::window_hwnd(window).unwrap_or(std::ptr::null_mut());
+                if !hwnd.is_null() {
+                    win32::make_borderless_popup(hwnd);
+                    win32::set_overlay_tool_window(hwnd, true);
+                    win32::set_topmost(hwnd, true);
+                    if let Ok(mut g) = hwnd_slot.lock() {
+                        *g = Some(hwnd as isize);
+                    }
+                }
+                cx.new(|_cx| HotkeyDefsPopupView::new(settings, title, source, columns, p))
+            },
+        );
+        let win_slot = self.defs_popup_window.clone();
+        let hwnd_slot2 = self.defs_popup_hwnd.clone();
+        cx.spawn(async move |_this, cx| {
+            let Some(handle) = open.await.ok() else {
+                return;
+            };
+            // 登记窗口句柄并显示（置顶、不激活）；供下次快捷键触发时关闭。
+            let _ = cx.update(|_cx| {
+                if let Ok(mut g) = win_slot.lock() {
+                    *g = Some(handle);
+                }
+            });
+            if let Some(hwnd) = hwnd_slot2.lock().ok().and_then(|g| *g) {
+                win32::show_overlay_no_activate(hwnd as *mut core::ffi::c_void);
+            }
+        })
+        .detach();
+    }
+
+    /// 弹窗关闭后清理句柄（由弹窗在移除窗口前调用）。
+    pub(crate) fn close_defs_popup(&mut self) {
+        if let Ok(mut g) = self.defs_popup_window.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.defs_popup_hwnd.lock() {
+            *g = None;
+        }
+    }
+
     /// 调整按键回显的数值项（显示大小 / 回显时长）。
     fn bump_keymap_echo_number(&mut self, field: &'static str, delta: i32, cx: &mut Context<Self>) {
         let mut ks = keymap_settings(&self.config);
@@ -4214,8 +4559,7 @@ impl SettingsView {
             .map(str::to_string)
             .unwrap_or_else(|| raw.clone());
         ls.quick_dirs.push(QuickDirItem { name, path: raw });
-        self.quick_dir_input
-            .update(cx, |i, cx| i.clear(window, cx));
+        self.quick_dir_input.update(cx, |i, cx| i.clear(window, cx));
         self.error = None;
         self.commit_launcher_settings(ls, cx);
     }
@@ -4223,12 +4567,7 @@ impl SettingsView {
     fn on_browse_quick_dir(&mut self, cx: &mut Context<Self>) {
         run_system_dialog(
             cx,
-            || {
-                win32::pick_folder_with_title(
-                    std::ptr::null_mut(),
-                    "选择要添加到快捷目录的文件夹",
-                )
-            },
+            || win32::pick_folder_with_title(std::ptr::null_mut(), "选择要添加到快捷目录的文件夹"),
             |this, dir, window, cx| this.on_add_quick_dir(Some(dir), window, cx),
         );
     }
@@ -5804,8 +6143,7 @@ impl SettingsView {
                 let field = qt.field;
                 let on = self.tool_quick_value(id, field);
                 // MFT 加速依赖管理员权限：未提权时该快捷开关置灰且不可点击。
-                let locked =
-                    id == wanx_launcher::TOOL_ID && field == "search_mft" && !admin;
+                let locked = id == wanx_launcher::TOOL_ID && field == "search_mft" && !admin;
                 let label_color = if locked {
                     p.faint
                 } else if on {
@@ -6542,23 +6880,23 @@ impl SettingsView {
                 "按下快捷键组合；可只按修饰键（如 Win+Alt），停留片刻自动确认；Esc 取消",
             ),
             None => match self.keymap_capture {
-            Some(KeymapCaptureField::SingleFrom) => (
-                "检测单键映射的源按键",
-                "请直接按下要映射的按键；点击空白处或「取消」退出",
-            ),
-            Some(KeymapCaptureField::SingleTo) => (
-                "检测单键映射的目标按键",
-                "请直接按下目标按键；点击空白处或「取消」退出",
-            ),
-            Some(KeymapCaptureField::ComboFrom) => (
-                "检测多键映射的源组合键",
-                "请按下至少两个按键的组合（如 Ctrl+Shift+K）；点击空白处或「取消」退出",
-            ),
-            Some(KeymapCaptureField::ComboTo) => (
-                "检测多键映射的目标按键",
-                "请按下目标按键或组合键（如 Ctrl+C）；点击空白处或「取消」退出",
-            ),
-            None => ("等待按下快捷键", "按 Esc 取消"),
+                Some(KeymapCaptureField::SingleFrom) => (
+                    "检测单键映射的源按键",
+                    "请直接按下要映射的按键；点击空白处或「取消」退出",
+                ),
+                Some(KeymapCaptureField::SingleTo) => (
+                    "检测单键映射的目标按键",
+                    "请直接按下目标按键；点击空白处或「取消」退出",
+                ),
+                Some(KeymapCaptureField::ComboFrom) => (
+                    "检测多键映射的源组合键",
+                    "请按下至少两个按键的组合（如 Ctrl+Shift+K）；点击空白处或「取消」退出",
+                ),
+                Some(KeymapCaptureField::ComboTo) => (
+                    "检测多键映射的目标按键",
+                    "请按下目标按键或组合键（如 Ctrl+C）；点击空白处或「取消」退出",
+                ),
+                None => ("等待按下快捷键", "按 Esc 取消"),
             },
         };
         let mut dialog = div()
@@ -8395,6 +8733,180 @@ impl SettingsView {
                 .child(echo_screen),
         );
 
+        // ── 快捷键定义 ──
+        // 「显示快捷键定义」开关（原在按键回显卡片中）。
+        let defs_toggle = toggle_row(
+            "keymap-defs-show",
+            "显示快捷键定义",
+            "在按键键帽后并排显示快捷键作用键帽（样式与按键一致）：优先显示当前软件的自定义定义，其次 Windows 系统快捷键，都没有时仅显示按键",
+            ks.key_echo_show_defs,
+            &p,
+            cx,
+            |this, _w, cx| this.toggle_keymap_show_defs(cx),
+        );
+        // 「显示快捷键」全局快捷键：按下后在当前屏幕居中弹出前台软件的快捷键列表。
+        let show_defs_shortcut = self.config.tool("keymap_show_defs").shortcut.clone();
+        let defs_shortcut_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(render_keycaps(&p, show_defs_shortcut.as_deref()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(small_button(
+                        "keymap-defs-shortcut-default",
+                        "默认快捷键",
+                        &p,
+                        cx,
+                        |this, _w, cx| this.reset_default_shortcut("keymap_show_defs", cx),
+                    ))
+                    .child(small_button(
+                        "keymap-defs-shortcut-set",
+                        "设置快捷键",
+                        &p,
+                        cx,
+                        |this, window, cx| {
+                            this.begin_shortcut_capture("keymap_show_defs", window, cx)
+                        },
+                    )),
+            );
+        let defs_buttons = div()
+            .flex()
+            .gap(px(8.))
+            .child(small_button(
+                "keymap-defs-import",
+                "导入",
+                &p,
+                cx,
+                |this, _w, cx| this.on_import_hotkey_defs(cx),
+            ))
+            .child(small_button(
+                "keymap-defs-export",
+                "导出",
+                &p,
+                cx,
+                |this, _w, cx| this.on_export_hotkey_defs(cx),
+            ))
+            .child(small_button(
+                "keymap-defs-template",
+                "保存模板",
+                &p,
+                cx,
+                |this, _w, cx| this.on_save_hotkey_template(cx),
+            ));
+        // 宫格模式：第一张卡片固定为 Windows 系统快捷键，其余按导入的软件逐行 5 张排布，
+        // 卡片只显示软件名与条目数，不显示具体快捷键内容；点击卡片打开编辑二级窗体。
+        let def_card_btn = |id: String,
+                            title: String,
+                            subtitle: String,
+                            app_key: String,
+                            cx: &mut Context<SettingsView>|
+         -> Stateful<Div> {
+            div()
+                .id(SharedString::from(id))
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(RADIUS))
+                .bg(rgb(p.panel_2))
+                .border_1()
+                .border_color(rgb(p.border_hi))
+                .cursor_pointer()
+                .hover(move |s| s.border_color(rgb(p.accent)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                    this.open_hotkey_editor(app_key.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text))
+                        .text_ellipsis()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(p.faint))
+                        .text_ellipsis()
+                        .child(subtitle),
+                )
+        };
+        let mut cards: Vec<Stateful<Div>> = Vec::new();
+        let windows_override = ks
+            .hotkey_defs
+            .iter()
+            .find(|d| d.app == "windows")
+            .map(|d| d.entries.len())
+            .unwrap_or(0);
+        cards.push(def_card_btn(
+            "hotkey-def-card-windows".into(),
+            "Windows".into(),
+            if windows_override > 0 {
+                format!("系统快捷键 · {} 条", windows_override)
+            } else {
+                format!(
+                    "系统快捷键 · 内置 {} 条",
+                    wanx_keymap::hotkey::WINDOWS_HOTKEYS.len()
+                )
+            },
+            "windows".into(),
+            cx,
+        ));
+        for def in ks.hotkey_defs.iter().filter(|d| d.app != "windows") {
+            let title = if def.name.is_empty() {
+                def.app.clone()
+            } else {
+                def.name.clone()
+            };
+            let subtitle = if def.name.is_empty() {
+                format!("{} 条", def.entries.len())
+            } else {
+                format!("{} · {} 条", def.app, def.entries.len())
+            };
+            cards.push(def_card_btn(
+                format!("hotkey-def-card-{}", def.app),
+                title,
+                subtitle,
+                def.app.clone(),
+                cx,
+            ));
+        }
+        let mut defs_grid = div().flex().flex_col().gap(px(8.));
+        let mut rest = cards.into_iter();
+        loop {
+            let group: Vec<Stateful<Div>> = rest.by_ref().take(5).collect();
+            if group.is_empty() {
+                break;
+            }
+            let mut row = div().flex().gap(px(8.)).w_full();
+            for c in group {
+                row = row.child(c);
+            }
+            defs_grid = defs_grid.child(row);
+        }
+        let defs_card = card(
+            &p,
+            "快捷键定义",
+            "按软件（exe 文件名）维护快捷键作用，通过 JSON 文件导入 / 导出；点击软件卡片可在二级窗体中增加、删除、修改其快捷键定义",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(defs_toggle)
+                .child(defs_shortcut_bar)
+                .child(defs_buttons)
+                .child(defs_grid),
+        );
+
         div()
             .flex()
             .flex_col()
@@ -8419,6 +8931,7 @@ impl SettingsView {
                 combo_card,
             ))
             .child(key_echo_card)
+            .child(defs_card)
     }
 
     fn render_clipboard(&self, cx: &mut Context<Self>) -> Div {
@@ -10372,7 +10885,8 @@ fn keymap_settings(config: &Config) -> wanx_keymap::KeymapSettings {
 }
 
 fn window_settings(config: &Config) -> wanx_window::WindowSettings {
-    let mut ws = wanx_window::WindowSettings::from_value(&config.tool(wanx_window::TOOL_ID).settings);
+    let mut ws =
+        wanx_window::WindowSettings::from_value(&config.tool(wanx_window::TOOL_ID).settings);
     let palette = Palette::from_theme(config.theme.mode, &config.theme.accent);
     ws.theme_dark = palette.bg < 0x800000;
     ws.theme_accent = palette.accent;
@@ -10504,11 +11018,11 @@ fn toggle_row_state(
                 .ml(if on { px(18.) } else { px(0.) }),
         );
     if enabled {
-        switch = switch
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        switch = switch.cursor_pointer().on_click(cx.listener(
+            move |this, _: &ClickEvent, window, cx| {
                 handler(this, window, cx);
-            }));
+            },
+        ));
     }
     div()
         .w_full()

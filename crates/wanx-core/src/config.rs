@@ -189,6 +189,16 @@ pub const TOOL_REGISTRY: &[ToolMeta] = &[
         hidden: false,
     },
     ToolMeta {
+        id: "keymap_show_defs",
+        name: "显示快捷键",
+        group: "工具设置",
+        description: "在当前屏幕居中弹出前台软件的快捷键列表（键盘工具的独立快捷键路由项）",
+        default_shortcut: Some("ctrl-`"),
+        default_enabled: true,
+        cache_dir: "wanx-keymap",
+        hidden: true,
+    },
+    ToolMeta {
         id: "window_tool",
         name: "窗口工具",
         group: "工具设置",

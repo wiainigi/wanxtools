@@ -17,26 +17,29 @@ mod platform {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateRoundRectRgn,
-        CreateSolidBrush, DEFAULT_CHARSET, DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, GetDC,
-        GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-        MonitorFromWindow, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode,
-        SetTextColor, SetWindowRgn, TRANSPARENT,
+        BeginPaint, CLEARTYPE_QUALITY, CombineRgn, CreateFontW, CreatePen, CreateRoundRectRgn,
+        CreateSolidBrush, DEFAULT_CHARSET, DT_END_ELLIPSIS, DeleteObject, DrawTextW, EndPaint,
+        FW_SEMIBOLD, GetDC, GetMonitorInfoW, HDC, HRGN, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromPoint, MonitorFromWindow, PAINTSTRUCT, PS_SOLID, RGN_OR, ReleaseDC,
+        RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsZoomed,
-        KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-        SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        SystemParametersInfoW, TranslateMessage, UnregisterClassW, WM_CREATE, WM_DESTROY,
-        WM_DISPLAYCHANGE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW,
+        IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, UnregisterClassW, WM_CREATE,
+        WM_DESTROY, WM_DISPLAYCHANGE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_APP: u32 = 0x8000;
@@ -53,6 +56,10 @@ mod platform {
     const FADE_OUT_MS: f32 = 260.0;
     const EVICT_FADE_MS: f32 = 500.0;
     const GAP: f32 = 8.0;
+    /// 主键帽与快捷键定义键帽之间的间距。
+    const KEYCAP_GAP: f32 = 6.0;
+    /// 快捷键定义键帽的最大宽度（超出部分省略号截断）。
+    const DEF_CAP_MAX_W: f32 = 340.0;
     const BASE_H: f32 = 56.0;
 
     static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -67,10 +74,16 @@ mod platform {
     static TRANSPARENCY_PCT: AtomicU32 = AtomicU32::new(20);
     /// 全屏避让：前景窗口处于全屏时不显示按键回显（默认开启）。
     static AVOID_FULLSCREEN: AtomicBool = AtomicBool::new(true);
+    /// 快捷键定义显示开关：键帽后并排显示快捷键作用键帽（默认开启）。
+    static SHOW_DEFS: AtomicBool = AtomicBool::new(true);
+    /// 用户自定义快捷键定义集合（按软件区分；查询优先级见 `hotkey::lookup_def`）。
+    static DEFS: Mutex<Vec<crate::hotkey::AppHotkeyDef>> = Mutex::new(Vec::new());
+    /// 前台窗口 → exe 名缓存：`(hwnd, pid, exe)`，避免每次按键都打开进程查询。
+    static FG_CACHE: Mutex<(isize, u32, Option<String>)> = Mutex::new((0, 0, None));
     static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
     static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-    static PENDING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+    static PENDING: Mutex<VecDeque<(String, Option<String>)>> = Mutex::new(VecDeque::new());
     /// 回显线程最新一次估算的内存字节（由回显线程状态变化时更新）。
     static ECHO_MEM_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -207,7 +220,25 @@ mod platform {
         out
     }
 
+    /// 构造当前按键组合的规范化按键名列表（顺序：Ctrl、Alt、Shift、Win、主键），
+    /// 用于快捷键定义匹配；左右修饰键合并为通用名。
+    fn echo_combo_keys(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> Vec<String> {
+        let base = crate::settings::vk_to_key(crate::settings::normalize_vk(vk));
+        let is_modifier = matches!(base.as_str(), "ctrl" | "alt" | "shift" | "win");
+        let mut out: Vec<String> = Vec::with_capacity(5);
+        for (flag, name) in [(ctrl, "ctrl"), (alt, "alt"), (shift, "shift"), (win, "win")] {
+            if flag || (is_modifier && base == name) {
+                out.push(name.to_string());
+            }
+        }
+        if !is_modifier {
+            out.push(base);
+        }
+        out
+    }
+
     /// 更新回显开关、归一化位置、时长、大小与主题；运行中则通知回显线程立即重排与重绘。
+    #[allow(clippy::too_many_arguments)]
     pub fn configure(
         enabled: bool,
         pos_x: f32,
@@ -216,6 +247,7 @@ mod platform {
         size_px: u32,
         transparency_pct: u32,
         avoid_fullscreen: bool,
+        show_defs: bool,
         theme_dark: bool,
         theme_accent: u32,
     ) {
@@ -233,6 +265,7 @@ mod platform {
         SIZE_PX.store(size_px.clamp(32, 96), Ordering::Relaxed);
         TRANSPARENCY_PCT.store(transparency_pct.min(90), Ordering::Relaxed);
         AVOID_FULLSCREEN.store(avoid_fullscreen, Ordering::Relaxed);
+        SHOW_DEFS.store(show_defs, Ordering::Relaxed);
         THEME_DARK.store(theme_dark, Ordering::Relaxed);
         THEME_ACCENT.store(theme_accent, Ordering::Relaxed);
         let raw = HWND_VALUE.load(Ordering::Acquire);
@@ -241,6 +274,68 @@ mod platform {
                 PostMessageW(raw as HWND, WM_APP_RECONFIGURE, 0, 0);
             }
         }
+    }
+
+    /// 更新快捷键定义集合（按键回显在键帽后显示定义时查询）。
+    pub fn set_hotkey_defs(defs: Vec<crate::hotkey::AppHotkeyDef>) {
+        if let Ok(mut guard) = DEFS.lock() {
+            *guard = defs;
+        }
+        // 前台软件可能属于新导入的软件定义，清空缓存让下一次按键重新查询。
+        if let Ok(mut cache) = FG_CACHE.lock() {
+            *cache = (0, 0, None);
+        }
+    }
+
+    /// 查询前台窗口所属软件的 exe 文件名（带 `(hwnd, pid)` 缓存）。
+    pub(crate) unsafe fn foreground_app() -> Option<String> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return None;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == 0 {
+                return None;
+            }
+            if let Ok(g) = FG_CACHE.lock() {
+                if g.0 == fg as isize && g.1 == pid {
+                    return g.2.clone();
+                }
+            }
+            let exe = query_process_image(pid);
+            if let Ok(mut cache) = FG_CACHE.lock() {
+                *cache = (fg as isize, pid, exe.clone());
+            }
+            exe
+        }
+    }
+
+    /// 通过进程 id 查询可执行文件名并规范化为软件标识。
+    unsafe fn query_process_image(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            if ok == 0 || len as usize > buf.len() {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            Some(crate::hotkey::normalize_app_name(&path))
+        }
+    }
+
+    /// 按键回显定义查询：按当前前台软件查定义（软件自定义 → windows 覆盖 → 内置表）。
+    fn lookup_echo_def(keys: &[String]) -> Option<String> {
+        let app = unsafe { foreground_app() }?;
+        let defs = DEFS.lock().ok()?;
+        crate::hotkey::lookup_def(&defs, &app, keys)
     }
 
     /// 按透明度百分比换算实际窗口 alpha：0% 完全不透明，90% 仅保留 10% 不透明度。
@@ -274,12 +369,12 @@ mod platform {
     }
 
     /// 入队已构造好的文案并通知回显线程（调用方已完成开关 / 全屏 / 句柄检查）。
-    fn enqueue_label(raw: isize, label: String) {
+    fn enqueue_label(raw: isize, label: String, def: Option<String>) {
         if let Ok(mut q) = PENDING.lock() {
             if q.len() >= 32 {
                 q.pop_front();
             }
-            q.push_back(label);
+            q.push_back((label, def));
         }
         unsafe {
             PostMessageW(raw as HWND, WM_APP_ECHO, 0, 0);
@@ -348,7 +443,14 @@ mod platform {
             }
         };
         let label = echo_combo_label(vk, ctrl, alt, shift, win);
-        enqueue_label(raw, label);
+        // 快捷键定义：按当前前台软件查询作用描述，键帽后并排显示；无定义时仅显示按键。
+        let def = if SHOW_DEFS.load(Ordering::Relaxed) {
+            let keys = echo_combo_keys(vk, ctrl, alt, shift, win);
+            lookup_echo_def(&keys)
+        } else {
+            None
+        };
+        enqueue_label(raw, label, def);
     }
 
     /// 关闭并回收回显窗口线程。
@@ -409,6 +511,11 @@ mod platform {
     struct EchoItem {
         slot: usize,
         label: String,
+        /// 主键帽宽度（仅按键键帽部分）。
+        key_w: i32,
+        /// 快捷键定义键帽：`Some(文本)` 且 `def_w > 0` 时在主键帽后并排显示。
+        def: Option<String>,
+        def_w: i32,
         w: i32,
         h: i32,
         born: Instant,
@@ -459,8 +566,8 @@ mod platform {
             bytes += g.capacity() as u64 * std::mem::size_of::<u32>() as u64;
         }
         if let Ok(g) = PENDING.lock() {
-            bytes += g.capacity() as u64 * std::mem::size_of::<String>() as u64
-                + g.iter().map(|s| s.capacity() as u64).sum::<u64>();
+            bytes += g.capacity() as u64 * std::mem::size_of::<(String, Option<String>)>() as u64
+                + g.iter().map(|(s, _)| s.capacity() as u64).sum::<u64>();
         }
         bytes
     }
@@ -634,13 +741,26 @@ mod platform {
         }
     }
 
-    fn item_metrics(label: &str, scale: f32) -> (i32, i32) {
-        let h = (BASE_H * scale).round().max(24.0) as i32;
+    /// 单个键帽宽度：文本宽度 + 内边距，最小为键帽高度（近似方形）。
+    fn keycap_width(text: &str, scale: f32, h: i32) -> i32 {
         let font_h = -((24.0 * scale).round().max(12.0) as i32);
-        let tw = measure_text(label, font_h);
+        let tw = measure_text(text, font_h);
         let pad = (38.0 * scale).round() as i32;
-        let w = (tw + pad).max(h);
-        (w, h)
+        (tw + pad).max(h)
+    }
+
+    /// 计算回显项尺寸：`(总宽, 高, 主键帽宽, 定义键帽宽)`。
+    /// 有快捷键定义时为「主键帽 + 间距 + 定义键帽」并排（样式与主键帽一致）。
+    fn item_metrics(label: &str, def: Option<&str>, scale: f32) -> (i32, i32, i32, i32) {
+        let h = (BASE_H * scale).round().max(24.0) as i32;
+        let key_w = keycap_width(label, scale, h);
+        if let Some(text) = def.filter(|d| !d.is_empty()) {
+            let def_w = keycap_width(text, scale, h).min((DEF_CAP_MAX_W * scale).round() as i32);
+            let gap = (KEYCAP_GAP * scale).round() as i32;
+            (key_w + gap + def_w, h, key_w, def_w)
+        } else {
+            (key_w, h, key_w, 0)
+        }
     }
 
     /// 计算某项在堆叠中的目标位置（`slot` 为 0 表示最新，落在「位置」元素锚点处）。
@@ -749,17 +869,21 @@ mod platform {
     fn push_item(
         st: &mut EchoState,
         label: String,
+        def: Option<String>,
         now: Instant,
-    ) -> Option<(HWND, i32, i32, i32, i32, f32)> {
+    ) -> Option<(HWND, i32, i32, i32, i32, f32, i32, i32)> {
         let scale = (SIZE_PX.load(Ordering::Relaxed) as f32 / BASE_H).max(0.4);
         let Some(slot) = allocate_slot(st) else {
             return None;
         };
-        let (w, h) = item_metrics(&label, scale);
+        let (w, h, key_w, def_w) = item_metrics(&label, def.as_deref(), scale);
         // 新项出现在第 0 槽位（靠屏幕边缘）；插入到堆叠最前。
         st.items.push(EchoItem {
             slot,
             label: label.clone(),
+            key_w,
+            def,
+            def_w,
             w,
             h,
             born: now,
@@ -801,16 +925,48 @@ mod platform {
         if hwnd.is_null() {
             None
         } else {
-            Some((hwnd, new_x as i32, new_y as i32, w, h, scale))
+            Some((hwnd, new_x as i32, new_y as i32, w, h, scale, key_w, def_w))
+        }
+    }
+
+    /// 计算回显窗口的可见区域：单个键帽为一个圆角矩形；
+    /// 带快捷键定义时为主键帽与定义键帽两个圆角矩形的并集。
+    unsafe fn keycap_region(w: i32, h: i32, key_w: i32, def_w: i32, scale: f32) -> HRGN {
+        unsafe {
+            let r = ((12.0 * scale).round() as i32).max(4);
+            if def_w <= 0 {
+                return CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+            }
+            let gap = (KEYCAP_GAP * scale).round() as i32;
+            let rgn1 = CreateRoundRectRgn(0, 0, key_w + 1, h + 1, r * 2, r * 2);
+            let rgn2 =
+                CreateRoundRectRgn(key_w + gap, 0, key_w + gap + def_w + 1, h + 1, r * 2, r * 2);
+            if rgn1.is_null() {
+                return rgn2;
+            }
+            if rgn2.is_null() {
+                return rgn1;
+            }
+            CombineRgn(rgn1, rgn1, rgn2, RGN_OR);
+            DeleteObject(rgn2);
+            rgn1
         }
     }
 
     /// 在 `STATE` 借用释放后执行窗口显示与立即重绘，避免 `UpdateWindow` 同步触发
     /// `WM_PAINT` 重入并再次借用 `STATE`（release 模式 panic=abort 会直接闪退）。
-    unsafe fn reveal_item(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, scale: f32) {
+    unsafe fn reveal_item(
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        scale: f32,
+        key_w: i32,
+        def_w: i32,
+    ) {
         unsafe {
-            let r = ((12.0 * scale).round() as i32).max(4);
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+            let rgn = keycap_region(w, h, key_w, def_w, scale);
             if !rgn.is_null() {
                 SetWindowRgn(hwnd, rgn, 1);
             }
@@ -942,42 +1098,31 @@ mod platform {
         }
     }
 
-    unsafe fn paint(hwnd: HWND, slot: usize) {
+    /// 绘制一个键帽：主题色边框底座 + 内层键帽面 + 居中文本（`ellipsize` 时超宽省略）。
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_keycap(
+        hdc: HDC,
+        x0: i32,
+        x1: i32,
+        h: i32,
+        border_px: i32,
+        scale: f32,
+        accent: u32,
+        face_col: u32,
+        text_col: u32,
+        text: &str,
+        ellipsize: bool,
+    ) {
         unsafe {
-            // 必须先 BeginPaint 验证更新区域：即使当前槽位没有回显项（窗口隐藏/刚销毁），
-            // 也不能直接返回，否则未验证的无效区域会导致 WM_PAINT 被反复投递，消息循环空转。
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let Some((label, w, h)) = STATE.with(|cell| {
-                let st = cell.borrow();
-                st.items
-                    .iter()
-                    .find(|i| i.slot == slot)
-                    .map(|i| (i.label.clone(), i.w, i.h))
-            }) else {
-                EndPaint(hwnd, &ps);
-                return;
-            };
-            let scale = (SIZE_PX.load(Ordering::Relaxed) as f32 / BASE_H).max(0.4);
-            let dark = THEME_DARK.load(Ordering::Relaxed);
-            let accent = rgb_to_colorref(THEME_ACCENT.load(Ordering::Relaxed));
-            let face_col = if dark { 0x0030_221c } else { 0x00ff_ffff };
-            let text_col = if dark { 0x00ee_e8e6 } else { 0x0029_231f };
-            let border_px = ((2.0 * scale).round() as i32).max(1);
-
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-
-            // 外层键帽底座（主题色边框）+ 内层键帽面（底部留出立体厚度）。
             let pen = CreatePen(PS_SOLID, border_px, accent);
             let old_pen = SelectObject(hdc, pen);
             let outer = CreateSolidBrush(accent);
             let old_brush = SelectObject(hdc, outer);
             RoundRect(
                 hdc,
+                x0,
                 0,
-                0,
-                w,
+                x1,
                 h,
                 (16.0 * scale) as i32,
                 (16.0 * scale) as i32,
@@ -993,9 +1138,9 @@ mod platform {
             let bottom_inset = ((5.0 * scale).round() as i32).max(inset + 2);
             RoundRect(
                 hdc,
+                x0 + inset,
                 inset,
-                inset,
-                w - inset,
+                x1 - inset,
                 h - bottom_inset,
                 (12.0 * scale) as i32,
                 (12.0 * scale) as i32,
@@ -1029,25 +1174,73 @@ mod platform {
             let old_font = SelectObject(hdc, font);
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(hdc, text_col);
-            let text = wide(&label);
+            let t = wide(text);
             let mut area = RECT {
-                left: inset,
+                left: x0 + inset,
                 top: inset,
-                right: w - inset,
+                right: x1 - inset,
                 bottom: h - bottom_inset,
             };
-            DrawTextW(
-                hdc,
-                text.as_ptr(),
-                -1,
-                &mut area,
-                windows_sys::Win32::Graphics::Gdi::DT_CENTER
-                    | windows_sys::Win32::Graphics::Gdi::DT_VCENTER
-                    | windows_sys::Win32::Graphics::Gdi::DT_SINGLELINE
-                    | windows_sys::Win32::Graphics::Gdi::DT_NOPREFIX,
-            );
+            let mut flags = windows_sys::Win32::Graphics::Gdi::DT_CENTER
+                | windows_sys::Win32::Graphics::Gdi::DT_VCENTER
+                | windows_sys::Win32::Graphics::Gdi::DT_SINGLELINE
+                | windows_sys::Win32::Graphics::Gdi::DT_NOPREFIX;
+            if ellipsize {
+                flags |= DT_END_ELLIPSIS;
+            }
+            DrawTextW(hdc, t.as_ptr(), -1, &mut area, flags);
             SelectObject(hdc, old_font);
             DeleteObject(font);
+        }
+    }
+
+    unsafe fn paint(hwnd: HWND, slot: usize) {
+        unsafe {
+            // 必须先 BeginPaint 验证更新区域：即使当前槽位没有回显项（窗口隐藏/刚销毁），
+            // 也不能直接返回，否则未验证的无效区域会导致 WM_PAINT 被反复投递，消息循环空转。
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let Some((label, def, key_w, def_w, h)) = STATE.with(|cell| {
+                let st = cell.borrow();
+                st.items
+                    .iter()
+                    .find(|i| i.slot == slot)
+                    .map(|i| (i.label.clone(), i.def.clone(), i.key_w, i.def_w, i.h))
+            }) else {
+                EndPaint(hwnd, &ps);
+                return;
+            };
+            let scale = (SIZE_PX.load(Ordering::Relaxed) as f32 / BASE_H).max(0.4);
+            let dark = THEME_DARK.load(Ordering::Relaxed);
+            let accent = rgb_to_colorref(THEME_ACCENT.load(Ordering::Relaxed));
+            let face_col = if dark { 0x0030_221c } else { 0x00ff_ffff };
+            let text_col = if dark { 0x00ee_e8e6 } else { 0x0029_231f };
+            let border_px = ((2.0 * scale).round() as i32).max(1);
+
+            // 主键帽（按键名）。
+            draw_keycap(
+                hdc, 0, key_w, h, border_px, scale, accent, face_col, text_col, &label, false,
+            );
+            // 快捷键定义键帽：样式与按键一致，在主键帽后并排显示。
+            if def_w > 0 {
+                let gap = (KEYCAP_GAP * scale).round() as i32;
+                let x0 = key_w + gap;
+                if let Some(text) = def.as_deref() {
+                    draw_keycap(
+                        hdc,
+                        x0,
+                        x0 + def_w,
+                        h,
+                        border_px,
+                        scale,
+                        accent,
+                        face_col,
+                        text_col,
+                        text,
+                        true,
+                    );
+                }
+            }
             EndPaint(hwnd, &ps);
         }
     }
@@ -1069,16 +1262,16 @@ mod platform {
                 }
                 WM_APP_ECHO => {
                     let now = Instant::now();
-                    let mut revealed: Vec<(HWND, i32, i32, i32, i32, f32)> = Vec::new();
+                    let mut revealed: Vec<(HWND, i32, i32, i32, i32, f32, i32, i32)> = Vec::new();
                     STATE.with(|cell| {
                         let mut st = cell.borrow_mut();
                         let hwnd0 = st.hwnds.first().copied().unwrap_or(ptr::null_mut());
-                        for label in PENDING
+                        for (label, def) in PENDING
                             .lock()
                             .map(|mut q| q.drain(..).collect::<Vec<_>>())
                             .unwrap_or_default()
                         {
-                            if let Some(show) = push_item(&mut st, label, now) {
+                            if let Some(show) = push_item(&mut st, label, def, now) {
                                 revealed.push(show);
                             }
                         }
@@ -1086,8 +1279,8 @@ mod platform {
                         ensure_timer(&mut st, hwnd0);
                         ECHO_MEM_BYTES.store(echo_state_mem_bytes(&st), Ordering::Relaxed);
                     });
-                    for (hwnd, x, y, w, h, scale) in revealed {
-                        reveal_item(hwnd, x, y, w, h, scale);
+                    for (hwnd, x, y, w, h, scale, key_w, def_w) in revealed {
+                        reveal_item(hwnd, x, y, w, h, scale, key_w, def_w);
                     }
                     0
                 }
@@ -1216,6 +1409,36 @@ mod platform {
     mod tests {
         use super::*;
 
+        #[test]
+        fn echo_combo_keys_lists_modifiers_then_base_key() {
+            assert_eq!(
+                echo_combo_keys(0x43, true, false, true, false),
+                ["ctrl", "shift", "c"]
+            );
+            assert_eq!(echo_combo_keys(0x11, false, false, false, false), ["ctrl"]);
+            // 左右修饰键合并为通用名。
+            assert_eq!(echo_combo_keys(0xA2, false, false, false, false), ["ctrl"]);
+            assert_eq!(echo_combo_keys(0x5B, false, false, false, false), ["win"]);
+            assert_eq!(echo_combo_keys(0x70, false, false, false, false), ["f1"]);
+        }
+
+        #[test]
+        fn item_metrics_appends_def_keycap_with_same_style() {
+            // 无定义：单键帽，总宽即键帽宽。
+            let (w, h, key_w, def_w) = item_metrics("Ctrl + C", None, 1.0);
+            assert_eq!((w, def_w), (key_w, 0));
+            assert!(h >= 24 && key_w >= h);
+            // 有定义：主键帽 + 间距 + 定义键帽，键帽尺寸一致（高度相同）。
+            let (w2, h2, key_w2, def_w2) = item_metrics("Ctrl + C", Some("复制"), 1.0);
+            let gap = (KEYCAP_GAP * 1.0).round() as i32;
+            assert_eq!(w2, key_w2 + gap + def_w2);
+            assert_eq!(h2, h);
+            assert!(def_w2 >= h);
+            // 空定义退化为单键帽。
+            let (w3, _, _, def_w3) = item_metrics("Ctrl + C", Some(""), 1.0);
+            assert_eq!((w3, def_w3), (w, 0));
+        }
+
         /// 多屏：回显坐标始终落在活动显示器的工作区内（含副屏偏移、上下半屏堆叠与左右贴边）。
         #[test]
         fn target_pos_stays_within_secondary_monitor_work_area() {
@@ -1258,6 +1481,7 @@ mod platform {
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
+    #[allow(clippy::too_many_arguments)]
     pub fn configure(
         _enabled: bool,
         _pos_x: f32,
@@ -1266,10 +1490,12 @@ mod platform {
         _size_px: u32,
         _transparency_pct: u32,
         _avoid_fullscreen: bool,
+        _show_defs: bool,
         _theme_dark: bool,
         _theme_accent: u32,
     ) {
     }
+    pub fn set_hotkey_defs(_defs: Vec<crate::hotkey::AppHotkeyDef>) {}
     pub fn start() {}
     pub fn show_label(_label: &str) {}
     pub fn handle_key(_vk: u32, _down: bool, _show: bool) {}
@@ -1280,4 +1506,17 @@ mod platform {
 }
 
 pub(crate) use platform::memory_estimate_bytes;
-pub use platform::{configure, handle_key, shutdown, start};
+pub use platform::{configure, handle_key, set_hotkey_defs, shutdown, start};
+
+/// 查询前台窗口所属软件的 exe 文件名（小写化，如 `chrome.exe`）；
+/// 无前台窗口或查询失败时返回 None。供「显示快捷键」弹窗按前台软件取定义。
+pub fn foreground_app() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        platform::foreground_app()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}

@@ -480,12 +480,7 @@ impl TextInput {
         }
     }
 
-    fn apply_snapshot(
-        &mut self,
-        snap: EditSnapshot,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_snapshot(&mut self, snap: EditSnapshot, window: &mut Window, cx: &mut Context<Self>) {
         self.content = snap.text.into();
         self.selected_range = snap.selection;
         self.selection_reversed = snap.selection_reversed;
@@ -2079,8 +2074,20 @@ mod tests {
         // 连续输入 "abc"：只有第一笔入撤销栈，后续合并。
         let before = snap("", 0);
         h.record(before.clone(), EditKind::Insert, 0, 1, t0);
-        h.record(snap("a", 1), EditKind::Insert, 1, 2, t0 + Duration::from_millis(80));
-        h.record(snap("ab", 2), EditKind::Insert, 2, 3, t0 + Duration::from_millis(160));
+        h.record(
+            snap("a", 1),
+            EditKind::Insert,
+            1,
+            2,
+            t0 + Duration::from_millis(80),
+        );
+        h.record(
+            snap("ab", 2),
+            EditKind::Insert,
+            2,
+            3,
+            t0 + Duration::from_millis(160),
+        );
         assert_eq!(h.undo.len(), 1);
         assert_eq!(h.undo(snap("abc", 3)), Some(before.clone()));
         assert_eq!(h.redo(snap("", 0)), Some(snap("abc", 3)));
@@ -2097,13 +2104,25 @@ mod tests {
         let a = snap("hello", 5);
         h.record(a.clone(), EditKind::Insert, 5, 6, t0);
         let b = snap("hello ", 6);
-        h.record(b.clone(), EditKind::Other, 6, 7, t0 + Duration::from_millis(100));
+        h.record(
+            b.clone(),
+            EditKind::Other,
+            6,
+            7,
+            t0 + Duration::from_millis(100),
+        );
         assert_eq!(h.undo.len(), 2);
         assert_eq!(h.undo(snap("hello world", 11)), Some(b));
         assert_eq!(h.undo(snap("hello ", 6)), Some(a));
         assert_eq!(h.redo.len(), 2);
         // 撤销后产生新编辑：重做栈必须清空。
-        h.record(snap("", 0), EditKind::Insert, 0, 1, t0 + Duration::from_millis(200));
+        h.record(
+            snap("", 0),
+            EditKind::Insert,
+            0,
+            1,
+            t0 + Duration::from_millis(200),
+        );
         assert!(h.redo.is_empty());
         assert_eq!(h.undo.len(), 1);
         h.clear();

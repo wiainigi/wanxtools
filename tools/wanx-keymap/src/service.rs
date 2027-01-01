@@ -317,8 +317,7 @@ mod platform {
                 None
             } else {
                 rules.combos.iter().find_map(|(from, to, code)| {
-                    (same_set(from, &st.pressed)
-                        && (*code == 0 || device == 0 || *code == device))
+                    (same_set(from, &st.pressed) && (*code == 0 || device == 0 || *code == device))
                         .then(|| (from.clone(), to.clone()))
                 })
             };
@@ -334,9 +333,10 @@ mod platform {
             }
             if st.combo_fired
                 && !rules.combos.is_empty()
-                && rules.combos.iter().any(|(from, _, _)| {
-                    from.contains(&vk) && same_set(from, &st.pressed)
-                })
+                && rules
+                    .combos
+                    .iter()
+                    .any(|(from, _, _)| from.contains(&vk) && same_set(from, &st.pressed))
             {
                 return DownAction::Swallow;
             }
@@ -359,7 +359,11 @@ mod platform {
     fn on_up(vk: u32) -> bool {
         let action = STATE.with(|cell| {
             let mut st = cell.borrow_mut();
-            let target = if vk < 256 { st.single_active[vk as usize] } else { 0 };
+            let target = if vk < 256 {
+                st.single_active[vk as usize]
+            } else {
+                0
+            };
             if target != 0 {
                 st.single_active[vk as usize] = 0;
                 return (true, Some(target));
@@ -927,6 +931,7 @@ mod platform {
     impl KeymapService {
         pub fn start(settings: KeymapSettings) -> Result<Self, String> {
             install_rules(&settings);
+            crate::echo::set_hotkey_defs(settings.hotkey_defs.clone());
             crate::echo::configure(
                 settings.key_echo_enabled,
                 settings.key_echo_pos_x,
@@ -935,6 +940,7 @@ mod platform {
                 settings.key_echo_size_px,
                 settings.key_echo_transparency,
                 settings.key_echo_avoid_fullscreen,
+                settings.key_echo_show_defs,
                 settings.theme_dark,
                 settings.theme_accent,
             );
@@ -964,6 +970,7 @@ mod platform {
 
         pub fn update(&self, settings: KeymapSettings) {
             install_rules(&settings);
+            crate::echo::set_hotkey_defs(settings.hotkey_defs.clone());
             crate::echo::configure(
                 settings.key_echo_enabled,
                 settings.key_echo_pos_x,
@@ -972,6 +979,7 @@ mod platform {
                 settings.key_echo_size_px,
                 settings.key_echo_transparency,
                 settings.key_echo_avoid_fullscreen,
+                settings.key_echo_show_defs,
                 settings.theme_dark,
                 settings.theme_accent,
             );

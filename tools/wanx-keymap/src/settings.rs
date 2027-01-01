@@ -2,6 +2,8 @@
 //! （多个按键组合 → 单个或多个按键组合）。
 
 use serde::{Deserialize, Serialize};
+
+use crate::hotkey::AppHotkeyDef;
 use serde_json::Value;
 
 /// 按键回显停留时长（毫秒）范围与步进。
@@ -86,12 +88,7 @@ pub fn key_echo_align_x(nx: f32) -> f32 {
 /// - 左对齐：键帽左缘与「位置」左缘对齐；居中对齐：键帽中心与「位置」中心对齐；
 ///   右对齐：键帽右缘与「位置」右缘对齐；
 /// - 键帽随「位置」连续移动，不吸附到固定点，并约束在屏幕范围内（可贴齐左右边缘）。
-pub fn key_echo_x_for_align(
-    nx: f32,
-    item_w: f32,
-    screen_w: f32,
-    marker_ratio: f32,
-) -> f32 {
+pub fn key_echo_x_for_align(nx: f32, item_w: f32, screen_w: f32, marker_ratio: f32) -> f32 {
     let anchor = nx * screen_w;
     let half = marker_ratio * screen_w * 0.5;
     let x = match key_echo_align(nx) {
@@ -213,6 +210,12 @@ pub struct KeymapSettings {
     /// 按键回显全屏避让：前景窗口处于全屏（游戏 / 全屏视频等）时不显示回显。默认开启。
     #[serde(default = "default_true")]
     pub key_echo_avoid_fullscreen: bool,
+    /// 按键回显快捷键定义：在键帽后显示快捷键作用（软件自定义优先，其次系统内置）。默认开启。
+    #[serde(default = "default_true")]
+    pub key_echo_show_defs: bool,
+    /// 快捷键定义：按软件（exe 文件名）区分的快捷键作用集合，供按键回显查询。
+    #[serde(default)]
+    pub hotkey_defs: Vec<AppHotkeyDef>,
     /// 运行时主题信息（不写入配置）：按键回显深浅色。
     #[serde(skip, default = "default_theme_dark")]
     pub theme_dark: bool,
@@ -233,6 +236,8 @@ impl Default for KeymapSettings {
             key_echo_size_px: KEY_ECHO_SIZE_DEFAULT,
             key_echo_transparency: KEY_ECHO_TRANSPARENCY_DEFAULT,
             key_echo_avoid_fullscreen: true,
+            key_echo_show_defs: true,
+            hotkey_defs: Vec::new(),
             theme_dark: default_theme_dark(),
             theme_accent: default_theme_accent(),
         }
@@ -331,6 +336,7 @@ impl KeymapSettings {
             / KEY_ECHO_TRANSPARENCY_STEP
             * KEY_ECHO_TRANSPARENCY_STEP)
             .min(KEY_ECHO_TRANSPARENCY_MAX);
+        crate::hotkey::sanitize_defs(&mut self.hotkey_defs);
     }
 }
 
@@ -701,6 +707,34 @@ mod tests {
         assert_eq!(s.key_echo_transparency, 30);
         let back = KeymapSettings::from_value(&s.to_value());
         assert_eq!(back.key_echo_transparency, 30);
+    }
+
+    #[test]
+    fn echo_show_defs_and_hotkey_defs_defaults_and_round_trip() {
+        // 新配置与旧配置均默认开启快捷键定义显示。
+        assert!(KeymapSettings::default().key_echo_show_defs);
+        let legacy = KeymapSettings::from_value(&serde_json::json!({}));
+        assert!(legacy.key_echo_show_defs);
+        // 定义随配置往返保存并被规范化。
+        let mut s = KeymapSettings::default();
+        s.hotkey_defs = vec![crate::hotkey::AppHotkeyDef {
+            app: "Chrome.EXE".into(),
+            name: "示例".into(),
+            entries: vec![crate::hotkey::HotkeyEntry {
+                keys: vec!["CTRL".into(), "T".into()],
+                desc: "新建标签页".into(),
+            }],
+        }];
+        s.sanitize();
+        let back = KeymapSettings::from_value(&s.to_value());
+        assert_eq!(back.hotkey_defs, s.hotkey_defs);
+        assert_eq!(back.hotkey_defs[0].app, "chrome.exe");
+        assert_eq!(back.hotkey_defs[0].entries[0].keys, vec!["ctrl", "t"]);
+        // 关闭开关后可持久化。
+        let mut off = KeymapSettings::default();
+        off.key_echo_show_defs = false;
+        let restored = KeymapSettings::from_value(&off.to_value());
+        assert!(!restored.key_echo_show_defs);
     }
 
     #[test]

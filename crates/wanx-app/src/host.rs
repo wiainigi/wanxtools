@@ -500,6 +500,17 @@ pub fn tick_repaint(windows: &HostWindows) {
     }
 }
 
+/// 全局快捷键触发「显示快捷键」居中弹窗：切换显示 / 隐藏前台软件的快捷键列表。
+pub fn toggle_keymap_defs_popup(windows: &HostWindows, cx: &mut App) {
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                view.toggle_defs_popup(cx);
+            });
+        }
+    }
+}
+
 /// 系统主题偏好变化时通知设置界面重新解析外观（仅「跟随系统」模式生效）。
 pub fn refresh_system_theme(windows: &HostWindows, cx: &mut App) {
     if let Ok(guard) = windows.settings_view.lock() {
