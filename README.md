@@ -150,7 +150,7 @@ Chotu-TTS 英文语音权重（`tools/wanx-shot/assets/chotu/`：`chotu_tts_v0_3
 发布由 GitHub Actions 自动完成（`.github/workflows/release.yml`），采用标签驱动，发布产物为 64 位安装包 `WanXTools_X.Y.Z_x64-setup.exe`（NSIS 按用户安装到 `%LOCALAPPDATA%\Programs\WanXTools`，无需管理员权限，卸载时可选是否清除配置与数据）：
 
 1. 将 `Cargo.toml` 中 `[workspace.package].version` 更新为目标版本并提交；
-2. 创建与版本号一致的标签（如 `v0.1.1`）并推送到远端：`git tag v0.1.1 && git push origin v0.1.1`；
+2. 创建与版本号一致的标签（如 `v0.2.1`）并推送到远端：`git tag v0.2.1 && git push origin v0.2.1`；
 3. 工作流在 `windows-latest` 上校验标签与版本号一致后执行 `cargo build --release --locked`，并用 `installer/wanxtools.nsi` 编译安装包，生成 `WanXTools_X.Y.Z_x64-setup.exe` 与 `SHA256SUMS.txt`，发布 GitHub Release。
 
 本地构建安装包（需安装 NSIS 3）：
@@ -158,7 +158,7 @@ Chotu-TTS 英文语音权重（`tools/wanx-shot/assets/chotu/`：`chotu_tts_v0_3
 ```powershell
 cargo build --release
 New-Item -ItemType Directory -Force dist | Out-Null
-makensis /DVERSION=0.1.1 /DSOURCE_EXE="$PWD\target\release\WanxTools.exe" /DOUTPUT_DIR="$PWD\dist" "$PWD\installer\wanxtools.nsi"
+makensis /DVERSION=0.2.1 /DSOURCE_EXE="$PWD\target\release\WanxTools.exe" /DOUTPUT_DIR="$PWD\dist" "$PWD\installer\wanxtools.nsi"
 ```
 
 ## 配置与数据目录
