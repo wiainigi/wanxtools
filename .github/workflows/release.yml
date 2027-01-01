@@ -72,7 +72,10 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $src = (Resolve-Path "target\release\WanxTools.exe").Path
           $out = (Resolve-Path "dist").Path
-          & $env:MAKENSIS "/DVERSION=$version" "/DSOURCE_EXE=$src" "/DOUTPUT_DIR=$out" "installer\wanxtools.nsi"
+          $nsi = (Resolve-Path "installer\wanxtools.nsi").Path
+          Write-Host "makensis=$env:MAKENSIS"
+          Write-Host "args: /DVERSION=$version /DSOURCE_EXE=$src /DOUTPUT_DIR=$out $nsi"
+          & $env:MAKENSIS "/DVERSION=$version" "/DSOURCE_EXE=$src" "/DOUTPUT_DIR=$out" "$nsi"
           if ($LASTEXITCODE -ne 0) {
             throw "makensis failed with exit code $LASTEXITCODE"
           }

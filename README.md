@@ -145,7 +145,7 @@ cargo test --workspace
 ```powershell
 cargo build --release
 New-Item -ItemType Directory -Force dist | Out-Null
-makensis /DVERSION=0.0.1 /DSOURCE_EXE="$PWD\target\release\WanxTools.exe" /DOUTPUT_DIR="$PWD\dist" installer\wanxtools.nsi
+makensis /DVERSION=0.0.1 /DSOURCE_EXE="$PWD\target\release\WanxTools.exe" /DOUTPUT_DIR="$PWD\dist" "$PWD\installer\wanxtools.nsi"
 ```
 
 ## 配置与数据目录
