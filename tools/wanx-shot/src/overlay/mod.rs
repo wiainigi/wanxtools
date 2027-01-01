@@ -19,6 +19,7 @@ use crate::{
     WM_APP_PIN_FOLDER_DONE, WM_APP_PIN_LAST, WM_APP_SETTINGS, WM_APP_SHUTDOWN, WM_APP_STOP_REC,
     WM_APP_TRANSLATE_CLOSE, WM_APP_TRANSLATE_DONE, WM_APP_TRIGGER,
 };
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
@@ -51,7 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LWA_ALPHA, LWA_COLORKEY, LoadCursorW, MA_ACTIVATE, MSG, MSLLHOOKSTRUCT, PostMessageW,
     PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
@@ -2304,29 +2305,103 @@ fn window_bounds(hwnd: HWND) -> Option<Rect> {
     Some(Rect::from_ltrb(rc.left, rc.top, rc.right, rc.bottom))
 }
 
-fn skip_window(hwnd: HWND) -> bool {
-    let class = class_name(hwnd);
-    if class.starts_with("WanxShot") {
-        return true;
+/// 与目标 ASCII 字符串逐 UTF-16 单元比较（窗口类名均为 ASCII）。
+fn utf16_eq(buf: &[u16], target: &str) -> bool {
+    let mut enc = target.encode_utf16();
+    for &c in buf {
+        match enc.next() {
+            Some(t) if t == c => {}
+            _ => return false,
+        }
     }
-    matches!(
-        class.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "Windows.UI.Core.CoreWindow"
-            | "ApplicationFrameWindow_HandShadow"
-            | "DV2ControlHost"
-            | "MsgrIMEWindowClass"
-            | "SysShadow"
-            | "Windows.Infrastructure.WindowManagementHost"
-            | "WanxMouseOverlayWindow"
-    )
+    enc.next().is_none()
+}
+
+fn utf16_starts_with(buf: &[u16], prefix: &str) -> bool {
+    let mut enc = prefix.encode_utf16();
+    for &c in buf {
+        match enc.next() {
+            Some(t) if t == c => {}
+            Some(_) => return false,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// 判定应跳过的外壳 / 本工具窗口；直接在栈缓冲上比较类名，避免逐窗口堆分配。
+fn skip_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return false;
+    }
+    let cls = &buf[..n as usize];
+    utf16_starts_with(cls, "WanxShot")
+        || utf16_eq(cls, "Progman")
+        || utf16_eq(cls, "WorkerW")
+        || utf16_eq(cls, "Shell_TrayWnd")
+        || utf16_eq(cls, "Shell_SecondaryTrayWnd")
+        || utf16_eq(cls, "Windows.UI.Core.CoreWindow")
+        || utf16_eq(cls, "ApplicationFrameWindow_HandShadow")
+        || utf16_eq(cls, "DV2ControlHost")
+        || utf16_eq(cls, "MsgrIMEWindowClass")
+        || utf16_eq(cls, "SysShadow")
+        || utf16_eq(cls, "Windows.Infrastructure.WindowManagementHost")
+        || utf16_eq(cls, "WanxMouseOverlayWindow")
+}
+
+/// 命中窗口缓存：鼠标在同一窗口内连续移动时，跳过整棵顶层窗口枚举。
+struct HoverHit {
+    at: Instant,
+    hwnd: HWND,
+    window_rect: Rect,
+    local: Rect,
+    title: String,
+}
+
+thread_local! {
+    static HOVER_CACHE: RefCell<Option<HoverHit>> = const { RefCell::new(None) };
 }
 
 /// 查找屏幕坐标点下最顶层的普通窗口（跳过桌面 / 任务栏 / 本工具窗口），返回局部坐标矩形与标题。
 fn window_at(sx: i32, sy: i32, screen: Rect) -> Option<(Rect, String)> {
+    // 快速路径：仍命中上次窗口（窗口未销毁 / 未隐藏 / 未最小化 / 未遮挡且边界未变）时直接返回，
+    // 并按固定周期重新全量枚举一次以跟上 Z 序变化。
+    let cached = HOVER_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let hit = cache.as_ref()?;
+        if hit.at.elapsed() > Duration::from_millis(500) || !hit.window_rect.contains(sx, sy) {
+            return None;
+        }
+        unsafe {
+            let h = hit.hwnd;
+            if IsWindow(h) == 0 || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+                return None;
+            }
+            if is_cloaked(h) {
+                return None;
+            }
+            match window_bounds(h) {
+                Some(b) if b == hit.window_rect => {}
+                _ => return None,
+            }
+        }
+        let local = Rect::new(
+            hit.window_rect.x - screen.x,
+            hit.window_rect.y - screen.y,
+            hit.window_rect.w,
+            hit.window_rect.h,
+        );
+        let local = local.intersect(&Rect::new(0, 0, screen.w, screen.h));
+        if local.w < 24 || local.h < 24 {
+            return None;
+        }
+        Some((local, hit.title.clone()))
+    });
+    if cached.is_some() {
+        return cached;
+    }
     unsafe {
         let mut h = GetTopWindow(ptr::null_mut());
         while !h.is_null() {
@@ -2341,6 +2416,15 @@ fn window_at(sx: i32, sy: i32, screen: Rect) -> Option<(Rect, String)> {
                             let local = local.intersect(&Rect::new(0, 0, screen.w, screen.h));
                             if local.w >= 24 && local.h >= 24 {
                                 let title = window_title(h);
+                                HOVER_CACHE.with(|cell| {
+                                    *cell.borrow_mut() = Some(HoverHit {
+                                        at: Instant::now(),
+                                        hwnd: h,
+                                        window_rect: b,
+                                        local,
+                                        title: title.clone(),
+                                    });
+                                });
                                 return Some((local, title));
                             }
                         }
@@ -2350,6 +2434,9 @@ fn window_at(sx: i32, sy: i32, screen: Rect) -> Option<(Rect, String)> {
             h = GetWindow(h, GW_HWNDNEXT);
         }
     }
+    HOVER_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
     None
 }
 

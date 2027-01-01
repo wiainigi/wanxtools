@@ -174,9 +174,9 @@ impl ClipItem {
         }
     }
 
-    /// 搜索匹配文本（小写）。
-    pub fn search_text(&self) -> String {
-        let mut s = String::new();
+    /// 将检索用原文写入复用的缓冲（调用方负责小写化或匹配）。
+    pub fn search_text_into(&self, s: &mut String) {
+        s.clear();
         s.push_str(self.kind.label());
         if self.pinned {
             s.push_str(" 短语");
@@ -195,6 +195,12 @@ impl ClipItem {
             s.push(' ');
             s.push_str(p);
         }
+    }
+
+    /// 搜索匹配文本（小写）。
+    pub fn search_text(&self) -> String {
+        let mut s = String::new();
+        self.search_text_into(&mut s);
         s.to_lowercase()
     }
 
@@ -840,12 +846,41 @@ pub fn clear_history(root: &Path) -> Result<usize, String> {
 }
 
 /// 清空默认分组的剪贴板历史文件并返回统计数据（供界面提示使用）。
+/// 历史条数缓存：按数据文件的修改时间与长度校验，设置页每帧渲染时无需重复解析 JSON。
+static HISTORY_COUNT_CACHE: Mutex<Option<(PathBuf, std::time::SystemTime, u64, usize)>> =
+    Mutex::new(None);
+
 pub fn history_count(root: &Path) -> usize {
     let _guard = lock();
-    read_items_unlocked(root, DEFAULT_GROUP_ID)
+    let path = items_file(root, DEFAULT_GROUP_ID);
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return 0,
+    };
+    let (mtime, len) = match (meta.modified(), meta.len()) {
+        (Ok(t), len) => (t, len),
+        (Err(_), _) => {
+            return read_items_unlocked(root, DEFAULT_GROUP_ID)
+                .iter()
+                .filter(|i| !i.pinned)
+                .count();
+        }
+    };
+    if let Ok(cache) = HISTORY_COUNT_CACHE.lock() {
+        if let Some((cpath, cmtime, clen, count)) = cache.as_ref() {
+            if cpath == &path && *cmtime == mtime && *clen == len {
+                return *count;
+            }
+        }
+    }
+    let count = read_items_unlocked(root, DEFAULT_GROUP_ID)
         .iter()
         .filter(|i| !i.pinned)
-        .count()
+        .count();
+    if let Ok(mut cache) = HISTORY_COUNT_CACHE.lock() {
+        *cache = Some((path, mtime, len, count));
+    }
+    count
 }
 
 #[cfg(test)]

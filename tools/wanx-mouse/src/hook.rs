@@ -569,7 +569,7 @@ mod win {
 
     /// 滚轮命中边缘时立即评估暂停状态并同步到叠加层；返回是否应放行滚轮。
     fn pause_now() -> bool {
-        let cfg = HOOK_CFG.with(|cell| cell.borrow().clone());
+        let cfg = HOOK_CFG.with(|cell| cell.borrow().as_ref().map(std::sync::Arc::clone));
         let Some(cfg) = cfg else { return false };
         let paused = cfg.lock().map(|g| should_pause(&g)).unwrap_or(false);
         unsafe {
@@ -592,6 +592,19 @@ mod win {
         }
     }
 
+    /// 与 ASCII 目标串忽略大小写比较（类名均为 ASCII，逐 UTF-16 单元比较）。
+    fn utf16_eq_ignore_ascii_case(buf: &[u16], target_lower: &str) -> bool {
+        let mut enc = target_lower.encode_utf16();
+        for &c in buf {
+            let lower = if (0x41..=0x5A).contains(&c) { c + 32 } else { c };
+            match enc.next() {
+                Some(t) if t == lower => {}
+                _ => return false,
+            }
+        }
+        enc.next().is_none()
+    }
+
     /// 判断前台窗口是否覆盖其所在显示器的完整物理区域（排除桌面 / 任务栏外壳窗口）。
     unsafe fn is_fullscreen(hwnd: HWND) -> bool {
         unsafe {
@@ -601,11 +614,13 @@ mod win {
             let mut class_buf = [0u16; 64];
             let n = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
             if n > 0 {
-                let class = String::from_utf16_lossy(&class_buf[..n as usize]).to_ascii_lowercase();
-                if matches!(
-                    class.as_str(),
-                    "progman" | "workerw" | "shell_traywnd" | "shell_secondarytraywnd"
-                ) {
+                // 直接在 UTF-16 缓冲上做 ASCII 小写比较，避免每次滚轮都分配字符串。
+                let cls = &class_buf[..n as usize];
+                if utf16_eq_ignore_ascii_case(cls, "progman")
+                    || utf16_eq_ignore_ascii_case(cls, "workerw")
+                    || utf16_eq_ignore_ascii_case(cls, "shell_traywnd")
+                    || utf16_eq_ignore_ascii_case(cls, "shell_secondarytraywnd")
+                {
                     return false;
                 }
             }

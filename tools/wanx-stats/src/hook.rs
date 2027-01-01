@@ -32,6 +32,7 @@ pub(crate) fn take_changed() -> bool {
 mod platform {
     use super::*;
     use crate::apps::save_apps;
+    use std::cell::RefCell;
     use crate::chart::{format_date, today_epoch_day};
     use std::ffi::c_void;
     use std::ptr;
@@ -385,6 +386,11 @@ mod platform {
         }
     }
 
+    thread_local! {
+        /// WM_INPUT 读取缓冲：复用容量，避免高速鼠标移动时每次消息都堆分配。
+        static INPUT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
     unsafe extern "system" fn raw_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -403,33 +409,40 @@ mod platform {
                     hdr_size,
                 );
                 if size as usize >= std::mem::size_of::<RAWINPUT>() {
-                    let mut buf = vec![0u8; size as usize];
-                    let got = GetRawInputData(
-                        lparam as windows_sys::Win32::UI::Input::HRAWINPUT,
-                        RID_INPUT,
-                        buf.as_mut_ptr() as *mut c_void,
-                        &mut size,
-                        hdr_size,
-                    );
-                    if got != u32::MAX && got as usize >= std::mem::size_of::<RAWINPUT>() {
-                        let raw = &*(buf.as_ptr() as *const RAWINPUT);
-                        if raw.header.dwType == RIM_TYPEMOUSE {
-                            let m = &raw.data.mouse;
-                            if (m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-                                let dx = m.lLastX as f64;
-                                let dy = m.lLastY as f64;
-                                if dx != 0.0 || dy != 0.0 {
-                                    // 原始计数与系统鼠标速度 / 指针加速无关；
-                                    // 按 1000 DPI 估算物理位移：1 count = 1/1000 英寸 = 0.0254mm，
-                                    // 换算为 96-DPI 逻辑像素（0.264583mm/px）：px = count × 0.096。
-                                    let dist = (dx * dx + dy * dy).sqrt();
-                                    let micro = (dist * 0.096 * 1000.0).round() as u64;
-                                    RAW_MICRO_PX.fetch_add(micro, Ordering::Relaxed);
-                                    RAW_ACTIVE.store(true, Ordering::Relaxed);
+                    // 复用钩子线程的缓冲区，避免每次 WM_INPUT 都重新分配与清零。
+                    INPUT_BUF.with(|cell| {
+                        let mut buf = cell.borrow_mut();
+                        buf.clear();
+                        buf.resize(size as usize, 0);
+                        let got = GetRawInputData(
+                            lparam as windows_sys::Win32::UI::Input::HRAWINPUT,
+                            RID_INPUT,
+                            buf.as_mut_ptr() as *mut c_void,
+                            &mut size,
+                            hdr_size,
+                        );
+                        if got != u32::MAX
+                            && got as usize >= std::mem::size_of::<RAWINPUT>()
+                        {
+                            let raw = &*(buf.as_ptr() as *const RAWINPUT);
+                            if raw.header.dwType == RIM_TYPEMOUSE {
+                                let m = &raw.data.mouse;
+                                if (m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
+                                    let dx = m.lLastX as f64;
+                                    let dy = m.lLastY as f64;
+                                    if dx != 0.0 || dy != 0.0 {
+                                        // 原始计数与系统鼠标速度 / 指针加速无关；
+                                        // 按 1000 DPI 估算物理位移：1 count = 1/1000 英寸 = 0.0254mm，
+                                        // 换算为 96-DPI 逻辑像素（0.264583mm/px）：px = count × 0.096。
+                                        let dist = (dx * dx + dy * dy).sqrt();
+                                        let micro = (dist * 0.096 * 1000.0).round() as u64;
+                                        RAW_MICRO_PX.fetch_add(micro, Ordering::Relaxed);
+                                        RAW_ACTIVE.store(true, Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }
-                    }
+                    });
                 }
                 return 0;
             }

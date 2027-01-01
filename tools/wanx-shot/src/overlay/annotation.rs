@@ -65,6 +65,15 @@ const CANCEL_COLOR: u32 = 0x00FF_00FF;
 /// （即使清除了 WS_EX_TRANSPARENT，鼠标也会落到下层窗口），因此用 1/255 的
 /// 近透明黑作为“透明且可命中”的底色；视觉上不可察觉，导出保存时统一转为不透明。
 const ANNOT_BG: u32 = 0x0100_0000;
+/// 覆盖层窗口在显示器底部留出的空隙（像素）：窗口高度少 1px，避免窗口矩形被
+/// 系统判定为覆盖整个显示器的“全屏应用”，从而在打开标注时自动进入勿扰模式。
+const OVERLAY_BOTTOM_GAP: i32 = 1;
+
+/// 覆盖层窗口的实际尺寸（宽 = 显示器宽，高 = 显示器高 - 1px）。
+#[inline]
+fn overlay_window_size(screen: GRect) -> (i32, i32) {
+    (screen.w.max(1), (screen.h - OVERLAY_BOTTOM_GAP).max(1))
+}
 
 #[inline]
 fn union_rect(a: GRect, b: GRect) -> GRect {
@@ -228,6 +237,9 @@ impl Annotation {
     pub(crate) fn create(engine: *mut c_void, shared: &Arc<crate::Shared>) -> Option<Self> {
         // 多屏适配：仅对呼出时的当前显示器生效，画布 / 覆盖层 / 底图均限制在该显示器内。
         let screen = gdi::cursor_monitor_rect();
+        // 窗口底部比显示器少 1px，避免被判定为全屏应用（否则会触发系统勿扰模式）；
+        // 画布与底图仍保持完整显示器尺寸，坐标换算也统一使用 `screen`。
+        let (win_w, win_h) = overlay_window_size(screen);
         // 标注画布初始化为近透明黑（alpha=1）：既不会把整屏遮黑，又能让分层窗口命中鼠标。
         // alpha=0 的区域会被 Windows 当作穿透区域，点击会落到下层窗口而无法标注。
         let mut canvas = Dib::new_uninit(screen.w, screen.h)?;
@@ -249,8 +261,8 @@ impl Annotation {
                 WS_POPUP,
                 screen.x,
                 screen.y,
-                screen.w,
-                screen.h,
+                win_w,
+                win_h,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 GetModuleHandleW(ptr::null()),
@@ -361,8 +373,8 @@ impl Annotation {
                 HWND_TOPMOST,
                 screen.x,
                 screen.y,
-                screen.w,
-                screen.h,
+                win_w,
+                win_h,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
         }
@@ -392,9 +404,10 @@ impl Annotation {
             x: self.screen.x,
             y: self.screen.y,
         };
+        let (win_w, win_h) = overlay_window_size(self.screen);
         let sz = SIZE {
-            cx: self.screen.w,
-            cy: self.screen.h,
+            cx: win_w,
+            cy: win_h,
         };
         let src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
@@ -412,10 +425,10 @@ impl Annotation {
         let prc_dirty = match dirty {
             Some(g) => {
                 rc = RECT {
-                    left: g.x.clamp(0, self.screen.w),
-                    top: g.y.clamp(0, self.screen.h),
-                    right: g.right().clamp(0, self.screen.w),
-                    bottom: g.bottom().clamp(0, self.screen.h),
+                    left: g.x.clamp(0, win_w),
+                    top: g.y.clamp(0, win_h),
+                    right: g.right().clamp(0, win_w),
+                    bottom: g.bottom().clamp(0, win_h),
                 };
                 if rc.right <= rc.left || rc.bottom <= rc.top {
                     return;
@@ -2346,6 +2359,14 @@ mod tests {
         let shared = test_shared();
         let dummy = 1usize as *mut c_void;
         let mut ann = Annotation::create(dummy, &shared).expect("annotation create");
+        let mut wr: RECT = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { GetWindowRect(ann.hwnd, &mut wr) }, 0);
+        assert_eq!(wr.right - wr.left, ann.screen.w, "覆盖层窗口宽度等于显示器宽度");
+        assert_eq!(
+            wr.bottom - wr.top,
+            ann.screen.h - OVERLAY_BOTTOM_GAP,
+            "覆盖层窗口底部留出 1px，避免被系统判定为全屏应用（勿扰模式）"
+        );
         assert!(ann.penetrate, "默认穿透");
         assert!(!ann.toolbar_draw_active(), "默认未选绘制工具");
         ann.canvas.flush();

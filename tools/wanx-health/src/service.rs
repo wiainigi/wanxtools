@@ -768,6 +768,18 @@ mod platform {
         action
     }
 
+    /// 与目标 ASCII 字符串逐 UTF-16 单元比较。
+    fn utf16_eq(buf: &[u16], target: &str) -> bool {
+        let mut enc = target.encode_utf16();
+        for &c in buf {
+            match enc.next() {
+                Some(t) if t == c => {}
+                _ => return false,
+            }
+        }
+        enc.next().is_none()
+    }
+
     /// 当前前台窗口是否覆盖整个显示器（全屏程序 / 全屏视频 / 游戏）。
     /// 弹窗定位与全屏判定共用前台显示器，避免多屏误抑制。
     fn foreground_is_fullscreen() -> bool {
@@ -780,11 +792,13 @@ mod platform {
             let mut cls = [0u16; 64];
             let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
             if n > 0 {
-                let name = String::from_utf16_lossy(&cls[..n as usize]);
-                if matches!(
-                    name.as_str(),
-                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                ) {
+                // 直接在 UTF-16 缓冲上比较，避免每秒一次的字符串分配。
+                let name = &cls[..n as usize];
+                if utf16_eq(name, "Progman")
+                    || utf16_eq(name, "WorkerW")
+                    || utf16_eq(name, "Shell_TrayWnd")
+                    || utf16_eq(name, "Shell_SecondaryTrayWnd")
+                {
                     return false;
                 }
             }
@@ -812,9 +826,9 @@ mod platform {
     fn tick(hwnd: HWND) {
         let now = Instant::now();
         let idle = idle_seconds();
-        let fullscreen = foreground_is_fullscreen();
+        // 仅在全屏抑制开启时才查询前景窗口，关闭时不做无谓的 Win32 调用。
         let paused = SESSION_LOCKED.load(AtomicOrdering::Acquire)
-            || (SUPPRESS_FULLSCREEN.load(AtomicOrdering::Relaxed) && fullscreen);
+            || (SUPPRESS_FULLSCREEN.load(AtomicOrdering::Relaxed) && foreground_is_fullscreen());
 
         let action = STATE.with(|cell| {
             let mut st = cell.borrow_mut();

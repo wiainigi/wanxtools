@@ -210,6 +210,9 @@ pub struct KeymapSettings {
     /// 按键回显透明度百分比（0–90，步进 10，默认 20；数值越大越透明）。
     #[serde(default = "default_key_echo_transparency")]
     pub key_echo_transparency: u32,
+    /// 按键回显全屏避让：前景窗口处于全屏（游戏 / 全屏视频等）时不显示回显。默认开启。
+    #[serde(default = "default_true")]
+    pub key_echo_avoid_fullscreen: bool,
     /// 运行时主题信息（不写入配置）：按键回显深浅色。
     #[serde(skip, default = "default_theme_dark")]
     pub theme_dark: bool,
@@ -229,6 +232,7 @@ impl Default for KeymapSettings {
             key_echo_duration_ms: KEY_ECHO_DURATION_DEFAULT_MS,
             key_echo_size_px: KEY_ECHO_SIZE_DEFAULT,
             key_echo_transparency: KEY_ECHO_TRANSPARENCY_DEFAULT,
+            key_echo_avoid_fullscreen: true,
             theme_dark: default_theme_dark(),
             theme_accent: default_theme_accent(),
         }
@@ -697,5 +701,23 @@ mod tests {
         assert_eq!(s.key_echo_transparency, 30);
         let back = KeymapSettings::from_value(&s.to_value());
         assert_eq!(back.key_echo_transparency, 30);
+    }
+
+    #[test]
+    fn echo_fullscreen_avoidance_defaults_enabled_and_round_trips() {
+        // 新配置与缺少该字段的旧配置均默认开启全屏避让。
+        assert!(KeymapSettings::default().key_echo_avoid_fullscreen);
+        let legacy = KeymapSettings::from_value(&serde_json::json!({}));
+        assert!(legacy.key_echo_avoid_fullscreen);
+        let legacy_existing = KeymapSettings::from_value(&serde_json::json!({
+            "key_echo_enabled": true,
+            "key_echo_transparency": 30
+        }));
+        assert!(legacy_existing.key_echo_avoid_fullscreen);
+        // 关闭后可持久化并原样读回。
+        let mut s = KeymapSettings::default();
+        s.key_echo_avoid_fullscreen = false;
+        let restored = KeymapSettings::from_value(&s.to_value());
+        assert!(!restored.key_echo_avoid_fullscreen);
     }
 }

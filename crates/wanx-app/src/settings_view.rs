@@ -946,9 +946,7 @@ impl SettingsView {
             .into_iter()
             .filter_map(|(s, id)| parse_hotkey(&s).ok().map(|h| (h, id)))
             .collect();
-        if let Ok(mut guard) = self.routes.write() {
-            *guard = routes;
-        }
+        wanx_hotkey::replace_routes(&self.routes, routes);
     }
 
     /// 检测目标快捷键是否与软件内其他工具冲突，返回冲突工具名称。
@@ -3115,6 +3113,13 @@ impl SettingsView {
     fn toggle_keymap_echo(&mut self, cx: &mut Context<Self>) {
         let mut ks = keymap_settings(&self.config);
         ks.key_echo_enabled = !ks.key_echo_enabled;
+        self.commit_keymap(ks, cx);
+    }
+
+    /// 切换按键回显全屏避让开关。
+    fn toggle_keymap_echo_avoid_fullscreen(&mut self, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        ks.key_echo_avoid_fullscreen = !ks.key_echo_avoid_fullscreen;
         self.commit_keymap(ks, cx);
     }
 
@@ -7830,6 +7835,15 @@ impl SettingsView {
                     &p,
                     cx,
                     |this, _w, cx| this.toggle_keymap_echo(cx),
+                ))
+                .child(toggle_row(
+                    "keymap-key-echo-avoid-fullscreen",
+                    "全屏避让",
+                    "当前台窗口处于全屏（游戏、全屏视频等）时不显示按键回显，避免遮挡画面（默认开启）",
+                    ks.key_echo_avoid_fullscreen,
+                    &p,
+                    cx,
+                    |this, _w, cx| this.toggle_keymap_echo_avoid_fullscreen(cx),
                 ))
                 .child(stepper_row(
                     "keymap-echo-size",

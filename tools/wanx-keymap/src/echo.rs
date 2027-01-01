@@ -30,13 +30,13 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA,
-        LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        TranslateMessage, UnregisterClassW, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_PAINT,
-        WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsZoomed,
+        KillTimer, LWA_ALPHA, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, TranslateMessage, UnregisterClassW, WM_CREATE, WM_DESTROY,
+        WM_DISPLAYCHANGE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const WM_APP: u32 = 0x8000;
@@ -65,6 +65,8 @@ mod platform {
     static THEME_ACCENT: AtomicU32 = AtomicU32::new(0x60a5fa);
     /// 回显透明度百分比（0=完全不透明，90=最透明）。
     static TRANSPARENCY_PCT: AtomicU32 = AtomicU32::new(20);
+    /// 全屏避让：前景窗口处于全屏时不显示按键回显（默认开启）。
+    static AVOID_FULLSCREEN: AtomicBool = AtomicBool::new(true);
     static HWND_VALUE: AtomicIsize = AtomicIsize::new(0);
     static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
@@ -81,6 +83,26 @@ mod platform {
         let g = (rgb >> 8) & 0xff;
         let b = rgb & 0xff;
         r | (g << 8) | (b << 16)
+    }
+
+    /// 与目标 ASCII 字符串逐 UTF-16 单元比较，避免每次构造 `String`。
+    fn utf16_eq(buf: &[u16], target: &str) -> bool {
+        let mut enc = target.encode_utf16();
+        for &c in buf {
+            match enc.next() {
+                Some(t) if t == c => {}
+                _ => return false,
+            }
+        }
+        enc.next().is_none()
+    }
+
+    /// 桌面 / 任务栏等外壳窗口（虽铺满屏幕但不属于全屏程序）。
+    unsafe fn is_desktop_shell_class(buf: &[u16]) -> bool {
+        utf16_eq(buf, "Progman")
+            || utf16_eq(buf, "WorkerW")
+            || utf16_eq(buf, "Shell_TrayWnd")
+            || utf16_eq(buf, "Shell_SecondaryTrayWnd")
     }
 
     /// 将 Windows 虚拟键码转换为回显用的可读按键名。
@@ -148,34 +170,41 @@ mod platform {
     }
 
     fn echo_combo_label(vk: u32, ctrl: bool, alt: bool, shift: bool, win: bool) -> String {
-        let base = match echo_key_label(vk).as_str() {
-            "LShift" | "RShift" => "Shift".to_string(),
-            "LCtrl" | "RCtrl" => "Ctrl".to_string(),
-            "LAlt" | "RAlt" => "Alt".to_string(),
-            "LWin" | "RWin" => "Win".to_string(),
-            other => other.to_string(),
+        let raw = echo_key_label(vk);
+        let base: &str = match raw.as_str() {
+            "LShift" | "RShift" => "Shift",
+            "LCtrl" | "RCtrl" => "Ctrl",
+            "LAlt" | "RAlt" => "Alt",
+            "LWin" | "RWin" => "Win",
+            other => other,
         };
-        let mut parts: Vec<String> = Vec::new();
         let is_ctrl = base == "Ctrl";
         let is_alt = base == "Alt";
         let is_shift = base == "Shift";
         let is_win = base == "Win";
+        fn push_part(out: &mut String, part: &str) {
+            if !out.is_empty() {
+                out.push_str(" + ");
+            }
+            out.push_str(part);
+        }
+        let mut out = String::with_capacity(24);
         if ctrl || is_ctrl {
-            parts.push("Ctrl".into());
+            push_part(&mut out, "Ctrl");
         }
         if alt || is_alt {
-            parts.push("Alt".into());
+            push_part(&mut out, "Alt");
         }
         if shift || is_shift {
-            parts.push("Shift".into());
+            push_part(&mut out, "Shift");
         }
         if win || is_win {
-            parts.push("Win".into());
+            push_part(&mut out, "Win");
         }
         if !(is_ctrl || is_alt || is_shift || is_win) {
-            parts.push(base);
+            push_part(&mut out, base);
         }
-        parts.join(" + ")
+        out
     }
 
     /// 更新回显开关、归一化位置、时长、大小与主题；运行中则通知回显线程立即重排与重绘。
@@ -186,6 +215,7 @@ mod platform {
         duration_ms: u32,
         size_px: u32,
         transparency_pct: u32,
+        avoid_fullscreen: bool,
         theme_dark: bool,
         theme_accent: u32,
     ) {
@@ -202,6 +232,7 @@ mod platform {
         DURATION_MS.store(duration_ms.clamp(1000, 5000), Ordering::Relaxed);
         SIZE_PX.store(size_px.clamp(32, 96), Ordering::Relaxed);
         TRANSPARENCY_PCT.store(transparency_pct.min(90), Ordering::Relaxed);
+        AVOID_FULLSCREEN.store(avoid_fullscreen, Ordering::Relaxed);
         THEME_DARK.store(theme_dark, Ordering::Relaxed);
         THEME_ACCENT.store(theme_accent, Ordering::Relaxed);
         let raw = HWND_VALUE.load(Ordering::Acquire);
@@ -242,20 +273,13 @@ mod platform {
         }
     }
 
-    /// 显示一条按键回显文案（如 `Ctrl + Shift + K`）。
-    pub fn show_label(label: &str) {
-        if !ENABLED.load(Ordering::Relaxed) || label.is_empty() {
-            return;
-        }
-        let raw = HWND_VALUE.load(Ordering::Acquire);
-        if raw == 0 {
-            return;
-        }
+    /// 入队已构造好的文案并通知回显线程（调用方已完成开关 / 全屏 / 句柄检查）。
+    fn enqueue_label(raw: isize, label: String) {
         if let Ok(mut q) = PENDING.lock() {
             if q.len() >= 32 {
                 q.pop_front();
             }
-            q.push_back(label.to_string());
+            q.push_back(label);
         }
         unsafe {
             PostMessageW(raw as HWND, WM_APP_ECHO, 0, 0);
@@ -266,7 +290,9 @@ mod platform {
     pub fn handle_key(vk: u32, down: bool, show: bool) {
         if !down {
             if let Ok(mut held) = ECHO_DOWN.lock() {
-                held.retain(|k| *k != vk);
+                if held.iter().any(|k| *k == vk) {
+                    held.retain(|k| *k != vk);
+                }
             }
             return;
         }
@@ -284,11 +310,24 @@ mod platform {
         if !fresh || !show {
             return;
         }
+        // 与 show_label 的前置判断一致：关闭 / 无窗口 / 全屏避让时不构造任何文案。
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let raw = HWND_VALUE.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        if suppressed_by_fullscreen() {
+            return;
+        }
         // 优先使用本模块维护的按下集合判断修饰键：低级键盘钩子内部调用
         // GetAsyncKeyState 对部分组合键（如 Alt+Space）并不可靠。
+        // 不再克隆按下集合，直接在锁内借用判断。
         let (ctrl, alt, shift, win) = {
-            let held = ECHO_DOWN.lock().map(|g| g.clone()).unwrap_or_default();
-            let tracked = |keys: &[u32]| keys.iter().any(|vk| held.iter().any(|k| k == vk));
+            let guard = ECHO_DOWN.lock().ok();
+            let held: &[u32] = guard.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
+            let tracked = |keys: &[u32]| keys.iter().any(|vk| held.contains(vk));
             unsafe {
                 let ctrl = tracked(&[0x11, 0xA2, 0xA3])
                     || GetAsyncKeyState(0x11) < 0
@@ -309,7 +348,7 @@ mod platform {
             }
         };
         let label = echo_combo_label(vk, ctrl, alt, shift, win);
-        show_label(&label);
+        enqueue_label(raw, label);
     }
 
     /// 关闭并回收回显窗口线程。
@@ -440,15 +479,7 @@ mod platform {
             if !fg.is_null() {
                 let mut buf = [0u16; 64];
                 let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
-                let cls = if n > 0 {
-                    String::from_utf16_lossy(&buf[..n as usize])
-                } else {
-                    String::new()
-                };
-                let desktop = matches!(
-                    cls.as_str(),
-                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                );
+                let desktop = n > 0 && is_desktop_shell_class(&buf[..n as usize]);
                 if !desktop {
                     hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
                 }
@@ -475,6 +506,58 @@ mod platform {
                 rc.bottom as f32,
             ))
         }
+    }
+
+    /// 判断窗口矩形（`left, top, right, bottom`）是否覆盖整个显示器；最大化窗口不计为全屏
+    /// （最大化窗口矩形会超出显示器边界，须单独排除）。
+    fn window_covers_monitor(
+        win: (i32, i32, i32, i32),
+        mon: (i32, i32, i32, i32),
+        zoomed: bool,
+    ) -> bool {
+        if zoomed {
+            return false;
+        }
+        win.0 <= mon.0 && win.1 <= mon.1 && win.2 >= mon.2 && win.3 >= mon.3
+    }
+
+    /// 前景窗口是否为全屏窗口（真全屏或无边框全屏）；桌面 / 任务栏等外壳窗口不计入。
+    unsafe fn foreground_is_fullscreen() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(fg, buf.as_mut_ptr(), buf.len() as i32);
+            if n > 0 && is_desktop_shell_class(&buf[..n as usize]) {
+                return false;
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            if GetWindowRect(fg, &mut rc) == 0 {
+                return false;
+            }
+            let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if hmon.is_null() {
+                return false;
+            }
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) == 0 {
+                return false;
+            }
+            let mon = mi.rcMonitor;
+            window_covers_monitor(
+                (rc.left, rc.top, rc.right, rc.bottom),
+                (mon.left, mon.top, mon.right, mon.bottom),
+                IsZoomed(fg) != 0,
+            )
+        }
+    }
+
+    /// 全屏避让生效：开关开启且当前前景窗口为全屏。
+    fn suppressed_by_fullscreen() -> bool {
+        AVOID_FULLSCREEN.load(Ordering::Relaxed) && unsafe { foreground_is_fullscreen() }
     }
 
     unsafe fn work_area() -> (f32, f32, f32, f32) {
@@ -749,6 +832,15 @@ mod platform {
 
     fn tick(hwnd0: HWND, state: &mut EchoState, now: Instant, force: bool) {
         let duration_ms = DURATION_MS.load(Ordering::Relaxed) as f32;
+        // 全屏避让：显示期间前台切入全屏时，让仍在显示的回显在 500ms 内渐隐，避免遮挡全屏内容。
+        if !state.items.is_empty() && suppressed_by_fullscreen() {
+            for item in state.items.iter_mut() {
+                if !item.evict {
+                    item.evict = true;
+                    item.evict_start = Some(now);
+                }
+            }
+        }
         let mut remove: Vec<usize> = Vec::new();
         let mut any_left = false;
         for ix in 0..state.items.len() {
@@ -1148,6 +1240,19 @@ mod platform {
             let (x, _) = target_pos_in(work, 0, w, h, 1.0, 0.95, 0.14, 56);
             assert!(x >= work.0 && x + w as f32 <= work.2, "右对齐 x={x}");
         }
+
+        #[test]
+        fn fullscreen_detection_matches_covering_windows_only() {
+            let mon = (0, 0, 1920, 1080);
+            // 覆盖整个显示器的非最大化窗口视为全屏（含边框略超出显示器的情况）。
+            assert!(window_covers_monitor((0, 0, 1920, 1080), mon, false));
+            assert!(window_covers_monitor((-8, -8, 1928, 1088), mon, false));
+            // 最大化窗口的矩形同样覆盖显示器，但不算全屏。
+            assert!(!window_covers_monitor((-8, -8, 1928, 1088), mon, true));
+            // 未铺满（如普通窗口 / 非全屏视频）或仅覆盖副屏时不算全屏。
+            assert!(!window_covers_monitor((100, 100, 1200, 900), mon, false));
+            assert!(!window_covers_monitor((1920, 0, 3840, 1080), mon, false));
+        }
     }
 }
 
@@ -1160,6 +1265,7 @@ mod platform {
         _duration_ms: u32,
         _size_px: u32,
         _transparency_pct: u32,
+        _avoid_fullscreen: bool,
         _theme_dark: bool,
         _theme_accent: u32,
     ) {

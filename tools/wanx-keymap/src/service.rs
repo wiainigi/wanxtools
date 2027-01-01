@@ -1,7 +1,7 @@
 //! 按键映射服务：全局键盘钩子拦截映射按键，并通过 SendInput 注入目标按键。
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -85,12 +85,19 @@ struct Compiled {
     /// (源虚拟键, 目标虚拟键, 键盘归属：0 全部 / 1 本机 / 2 外部)
     singles: Vec<(u32, u32, u8)>,
     combos: Vec<(Vec<u32>, Vec<u32>, u8)>,
+    /// 单键映射预索引：`single_lookup[虚拟键][设备 0/1/2]` → 目标虚拟键（0 表示无映射），
+    /// 避免每次按键都线性扫描 `singles`。
+    single_lookup: [[u32; 3]; 256],
 }
 
 static RULES: Mutex<Compiled> = Mutex::new(Compiled {
     singles: Vec::new(),
     combos: Vec::new(),
+    single_lookup: [[0; 3]; 256],
 });
+
+/// 已启用映射规则条数：为 0 时钩子热路径直接放行，不取锁也不访问线程状态。
+static RULE_COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn lock_rules() -> std::sync::MutexGuard<'static, Compiled> {
     RULES.lock().unwrap_or_else(|e| e.into_inner())
@@ -100,6 +107,7 @@ fn install_rules(settings: &KeymapSettings) {
     let mut compiled = Compiled {
         singles: Vec::new(),
         combos: Vec::new(),
+        single_lookup: [[0; 3]; 256],
     };
     for m in &settings.singles {
         if !m.enabled {
@@ -119,7 +127,23 @@ fn install_rules(settings: &KeymapSettings) {
             compiled.combos.push((from, to, device_code(&m.device)));
         }
     }
-    *lock_rules() = compiled;
+    // 按原始规则顺序填充预索引，先到先得，保持与线性首匹配一致的语义。
+    for &(from, to, code) in &compiled.singles {
+        if from >= 256 {
+            continue;
+        }
+        for d in 0..3u8 {
+            if compiled.single_lookup[from as usize][d as usize] == 0
+                && (code == 0 || d == 0 || code == d)
+            {
+                compiled.single_lookup[from as usize][d as usize] = to;
+            }
+        }
+    }
+    let count = (compiled.singles.len() + compiled.combos.len()) as u32;
+    let mut guard = lock_rules();
+    *guard = compiled;
+    RULE_COUNT.store(count, Ordering::Relaxed);
 }
 
 /// 估算按键工具当前常驻内存（映射规则表、按键回显窗口与待显示队列等），供工具箱显示。
@@ -141,7 +165,7 @@ pub fn memory_estimate_bytes() -> u64 {
 mod platform {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicIsize, AtomicU8, AtomicU32};
@@ -191,8 +215,10 @@ mod platform {
 
     struct HookState {
         pressed: Vec<u32>,
-        single_active: HashMap<u32, u32>,
-        suppressed: HashSet<u32>,
+        /// 单键映射按下状态：`single_active[虚拟键]` 为按下时注入的目标键（0 表示未占用）。
+        single_active: [u32; 256],
+        /// 组合键已抑制的物理按键位图（0..256）。
+        suppressed: [u64; 4],
         combo_fired: bool,
     }
 
@@ -200,10 +226,34 @@ mod platform {
         fn new() -> Self {
             Self {
                 pressed: Vec::new(),
-                single_active: HashMap::new(),
-                suppressed: HashSet::new(),
+                single_active: [0; 256],
+                suppressed: [0; 4],
                 combo_fired: false,
             }
+        }
+
+        #[inline]
+        fn set_suppressed(&mut self, vk: u32) {
+            if vk < 256 {
+                self.suppressed[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+            }
+        }
+
+        #[inline]
+        fn clear_suppressed(&mut self, vk: u32) -> bool {
+            if vk >= 256 {
+                return false;
+            }
+            let slot = &mut self.suppressed[(vk >> 6) as usize];
+            let bit = 1u64 << (vk & 63);
+            let had = (*slot & bit) != 0;
+            *slot &= !bit;
+            had
+        }
+
+        #[inline]
+        fn suppressed_empty(&self) -> bool {
+            self.suppressed.iter().all(|s| *s == 0)
         }
     }
 
@@ -233,45 +283,60 @@ mod platform {
     }
 
     fn on_down(vk: u32, device: u8) -> bool {
+        if RULE_COUNT.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let action = STATE.with(|cell| {
             let mut st = cell.borrow_mut();
             let rules = lock_rules();
-            if let Some(target) = rules
-                .singles
-                .iter()
-                .find(|(from, _, code)| {
-                    *from == vk && (*code == 0 || device == 0 || *code == device)
-                })
-                .map(|(_, to, _)| *to)
-            {
-                if st.single_active.contains_key(&vk) {
+            let target = if vk < 256 && (device as usize) < 3 {
+                rules.single_lookup[vk as usize][device as usize]
+            } else {
+                rules
+                    .singles
+                    .iter()
+                    .find(|(from, _, code)| {
+                        *from == vk && (*code == 0 || device == 0 || *code == device)
+                    })
+                    .map(|(_, to, _)| *to)
+                    .unwrap_or(0)
+            };
+            if target != 0 {
+                if vk < 256 && st.single_active[vk as usize] != 0 {
                     return DownAction::Swallow;
                 }
-                st.single_active.insert(vk, target);
+                if vk < 256 {
+                    st.single_active[vk as usize] = target;
+                }
                 return DownAction::InjectKey(target);
             }
             if !st.pressed.contains(&vk) {
                 st.pressed.push(vk);
             }
-            if let Some((from, to, _)) = rules.combos.iter().find(|(from, _, code)| {
-                same_set(from, &st.pressed) && (*code == 0 || device == 0 || *code == device)
-            }) {
+            let combo = if rules.combos.is_empty() {
+                None
+            } else {
+                rules.combos.iter().find_map(|(from, to, code)| {
+                    (same_set(from, &st.pressed)
+                        && (*code == 0 || device == 0 || *code == device))
+                        .then(|| (from.clone(), to.clone()))
+                })
+            };
+            if let Some((source, target)) = combo {
                 if st.combo_fired {
                     return DownAction::Swallow;
                 }
                 st.combo_fired = true;
-                let source = from.clone();
-                let target = to.clone();
-                for k in &source {
-                    st.suppressed.insert(*k);
+                for &k in &source {
+                    st.set_suppressed(k);
                 }
                 return DownAction::InjectCombo(source, target);
             }
             if st.combo_fired
-                && rules
-                    .combos
-                    .iter()
-                    .any(|(from, _, _)| from.contains(&vk) && same_set(from, &st.pressed))
+                && !rules.combos.is_empty()
+                && rules.combos.iter().any(|(from, _, _)| {
+                    from.contains(&vk) && same_set(from, &st.pressed)
+                })
             {
                 return DownAction::Swallow;
             }
@@ -294,12 +359,21 @@ mod platform {
     fn on_up(vk: u32) -> bool {
         let action = STATE.with(|cell| {
             let mut st = cell.borrow_mut();
-            if let Some(target) = st.single_active.remove(&vk) {
+            let target = if vk < 256 { st.single_active[vk as usize] } else { 0 };
+            if target != 0 {
+                st.single_active[vk as usize] = 0;
                 return (true, Some(target));
             }
+            if RULE_COUNT.load(Ordering::Relaxed) == 0
+                && st.pressed.is_empty()
+                && st.suppressed_empty()
+                && !st.combo_fired
+            {
+                return (false, None);
+            }
             st.pressed.retain(|k| *k != vk);
-            let suppressed = st.suppressed.remove(&vk);
-            if st.suppressed.is_empty() {
+            let suppressed = st.clear_suppressed(vk);
+            if st.suppressed_empty() {
                 st.combo_fired = false;
             }
             (suppressed, None)
@@ -860,6 +934,7 @@ mod platform {
                 settings.key_echo_duration_ms,
                 settings.key_echo_size_px,
                 settings.key_echo_transparency,
+                settings.key_echo_avoid_fullscreen,
                 settings.theme_dark,
                 settings.theme_accent,
             );
@@ -896,6 +971,7 @@ mod platform {
                 settings.key_echo_duration_ms,
                 settings.key_echo_size_px,
                 settings.key_echo_transparency,
+                settings.key_echo_avoid_fullscreen,
                 settings.theme_dark,
                 settings.theme_accent,
             );

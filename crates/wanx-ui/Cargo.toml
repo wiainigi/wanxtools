@@ -8,7 +8,6 @@ description = "Shared GPUI widgets, theme palette and Win32 window helpers"
 [dependencies]
 gpui.workspace = true
 raw-window-handle.workspace = true
-serde.workspace = true
 image.workspace = true
 unicode-segmentation.workspace = true
 wanx-core.workspace = true

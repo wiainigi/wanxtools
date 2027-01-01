@@ -8,6 +8,7 @@
 //! `initials()` / `full_pinyin()` 在建立索引时调用一次，结果缓存到索引项中。
 
 use pinyin::ToPinyinMulti;
+use std::sync::OnceLock;
 
 /// 全拼检索键最多保留的变体数（主读音组合 + 多音字替换组合），避免索引膨胀。
 const MAX_FULL_PINYIN_VARIANTS: usize = 8;
@@ -105,17 +106,41 @@ const GROUPS: &[(char, &str)] = &[
 /// GB2312 未收录的生僻字或应用名常见多音字覆盖。
 const EXTRA: &[(char, char)] = &[('乐', 'y')];
 
+/// 首字母查找表：按字符排序的紧凑静态数组，首次使用时一次性构建，
+/// 避免索引生成阶段对每个汉字线性扫描 GB2312 分组串。
+fn initial_table() -> &'static [(char, char)] {
+    static TABLE: OnceLock<Box<[(char, char)]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v: Vec<(char, char)> = Vec::with_capacity(3800);
+        for &(g, chars) in GROUPS {
+            for ch in chars.chars() {
+                v.push((ch, g));
+            }
+        }
+        // EXTRA 排在同名分组条目之后，排序后去重保留后者（覆盖分组默认读音）。
+        for &(ch, g) in EXTRA {
+            v.push((ch, g));
+        }
+        v.sort_by_key(|&(c, _)| c);
+        v.dedup_by(|a, b| {
+            if a.0 == b.0 {
+                b.1 = a.1;
+                true
+            } else {
+                false
+            }
+        });
+        v.into_boxed_slice()
+    })
+}
+
 /// 单字转拼音首字母（小写字母）；非汉字或未知汉字返回 None。
 fn initial_of(ch: char) -> Option<char> {
-    if let Some(&(_, g)) = EXTRA.iter().find(|&&(c, _)| c == ch) {
-        return Some(g);
-    }
-    for &(g, chars) in GROUPS {
-        if chars.contains(ch) {
-            return Some(g);
-        }
-    }
-    None
+    let table = initial_table();
+    table
+        .binary_search_by_key(&ch, |&(c, _)| c)
+        .ok()
+        .map(|i| table[i].1)
 }
 
 /// 生成文本的检索首字母串：ASCII 字母数字保留小写，汉字取拼音首字母，其余字符跳过。

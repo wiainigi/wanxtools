@@ -1155,6 +1155,22 @@ fn search_entries_within(
             let Ok(bytes) = std::fs::read(&entry.path) else {
                 continue;
             };
+            // 纯 ASCII 文本（绝大多数源码 / 配置）：直接在原始字节上做 ASCII 大小写无关匹配，
+            // 未命中时不构造整份小写拷贝；其余情况保持原有 Unicode 小写匹配路径。
+            if bytes.is_ascii() && q.is_ascii() {
+                let Some(pos) = find_ascii_ci(&bytes, q.as_bytes()) else {
+                    continue;
+                };
+                let text = String::from_utf8_lossy(&bytes);
+                let snippet = content_snippet(&text, pos, q.len()).to_lowercase();
+                out.push(file_item(
+                    entry,
+                    "content",
+                    "内容",
+                    format!("{} · {snippet}", entry.path),
+                ));
+                continue;
+            }
             let text = String::from_utf8_lossy(&bytes).to_lowercase();
             if let Some(pos) = text.find(q) {
                 let snippet = content_snippet(&text, pos, q.len());
@@ -1201,6 +1217,41 @@ pub fn search_files(settings: &LauncherSettings, query: &str) -> Vec<LauncherIte
 pub(crate) fn is_text_file(lower_name: &str) -> bool {
     let ext = lower_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     TEXT_EXTENSIONS.contains(&ext)
+}
+
+/// 在字节序列中查找 ASCII 大小写无关的子串，返回首个匹配的字节偏移。
+fn find_ascii_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - needle.len();
+    let mut i = 0;
+    while i <= last_start {
+        let b = haystack[i];
+        if b == first || b == first_upper {
+            let mut ok = true;
+            for j in 1..needle.len() {
+                let mut h = haystack[i + j];
+                if h.is_ascii_uppercase() {
+                    h += 32;
+                }
+                if h != needle[j] {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn content_snippet(text: &str, pos: usize, len: usize) -> String {

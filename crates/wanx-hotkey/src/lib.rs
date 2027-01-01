@@ -92,9 +92,10 @@ impl HotkeyHook {
             let stop_flag = stop.clone();
             let routes_thread = routes.clone();
             let fast_thread = fast.clone();
+            let _ = routes_thread;
             let thread = std::thread::Builder::new()
                 .name("wanx-hotkey".into())
-                .spawn(move || windows::run_hook(routes_thread, tx, stop_flag, fast_thread))
+                .spawn(move || windows::run_hook(tx, stop_flag, fast_thread))
                 .map_err(|e| format!("无法启动键盘钩子线程：{e}"))?;
             Ok(Self {
                 rx,
@@ -123,9 +124,7 @@ impl HotkeyHook {
     }
 
     pub fn set_routes(&self, routes: Vec<(Hotkey, String)>) {
-        if let Ok(mut guard) = self.routes.write() {
-            *guard = routes;
-        }
+        replace_routes(&self.routes, routes);
     }
 
     /// 设置需要检测「点击外部」的面板窗口句柄（如快速启动器）。
@@ -141,6 +140,15 @@ impl HotkeyHook {
             Ok(ev) => Some(ev),
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
         }
+    }
+}
+
+/// 同时更新路由表与其预编译的低延迟查找表（供设置变更与初始化共用）。
+pub fn replace_routes(table: &RouteTable, routes: Vec<(Hotkey, String)>) {
+    #[cfg(target_os = "windows")]
+    windows::set_compiled_routes(&routes);
+    if let Ok(mut guard) = table.write() {
+        *guard = routes;
     }
 }
 
@@ -163,6 +171,7 @@ mod windows {
     use super::*;
     use std::ptr;
     use std::sync::Mutex;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
     use wanx_core::modifier_vks;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -176,9 +185,62 @@ mod windows {
         WM_SYSKEYDOWN,
     };
 
-    static CURRENT_TX: Mutex<Option<mpsc::Sender<HookEvent>>> = Mutex::new(None);
-    static CURRENT_ROUTES: Mutex<Option<RouteTable>> = Mutex::new(None);
-    static CURRENT_FAST: Mutex<Option<Arc<Mutex<Option<FastHook>>>>> = Mutex::new(None);
+    /// 钩子线程运行上下文：启动时一次性写入，回调只需一次原子读，不再逐次加锁。
+    struct HookCtx {
+        tx: mpsc::Sender<HookEvent>,
+        fast: Arc<Mutex<Option<FastHook>>>,
+    }
+    static CTX: OnceLock<HookCtx> = OnceLock::new();
+
+    /// 预编译后的路由项：虚拟键与规范化快捷键文本已提前解析，热路径不再解析字符串。
+    struct CompiledRoute {
+        vk: u32,
+        modifiers: u8,
+        tool_id: String,
+        shortcut: String,
+    }
+    static COMPILED: RwLock<Vec<CompiledRoute>> = RwLock::new(Vec::new());
+    /// 已注册路由的虚拟键位图（0..256），用于在读取修饰键之前快速排除无关按键。
+    static ROUTE_MASK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// 是否存在虚拟键码 >= 256 的路由（极罕见）；存在时退化为全量匹配。
+    static HAS_HIGH_VK: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn set_compiled_routes(list: &[(Hotkey, String)]) {
+        let mut compiled = Vec::with_capacity(list.len());
+        let mut mask = [0u64; 4];
+        let mut high = false;
+        for (hotkey, tool_id) in list {
+            let Some(vk) = hotkey.vk() else { continue };
+            if vk < 256 {
+                mask[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+            } else {
+                high = true;
+            }
+            compiled.push(CompiledRoute {
+                vk,
+                modifiers: hotkey.modifiers,
+                tool_id: tool_id.clone(),
+                shortcut: hotkey.canonical(),
+            });
+        }
+        if let Ok(mut guard) = COMPILED.write() {
+            *guard = compiled;
+        }
+        for (slot, bits) in ROUTE_MASK.iter().zip(mask.iter()) {
+            slot.store(*bits, Ordering::Relaxed);
+        }
+        HAS_HIGH_VK.store(high, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn vk_has_route(vk: u32) -> bool {
+        if vk < 256 {
+            let slot = ROUTE_MASK[(vk >> 6) as usize].load(Ordering::Relaxed);
+            (slot >> (vk & 63)) & 1 != 0
+        } else {
+            HAS_HIGH_VK.load(Ordering::Relaxed)
+        }
+    }
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static WATCHED_HWND: AtomicIsize = AtomicIsize::new(0);
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -217,15 +279,12 @@ mod windows {
     }
 
     pub fn run_hook(
-        routes: RouteTable,
         tx: mpsc::Sender<HookEvent>,
         stop: Arc<AtomicBool>,
         fast: Arc<Mutex<Option<FastHook>>>,
     ) {
         HOOK_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-        *CURRENT_ROUTES.lock().unwrap() = Some(routes);
-        *CURRENT_TX.lock().unwrap() = Some(tx);
-        *CURRENT_FAST.lock().unwrap() = Some(fast);
+        let _ = CTX.set(HookCtx { tx, fast });
 
         unsafe {
             let hmod = GetModuleHandleW(ptr::null());
@@ -254,9 +313,6 @@ mod windows {
             }
         }
         HOOK_THREAD_ID.store(0, Ordering::Relaxed);
-        *CURRENT_FAST.lock().unwrap() = None;
-        *CURRENT_TX.lock().unwrap() = None;
-        *CURRENT_ROUTES.lock().unwrap() = None;
     }
 
     unsafe extern "system" fn low_level_keyboard(
@@ -271,50 +327,47 @@ mod windows {
             if w_param == WM_KEYDOWN as usize || w_param == WM_SYSKEYDOWN as usize {
                 let kb = &*(l_param as *const KBDLLHOOKSTRUCT);
                 let vk = kb.vkCode;
-                if !is_modifier_vk(vk) {
-                    let mut modifiers = 0u8;
-                    for (bit, m_vk) in modifier_vks() {
-                        if (GetAsyncKeyState(m_vk as i32) as u16 & 0x8000) != 0 {
-                            modifiers |= bit;
-                        }
+                // 快速拒绝：没有注册该虚拟键且没有旁路观察者需要感知的普通按键直接放行。
+                if is_modifier_vk(vk) || !vk_has_route(vk) || CTX.get().is_none() {
+                    return CallNextHookEx(ptr::null_mut(), n_code, w_param, l_param);
+                }
+                let mut modifiers = 0u8;
+                for (bit, m_vk) in modifier_vks() {
+                    if (GetAsyncKeyState(m_vk as i32) as u16 & 0x8000) != 0 {
+                        modifiers |= bit;
                     }
-                    if modifiers & wanx_core::MOD_SHIFT == 0
-                        && ((GetAsyncKeyState(0xA0) as u16 & 0x8000) != 0
-                            || (GetAsyncKeyState(0xA1) as u16 & 0x8000) != 0)
-                    {
-                        modifiers |= wanx_core::MOD_SHIFT;
-                    }
+                }
+                if modifiers & wanx_core::MOD_SHIFT == 0
+                    && ((GetAsyncKeyState(0xA0) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(0xA1) as u16 & 0x8000) != 0)
+                {
+                    modifiers |= wanx_core::MOD_SHIFT;
+                }
 
-                    let routes_guard = CURRENT_ROUTES.lock().ok();
-                    let tx_guard = CURRENT_TX.lock().ok();
-                    let routes_ref = routes_guard.as_ref().and_then(|g| g.as_ref());
-                    let tx_ref = tx_guard.as_ref().and_then(|g| g.as_ref());
-                    if let (Some(routes), Some(tx)) = (routes_ref, tx_ref) {
-                        if let Ok(list) = routes.read() {
-                            for (hotkey, tool_id) in list.iter() {
-                                if hotkey.modifiers == modifiers && hotkey.vk() == Some(vk) {
-                                    // 若该工具注册了低延迟回调，直接在钩子线程触发，
-                                    // 避免等待主循环 50ms 轮询与 GPUI 调度造成可感知延迟。
-                                    let fast_cb = CURRENT_FAST
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| g.as_ref().cloned())
-                                        .and_then(|cell| cell.lock().ok().and_then(|g| g.clone()));
-                                    let handled =
-                                        fast_cb.as_ref().map(|cb| cb(tool_id)).unwrap_or(false);
-                                    if !handled {
-                                        let _ = tx.send(HookEvent::Hotkey {
-                                            tool_id: tool_id.clone(),
-                                            shortcut: hotkey.canonical(),
-                                        });
-                                    }
-                                    // 通知旁路观察者（如按键回显）：该按键即将被吞掉，不调用链中其它钩子。
-                                    notify_key_observer(vk, true);
-                                    // 拦截按键，避免 Alt+Space 弹出系统菜单或向输入框输入空格。
-                                    return 1;
-                                }
-                            }
+                // 仅命中注册快捷键时才克隆路由文本，普通按键零分配。
+                let matched = COMPILED.read().ok().and_then(|list| {
+                    list.iter()
+                        .find(|r| r.modifiers == modifiers && r.vk == vk)
+                        .map(|r| (r.tool_id.clone(), r.shortcut.clone()))
+                });
+                if let Some((tool_id, shortcut)) = matched {
+                    if let Some(ctx) = CTX.get() {
+                        // 若该工具注册了低延迟回调，直接在钩子线程触发，
+                        // 避免等待主循环 50ms 轮询与 GPUI 调度造成可感知延迟。
+                        let fast_cb = ctx
+                            .fast
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().cloned());
+                        let handled =
+                            fast_cb.as_ref().map(|cb| cb(tool_id.as_str())).unwrap_or(false);
+                        if !handled {
+                            let _ = ctx.tx.send(HookEvent::Hotkey { tool_id, shortcut });
                         }
+                        // 通知旁路观察者（如按键回显）：该按键即将被吞掉，不调用链中其它钩子。
+                        notify_key_observer(vk, true);
+                        // 拦截按键，避免 Alt+Space 弹出系统菜单或向输入框输入空格。
+                        return 1;
                     }
                 }
             }
@@ -346,10 +399,8 @@ mod windows {
                                 && mh.pt.y >= rect.top
                                 && mh.pt.y < rect.bottom;
                             if !inside {
-                                if let Ok(guard) = CURRENT_TX.lock() {
-                                    if let Some(tx) = guard.as_ref() {
-                                        let _ = tx.send(HookEvent::ClickOutside);
-                                    }
+                                if let Some(ctx) = CTX.get() {
+                                    let _ = ctx.tx.send(HookEvent::ClickOutside);
                                 }
                             }
                         }
@@ -366,4 +417,6 @@ mod windows {
             0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5
         )
     }
+
+
 }

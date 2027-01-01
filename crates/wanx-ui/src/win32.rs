@@ -1221,6 +1221,18 @@ mod imp {
         APP_ICON_MEMO.get_or_init(|| RwLock::new(HashMap::new()))
     }
 
+    /// 进程内图标记忆上限：超出后整体清空，避免长期运行或大批量索引时无限增长。
+    const APP_ICON_MEMO_MAX: usize = 4096;
+
+    fn icon_memo_insert(key: String, value: Option<String>) {
+        if let Ok(mut g) = icon_memo().write() {
+            if g.len() >= APP_ICON_MEMO_MAX && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(key, value);
+        }
+    }
+
     fn icon_memo_key(target: &str) -> String {
         let t = target.trim().trim_matches('"');
         // 路径通常已是反斜杠：仅在含正斜杠时才构造替换后的新串。
@@ -1301,9 +1313,7 @@ mod imp {
             return None;
         }
         let path = cache_path.to_string_lossy().to_string();
-        if let Ok(mut g) = icon_memo().write() {
-            g.insert(key, Some(path.clone()));
-        }
+        icon_memo_insert(key, Some(path.clone()));
         Some(path)
     }
 
@@ -1322,9 +1332,7 @@ mod imp {
             }
         }
         let resolved = extract_app_icon_png(&target);
-        if let Ok(mut g) = icon_memo().write() {
-            g.insert(key, resolved.clone());
-        }
+        icon_memo_insert(key, resolved.clone());
         resolved
     }
 

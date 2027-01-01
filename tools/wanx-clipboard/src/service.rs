@@ -799,11 +799,21 @@ mod platform {
                 .then_with(|| ib.created_at.cmp(&ia.created_at))
                 .then_with(|| b.cmp(&a))
         });
-        st.view = order
-            .into_iter()
-            .filter(|&i| q.is_empty() || st.items[i].search_text().contains(&q))
-            .take(max_items)
-            .collect();
+        // 复用单个拼接缓冲，避免每条记录都从空串反复扩容。
+        let mut hay = String::new();
+        let view: Vec<usize> = if q.is_empty() {
+            order.into_iter().take(max_items).collect()
+        } else {
+            order
+                .into_iter()
+                .filter(|&i| {
+                    st.items[i].search_text_into(&mut hay);
+                    hay.to_lowercase().contains(&q)
+                })
+                .take(max_items)
+                .collect()
+        };
+        st.view = view;
         if st.view.is_empty() {
             st.selected = 0;
             st.scroll = 0;
@@ -1340,10 +1350,45 @@ mod platform {
         }
     }
 
+    thread_local! {
+        /// 面板绘制画刷 / 画笔缓存：按颜色（与线宽）复用 GDI 对象，
+        /// 避免每帧数十次 CreateSolidBrush / CreatePen / DeleteObject。
+        static GDI_BRUSHES: RefCell<HashMap<u32, *mut c_void>> =
+            RefCell::new(HashMap::new());
+        static GDI_PENS: RefCell<HashMap<(i32, u32), *mut c_void>> =
+            RefCell::new(HashMap::new());
+        /// DrawTextW 的 UTF-16 临时缓冲：同线程绘制调用串行，复用容量避免逐次分配。
+        static TEXT_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn cached_brush(color: u32) -> *mut c_void {
+        GDI_BRUSHES.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(&b) = map.get(&color) {
+                return b;
+            }
+            let b = unsafe { CreateSolidBrush(color) };
+            map.insert(color, b);
+            b
+        })
+    }
+
+    fn cached_pen(width: i32, color: u32) -> *mut c_void {
+        GDI_PENS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(&p) = map.get(&(width, color)) {
+                return p;
+            }
+            let p = unsafe { CreatePen(PS_SOLID, width, color) };
+            map.insert((width, color), p);
+            p
+        })
+    }
+
     /// 绘制线段（用于右下角缩放手柄斜线）。
     fn draw_line(hdc: *mut c_void, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: u32) {
         unsafe {
-            let pen = CreatePen(PS_SOLID, width, color);
+            let pen = cached_pen(width, color);
             if pen.is_null() {
                 return;
             }
@@ -1351,13 +1396,15 @@ mod platform {
             MoveToEx(hdc, x0, y0, ptr::null_mut());
             LineTo(hdc, x1, y1);
             SelectObject(hdc, old);
-            DeleteObject(pen);
         }
     }
 
     fn fill_rect(hdc: *mut c_void, x: i32, y: i32, w: i32, h: i32, color: u32) {
         unsafe {
-            let brush = CreateSolidBrush(color);
+            let brush = cached_brush(color);
+            if brush.is_null() {
+                return;
+            }
             let rc = RECT {
                 left: x,
                 top: y,
@@ -1365,7 +1412,6 @@ mod platform {
                 bottom: y + h,
             };
             FillRect(hdc, &rc, brush);
-            DeleteObject(brush);
         }
     }
 
@@ -1377,9 +1423,10 @@ mod platform {
                 fill_rect(hdc, x, y, w, h, color);
                 return;
             }
-            let brush = CreateSolidBrush(color);
-            FillRgn(hdc, rgn, brush);
-            DeleteObject(brush);
+            let brush = cached_brush(color);
+            if !brush.is_null() {
+                FillRgn(hdc, rgn, brush);
+            }
             DeleteObject(rgn);
         }
     }
@@ -1396,8 +1443,13 @@ mod platform {
             let old = SelectObject(hdc, font);
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(hdc, color);
-            let w = wide(text);
-            DrawTextW(hdc, w.as_ptr(), -1, rc, flags);
+            TEXT_BUF.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                buf.clear();
+                buf.extend(text.encode_utf16());
+                buf.push(0);
+                DrawTextW(hdc, buf.as_ptr(), -1, rc, flags);
+            });
             SelectObject(hdc, old);
         }
     }
