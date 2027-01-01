@@ -43,6 +43,7 @@ fn widest(s: &str) -> Vec<u16> {
 mod idx {
     pub const CREATE_ENV: usize = 3;
     pub const CREATE_SESSION: usize = 7;
+    pub const CREATE_SESSION_FROM_ARRAY: usize = 8;
     pub const RUN: usize = 9;
     pub const CREATE_SESSION_OPTIONS: usize = 10;
     pub const SET_GRAPH_OPTIMIZATION_LEVEL: usize = 23;
@@ -169,21 +170,37 @@ pub struct Session {
 unsafe impl Send for Session {}
 
 impl Session {
+    /// 创建会话选项（图优化级别 + 推理线程数）。
+    unsafe fn create_options(api: Api) -> Result<*mut c_void, String> {
+        unsafe {
+            let create_opts: unsafe extern "system" fn(*mut *mut c_void) -> Status =
+                slot(api, idx::CREATE_SESSION_OPTIONS);
+            let mut opts = std::ptr::null_mut();
+            check(api, create_opts(&mut opts))?;
+            let set_level: unsafe extern "system" fn(*mut c_void, i32) -> Status =
+                slot(api, idx::SET_GRAPH_OPTIMIZATION_LEVEL);
+            let _ = check(api, set_level(opts, 99));
+            let set_threads: unsafe extern "system" fn(*mut c_void, i32) -> Status =
+                slot(api, idx::SET_INTRA_OP_THREADS);
+            let _ = check(api, set_threads(opts, 4));
+            Ok(opts)
+        }
+    }
+
+    unsafe fn release_options(api: Api, opts: *mut c_void) {
+        unsafe {
+            let release_opts: unsafe extern "system" fn(*mut c_void) =
+                slot(api, idx::RELEASE_SESSION_OPTIONS);
+            release_opts(opts);
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let rt = runtime()?;
         let path = path.to_string_lossy().to_string();
         let path_w = widest(&path);
         unsafe {
-            let create_opts: unsafe extern "system" fn(*mut *mut c_void) -> Status =
-                slot(rt.api, idx::CREATE_SESSION_OPTIONS);
-            let mut opts = std::ptr::null_mut();
-            check(rt.api, create_opts(&mut opts))?;
-            let set_level: unsafe extern "system" fn(*mut c_void, i32) -> Status =
-                slot(rt.api, idx::SET_GRAPH_OPTIMIZATION_LEVEL);
-            let _ = check(rt.api, set_level(opts, 99));
-            let set_threads: unsafe extern "system" fn(*mut c_void, i32) -> Status =
-                slot(rt.api, idx::SET_INTRA_OP_THREADS);
-            let _ = check(rt.api, set_threads(opts, 4));
+            let opts = Self::create_options(rt.api)?;
             let create: unsafe extern "system" fn(
                 *mut c_void,
                 *const u16,
@@ -192,9 +209,39 @@ impl Session {
             ) -> Status = slot(rt.api, idx::CREATE_SESSION);
             let mut sess = std::ptr::null_mut();
             let res = check(rt.api, create(rt.env, path_w.as_ptr(), opts, &mut sess));
-            let release_opts: unsafe extern "system" fn(*mut c_void) =
-                slot(rt.api, idx::RELEASE_SESSION_OPTIONS);
-            release_opts(opts);
+            Self::release_options(rt.api, opts);
+            res?;
+            Ok(Self {
+                api: rt.api,
+                ptr: sess,
+            })
+        }
+    }
+
+    /// 直接从内存中的 ONNX 模型字节创建会话（用于随 exe 内嵌的小模型权重）。
+    pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let rt = runtime()?;
+        unsafe {
+            let opts = Self::create_options(rt.api)?;
+            let create: unsafe extern "system" fn(
+                *const c_void,
+                *const c_void,
+                usize,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> Status = slot(rt.api, idx::CREATE_SESSION_FROM_ARRAY);
+            let mut sess = std::ptr::null_mut();
+            let res = check(
+                rt.api,
+                create(
+                    rt.env,
+                    bytes.as_ptr() as *const c_void,
+                    bytes.len(),
+                    opts,
+                    &mut sess,
+                ),
+            );
+            Self::release_options(rt.api, opts);
             res?;
             Ok(Self {
                 api: rt.api,
@@ -214,7 +261,7 @@ impl Drop for Session {
     }
 }
 
-struct Value {
+pub struct Value {
     api: Api,
     ptr: *mut c_void,
 }
@@ -233,7 +280,7 @@ const TY_FLOAT: i32 = 1;
 const TY_INT64: i32 = 7;
 const TY_BOOL: i32 = 9;
 
-fn tensor<T: Copy>(
+pub fn tensor<T: Copy>(
     rt: &OrtRuntime,
     data: &mut [T],
     shape: &[i64],
@@ -270,7 +317,7 @@ fn tensor<T: Copy>(
     }
 }
 
-fn run(
+pub fn run(
     rt: &OrtRuntime,
     sess: &Session,
     in_names: &[CString],
@@ -314,7 +361,7 @@ fn run(
 
 /// 读取 float 输出张量：返回 (数据, 形状)，保留原始维度以适配不同方向的模型
 /// （例如 en-zh 编码器输出 `[1, src, 384]`，zh-en 为 `[8, 8, src, 48]`）。
-fn f32_data(rt: &OrtRuntime, v: &Value) -> Result<(Vec<f32>, Vec<i64>), String> {
+pub fn f32_data(rt: &OrtRuntime, v: &Value) -> Result<(Vec<f32>, Vec<i64>), String> {
     unsafe {
         let get_data: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Status =
             slot(rt.api, idx::GET_TENSOR_MUTABLE_DATA);
@@ -352,6 +399,55 @@ fn f32_data(rt: &OrtRuntime, v: &Value) -> Result<(Vec<f32>, Vec<i64>), String> 
             std::slice::from_raw_parts(data as *const f32, len).to_vec(),
             dims[..ndim].to_vec(),
         ))
+    }
+}
+
+/// 创建 F32 输入张量（借用调用方的 buffer，运行期间必须保持存活）。
+pub fn tensor_f32(rt: &OrtRuntime, data: &mut [f32], shape: &[i64]) -> Result<Value, String> {
+    tensor(rt, data, shape, TY_FLOAT)
+}
+
+/// 创建 INT64 输入张量（借用调用方的 buffer，运行期间必须保持存活）。
+pub fn tensor_i64(rt: &OrtRuntime, data: &mut [i64], shape: &[i64]) -> Result<Value, String> {
+    tensor(rt, data, shape, TY_INT64)
+}
+
+/// 读取 INT64 输出张量的全部元素（按形状展平）。
+pub fn i64_data(rt: &OrtRuntime, v: &Value) -> Result<Vec<i64>, String> {
+    unsafe {
+        let get_data: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Status =
+            slot(rt.api, idx::GET_TENSOR_MUTABLE_DATA);
+        let mut data = std::ptr::null_mut();
+        check(rt.api, get_data(v.ptr, &mut data))?;
+        let get_info: unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> Status =
+            slot(rt.api, idx::GET_TENSOR_TYPE_AND_SHAPE);
+        let mut info = std::ptr::null_mut();
+        check(rt.api, get_info(v.ptr, &mut info))?;
+        let count_fn: unsafe extern "system" fn(*mut c_void, *mut usize) -> Status =
+            slot(rt.api, idx::GET_DIMENSIONS_COUNT);
+        let mut ndim = 0usize;
+        let res = check(rt.api, count_fn(info, &mut ndim));
+        let get_dims: unsafe extern "system" fn(*mut c_void, *mut i64, usize) -> Status =
+            slot(rt.api, idx::GET_DIMENSIONS);
+        let mut dims = [0i64; 8];
+        let res2 = if res.is_ok() && ndim > 0 && ndim <= dims.len() {
+            check(rt.api, get_dims(info, dims.as_mut_ptr(), ndim))
+        } else {
+            Err("ONNX 输出维度异常".into())
+        };
+        let release: unsafe extern "system" fn(*mut c_void) =
+            slot(rt.api, idx::RELEASE_TENSOR_INFO);
+        release(info);
+        res?;
+        res2?;
+        let mut len = 1usize;
+        for d in &dims[..ndim] {
+            if *d <= 0 {
+                return Err("ONNX 输出张量维度异常".into());
+            }
+            len *= *d as usize;
+        }
+        Ok(std::slice::from_raw_parts(data as *const i64, len).to_vec())
     }
 }
 

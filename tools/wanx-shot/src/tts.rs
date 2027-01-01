@@ -1,13 +1,14 @@
-//! 英文朗读后端：零体积系统 SAPI5 语音（离线、异步、不阻塞 UI）。
-//!
-//! 使用 Windows 自带 `ISpVoice`，不引入 Python、模型或运行库；
-//! 神经语音（chotu-tts）作为可选增强，失败时自动回退到此后端。
+//! 朗读后端：
+//! - 英文：Chotu-TTS v0.3 神经语音（权重内嵌、离线、异步、不阻塞 UI）；
+//! - 中文：Windows 自带 SAPI5 语音（离线、异步、不阻塞界面）；
+//! - Chotu-TTS 初始化或合成失败时自动回退到 SAPI5。
 //!
 //! 实现要点：
-//! 1. 语音对象在独立的 STA 工作线程中创建并长期持有，不再每次点击都同步创建 COM / 语音对象，
-//!    避免点击朗读按钮时界面卡顿；
-//! 2. 工作线程常驻并持续泵消息，语音对象不会在异步朗读开始后被立即释放，保证能够实际发声；
-//! 3. 连续点击时使用 SVSFPurgeBeforeSpeak 打断上一句，只朗读最新内容。
+//! 1. 两套后端各自在常驻工作线程中运行：SAPI 语音对象在独立 STA 线程中创建并长期持有，
+//!    Chotu-TTS 模型在独立英文朗读线程中按需加载并常驻；
+//! 2. 英文朗读线程生成 24 kHz 16 位单声道 WAV，通过 `PlaySoundW(SND_MEMORY | SND_ASYNC)`
+//!    播放，输出跟随系统默认播放设备；新朗读 / 停止时立即打断上一段；
+//! 3. 提交朗读只投递消息，立即返回，不阻塞界面。
 
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
@@ -27,6 +28,10 @@ use windows::Win32::System::Com::{
 #[cfg(target_os = "windows")]
 use windows::core::{PCWSTR, PWSTR};
 #[cfg(target_os = "windows")]
+use windows_sys::Win32::Media::Audio::{
+    PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_PURGE,
+};
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
@@ -39,6 +44,12 @@ const PURGE_FLAGS: u32 = 2;
 
 #[cfg(target_os = "windows")]
 enum VoiceCmd {
+    Speak(String),
+    Stop,
+}
+
+#[cfg(target_os = "windows")]
+enum ChotuCmd {
     Speak(String),
     Stop,
 }
@@ -166,7 +177,7 @@ fn voice_worker(rx: Receiver<VoiceCmd>) {
     unsafe { CoUninitialize() };
 }
 
-/// 获取（首次调用时启动）常驻朗读线程的命令通道；不等待语音引擎初始化，避免阻塞界面。
+/// 获取（首次调用时启动）SAPI 朗读线程的命令通道；不等待语音引擎初始化，避免阻塞界面。
 #[cfg(target_os = "windows")]
 fn voice_sender() -> Result<&'static Sender<VoiceCmd>, String> {
     static TX: OnceLock<Result<Sender<VoiceCmd>, String>> = OnceLock::new();
@@ -183,33 +194,168 @@ fn voice_sender() -> Result<&'static Sender<VoiceCmd>, String> {
     }
 }
 
-/// 文本中是否包含可朗读字符（英文字母或中日韩汉字）。
-fn has_speakable_char(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+/// 停止 Chotu-TTS 播放并释放当前 WAV 缓冲（调用发生在同一个播放线程内）。
+#[cfg(target_os = "windows")]
+fn stop_playback(current: &mut Option<Vec<u16>>) {
+    let old = current.take();
+    unsafe {
+        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), SND_PURGE);
+    }
+    drop(old);
 }
 
-/// 异步朗读英文文本；立即返回，不阻塞调用线程。
+/// 常驻英文朗读工作线程：持有 Chotu-TTS 引擎，合成并播放英文语音；失败时回退 SAPI5。
+#[cfg(target_os = "windows")]
+fn chotu_worker(rx: Receiver<ChotuCmd>) {
+    let mut engine: Option<crate::chotu::ChotuTts> = None;
+    let mut current_wav: Option<Vec<u16>> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            ChotuCmd::Stop => stop_playback(&mut current_wav),
+            ChotuCmd::Speak(text) => {
+                stop_playback(&mut current_wav);
+                if engine.is_none() {
+                    match crate::chotu::ChotuTts::new() {
+                        Ok(e) => engine = Some(e),
+                        Err(e) => {
+                            eprintln!("[WanxTools] Chotu-TTS 初始化失败，回退系统语音：{e}");
+                            let _ = sapi_submit(&text);
+                            continue;
+                        }
+                    }
+                }
+                let result = engine.as_ref().expect("Chotu-TTS 引擎已初始化").synthesize(&text);
+                match result {
+                    Ok(samples) if !samples.is_empty() => {
+                        let wav = pcm16_wav(&samples, crate::chotu::SAMPLE_RATE);
+                        let ok = unsafe {
+                            PlaySoundW(
+                                wav.as_ptr(),
+                                std::ptr::null_mut(),
+                                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+                            )
+                        };
+                        if ok != 0 {
+                            current_wav = Some(wav);
+                        } else {
+                            eprintln!("[WanxTools] Chotu-TTS 音频播放失败，回退系统语音");
+                            let _ = sapi_submit(&text);
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = sapi_submit(&text);
+                    }
+                    Err(e) => {
+                        eprintln!("[WanxTools] Chotu-TTS 合成失败，回退系统语音：{e}");
+                        let _ = sapi_submit(&text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 获取（首次调用时启动）Chotu-TTS 朗读线程的命令通道。
+#[cfg(target_os = "windows")]
+fn chotu_sender() -> Result<&'static Sender<ChotuCmd>, String> {
+    static TX: OnceLock<Result<Sender<ChotuCmd>, String>> = OnceLock::new();
+    match TX.get_or_init(|| {
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("wanx-tts-chotu".into())
+            .spawn(move || chotu_worker(rx))
+            .map(|_| tx)
+            .map_err(|e| format!("无法启动英文朗读线程：{e}"))
+    }) {
+        Ok(tx) => Ok(tx),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// 把 24 kHz 单声道 float32 波形打包成 16 位 PCM WAV（以小端 u16 序列返回，便于直接交给 PlaySoundW）。
+#[cfg(target_os = "windows")]
+fn pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u16> {
+    let data_len = samples.len() * 2;
+    let mut bytes = Vec::with_capacity(44 + data_len);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn sapi_submit(text: &str) -> Result<(), String> {
+    let tx = voice_sender()?;
+    tx.send(VoiceCmd::Speak(text.to_string()))
+        .map_err(|_| "朗读线程不可用".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn chotu_submit(text: &str) -> Result<(), String> {
+    let tx = chotu_sender()?;
+    tx.send(ChotuCmd::Speak(text.to_string()))
+        .map_err(|_| "英文朗读线程不可用".to_string())
+}
+
+/// 文本中是否包含可朗读字符（英文字母或中日韩汉字）。
+fn has_speakable_char(c: char) -> bool {
+    c.is_ascii_alphabetic() || is_cjk_char(c)
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+/// 异步朗读纯英文文本（Chotu-TTS）；立即返回，不阻塞调用线程。
 #[cfg(target_os = "windows")]
 pub fn speak_english(text: &str) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() || !text.chars().any(|c| c.is_ascii_alphabetic()) {
         return Err("没有可朗读的英文内容".into());
     }
-    let tx = voice_sender()?;
-    tx.send(VoiceCmd::Speak(text.to_string()))
-        .map_err(|_| "朗读线程不可用".to_string())
+    // 打断可能正在播放的中文语音，保证只朗读最新内容。
+    if let Ok(tx) = voice_sender() {
+        let _ = tx.send(VoiceCmd::Stop);
+    }
+    chotu_submit(text)
 }
 
-/// 异步朗读英文或中文文本（各译文项独立朗读）；立即返回，不阻塞调用线程。
+/// 异步朗读英文或中文文本（英文走 Chotu-TTS，中文走系统 SAPI5）；立即返回，不阻塞调用线程。
 #[cfg(target_os = "windows")]
 pub fn speak_text(text: &str) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() || !text.chars().any(has_speakable_char) {
         return Err("没有可朗读的内容".into());
     }
-    let tx = voice_sender()?;
-    tx.send(VoiceCmd::Speak(text.to_string()))
-        .map_err(|_| "朗读线程不可用".to_string())
+    if text.chars().any(is_cjk_char) {
+        if let Ok(tx) = chotu_sender() {
+            let _ = tx.send(ChotuCmd::Stop);
+        }
+        sapi_submit(text)
+    } else if text.chars().any(|c| c.is_ascii_alphabetic()) {
+        if let Ok(tx) = voice_sender() {
+            let _ = tx.send(VoiceCmd::Stop);
+        }
+        chotu_submit(text)
+    } else {
+        Err("没有可朗读的内容".into())
+    }
 }
 
 /// 立即停止当前朗读（不释放常驻语音对象）。
@@ -217,6 +363,9 @@ pub fn speak_text(text: &str) -> Result<(), String> {
 pub fn stop_speaking() {
     if let Ok(tx) = voice_sender() {
         let _ = tx.send(VoiceCmd::Stop);
+    }
+    if let Ok(tx) = chotu_sender() {
+        let _ = tx.send(ChotuCmd::Stop);
     }
 }
 
@@ -250,7 +399,7 @@ mod tests {
         assert!(!has_speakable_char('.'));
     }
 
-    /// 逐译文朗读：英文与中文译文均可提交朗读（中文使用系统语音引擎）。
+    /// 英文走 Chotu-TTS，中文走系统语音；两者都只是投递任务。
     #[test]
     fn speak_text_accepts_chinese_and_english() {
         assert!(speak_text("你好").is_ok(), "中文译文应可提交朗读");
@@ -258,7 +407,7 @@ mod tests {
         stop_speaking();
     }
 
-    /// 提交朗读应立即返回（语音引擎初始化与朗读在后台线程完成），不得阻塞界面。
+    /// 提交朗读应立即返回（模型加载 / 合成 / 播放在后台线程完成），不得阻塞界面。
     #[test]
     fn speak_is_non_blocking() {
         let t0 = std::time::Instant::now();
@@ -305,5 +454,24 @@ mod tests {
                 CoUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn pcm16_wav_header_is_valid() {
+        let wav = pcm16_wav(&[0.0, 0.5, -0.5], 24_000);
+        let bytes: Vec<u8> = wav.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[36..40], b"data");
+        assert_eq!(u16::from_le_bytes([bytes[20..22][0], bytes[20..22][1]]), 1);
+        assert_eq!(u16::from_le_bytes([bytes[22..24][0], bytes[22..24][1]]), 1);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+            24_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
+            6
+        );
     }
 }

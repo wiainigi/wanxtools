@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 use std::sync::{Arc, Mutex};
 
 mod annot;
+mod chotu;
 pub mod dict;
 mod gdi;
 mod ocr;

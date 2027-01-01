@@ -1,0 +1,16 @@
+Chotu-TTS v0.3 English speech weights bundled with WanxTools
+============================================================
+
+Files:
+  chotu_tts_v0_3_int8_all.onnx   (int8 all-quantized ONNX model, 991,390 bytes)
+  vocab.json                     (IPA phoneme vocabulary)
+  voices/af_heart.bin            (224-dim speaker vector, 896 bytes)
+
+Source : https://huggingface.co/KingNish/Chotu-TTS-v0.3
+Author : KingNish
+License: Apache-2.0
+
+Text-to-phoneme conversion uses the `uccharan` crate (Apache-2.0,
+https://crates.io/crates/uccharan), whose English pronunciation lexicon is
+derived from the CMU Pronouncing Dictionary (BSD-style license).
+Inference reuses the Windows 11 system `onnxruntime.dll`.

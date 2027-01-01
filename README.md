@@ -113,7 +113,7 @@ WanXTools 是一个面向 Windows 11 的桌面效率工具集，使用 Rust 与 
 - **英译汉**：按英文词合并中文词条；标题行在英文单词后显示音标（保留间隔），复制 / 朗读按钮紧随其后；每个中文释义显示对应中文拼音，支持逐项复制与朗读；近似单词以卡片展示，可点击查询。
 - **输入与交互**：输入停止 500 ms 后自动查询（防抖）；输入框高度随行数自适应（1–3 行，超出滚动）；支持 Esc 关闭面板、剪贴板粘贴、滚动条拖动；多屏下在当前工作激活屏幕（前台窗口所在显示器，回退光标所在显示器）居中打开，上次位置在其它屏幕时改到活动屏居中，显示器布局变化后约束回所在屏幕工作区。
 - **离线翻译回退**：词典未收录时回退到本地离线翻译模型（Firefox Translations / Bergamot int8，支持 en→zh 与 zh→en），翻译完成的全文末尾（中英文结果均适用）带复制与朗读按钮；模型按需下载到 `<缓存根目录>/wanx-shot/models/{en-zh,zh-en}`（下载经大小与 SHA-256 校验，多镜像源回退），推理复用 Windows 11 系统自带的 `onnxruntime.dll`，无需打包运行库。
-- **朗读**：使用 Windows 自带 SAPI5 语音（离线、异步、不阻塞界面），输出跟随系统默认播放设备，连续点击时打断上一句只朗读最新内容。
+- **朗读**：英文使用内嵌的 Chotu-TTS v0.3 神经语音（ONNX int8 全量化权重约 1 MB，随 exe / 发布包内嵌，无需下载；文本经内嵌 `uccharan` 转为 Kokoro 风格音素后流式合成 24 kHz 波形，推理复用 Windows 11 系统自带的 `onnxruntime.dll`），中文使用 Windows 自带 SAPI5 语音；离线、异步、不阻塞界面，输出跟随系统默认播放设备，连续点击时打断上一句只朗读最新内容，英文合成失败时自动回退 SAPI5。
 
 ## 构建与运行
 
@@ -131,6 +131,8 @@ cargo test --workspace
 发布产物为 `target\release\WanxTools.exe`。程序以 Windows GUI 子系统启动，不弹出控制台窗口；首次运行会在 `%APPDATA%\WanxTools\config.json` 生成配置，并可选择开机自启（写入当前用户 `Run` 注册表项）。
 
 词典数据可通过 `tools/wanx-shot/scripts/build_dict.py` 从 CC-CEDICT 与英文 IPA 词表重新生成 `tools/wanx-shot/assets/dict.bin`。
+
+Chotu-TTS 英文语音权重（`tools/wanx-shot/assets/chotu/`：`chotu_tts_v0_3_int8_all.onnx`、`vocab.json`、`voices/af_heart.bin`，Apache-2.0）通过 `include_bytes!` 内嵌进可执行文件，随发布包一起分发，无需单独复制模型文件；来源与许可见该目录下 `NOTICE.txt`。
 
 ## 版本发布
 
