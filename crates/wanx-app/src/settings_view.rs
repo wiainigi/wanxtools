@@ -3817,6 +3817,25 @@ impl SettingsView {
         self.commit_launcher_settings(ls, cx);
     }
 
+    /// 接收启动器快捷目录宫格拖动排序结果，同步设置界面与配置并持久化。
+    pub fn apply_quick_dirs_order(&mut self, order: Vec<String>, cx: &mut Context<Self>) {
+        let mut ls = self.ls.clone();
+        let mut reordered = Vec::with_capacity(ls.quick_dirs.len());
+        for path in order {
+            if let Some(pos) = ls
+                .quick_dirs
+                .iter()
+                .position(|d| d.path.eq_ignore_ascii_case(&path))
+            {
+                reordered.push(ls.quick_dirs.remove(pos));
+            }
+        }
+        reordered.extend(ls.quick_dirs);
+        ls.quick_dirs = reordered;
+        self.error = None;
+        self.commit_launcher_settings(ls, cx);
+    }
+
     /// 设置页快速启动宫格拖动过程中的指针移动：实时预览目标槽位并触发补位动画。
     fn on_quick_drag_move(&mut self, event: &DragMoveEvent<QuickDrag>, cx: &mut Context<Self>) {
         let pos = event.event.position;

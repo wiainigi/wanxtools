@@ -587,6 +587,17 @@ pub fn reorder_quick_items(windows: &HostWindows, cx: &mut App, order: Vec<Strin
     }
 }
 
+/// 启动器快捷目录拖动排序后，把新的顺序同步回设置界面并持久化。
+pub fn reorder_quick_dirs(windows: &HostWindows, cx: &mut App, order: Vec<String>) {
+    if let Ok(guard) = windows.settings_view.lock() {
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                view.apply_quick_dirs_order(order, cx);
+            });
+        }
+    }
+}
+
 /// 启动器记录一次启动历史：由设置页写入配置、持久化并同步回启动器。
 pub fn record_launch_history(windows: &HostWindows, cx: &mut App, entry: LaunchHistoryEntry) {
     if let Ok(guard) = windows.settings_view.lock() {

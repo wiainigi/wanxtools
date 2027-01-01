@@ -83,6 +83,8 @@ pub enum LauncherCommand {
     ShowError(String),
     /// 宫格拖动排序后回写配置：按目标路径顺序排列。
     ReorderQuick(Vec<String>),
+    /// 快捷目录宫格拖动排序后回写配置：按目录路径顺序排列。
+    ReorderQuickDirs(Vec<String>),
     /// 搜索结果收藏到快速启动：由设置页持久化并同步。
     AddQuick(QuickLaunchItem),
     /// 快捷目录新增（启动器「+」按钮选择目录）：由设置页持久化并同步。
@@ -98,6 +100,12 @@ pub enum LauncherCommand {
 /// 宫格拖动载荷：源格子下标。
 #[derive(Clone)]
 struct QuickTileDrag {
+    from: usize,
+}
+
+/// 快捷目录宫格拖动载荷：源格子下标。
+#[derive(Clone)]
+struct QuickDirDrag {
     from: usize,
 }
 
@@ -155,6 +163,16 @@ struct QuickDragState {
     last_pos: Point<Pixels>,
 }
 
+/// 快捷目录宫格拖动中的排序预览状态。
+struct DirDragState {
+    source_path: String,
+    /// 拖动开始前的顺序，取消拖动时恢复。
+    origin: Vec<QuickDirItem>,
+    /// 宫格容器在窗口中的边界，用于换算指针指向的槽位。
+    grid_bounds: Bounds<Pixels>,
+    last_pos: Point<Pixels>,
+}
+
 /// 宫格槽位坐标（相对宫格内容区左上角）。
 fn quick_slot_xy(slot: usize, cols: usize) -> (f32, f32) {
     let cols = cols.max(1);
@@ -188,6 +206,53 @@ fn quick_slot_at(pos: Point<Pixels>, bounds: Bounds<Pixels>, cols: usize, len: u
         .round()
         .max(0.0) as usize;
     (row * cols.max(1) + col).min(len - 1)
+}
+
+/// 计算重排后各发生位移项的补位动画：`old_keys` / `new_keys` 为项在重排前后的稳定标识，
+/// `skip_key` 为当前被拖动的项（不加补位动画）。
+fn compute_reorder_slides(
+    old_keys: &[String],
+    new_keys: &[String],
+    cols: usize,
+    skip_key: Option<&str>,
+    prev: &HashMap<String, QuickSlide>,
+    anim_seq: &mut u64,
+    now: Instant,
+) -> Vec<(String, QuickSlide)> {
+    let old_slots: HashMap<&str, usize> = old_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    let mut updates = Vec::new();
+    for (new_ix, key) in new_keys.iter().enumerate() {
+        if skip_key.is_some_and(|s| s == key.as_str()) {
+            continue;
+        }
+        let Some(&old_ix) = old_slots.get(key.as_str()) else {
+            continue;
+        };
+        if old_ix == new_ix {
+            continue;
+        }
+        let (ox, oy) = quick_slot_xy(old_ix, cols);
+        let (nx, ny) = quick_slot_xy(new_ix, cols);
+        let (rx, ry) = prev
+            .get(key)
+            .map(|a| a.remaining(now))
+            .unwrap_or((0.0, 0.0));
+        *anim_seq = anim_seq.wrapping_add(1);
+        updates.push((
+            key.clone(),
+            QuickSlide {
+                ticket: *anim_seq,
+                dx: ox - nx + rx,
+                dy: oy - ny + ry,
+                started: now,
+            },
+        ));
+    }
+    updates
 }
 
 /// 宫格方向键导航：上下按列移动、左右线性移动，边界处循环。
@@ -245,6 +310,10 @@ pub struct LauncherView {
     drag_state: Option<QuickDragState>,
     /// 每个快速启动项（按 target）的补位动画。
     slide_anims: HashMap<String, QuickSlide>,
+    /// 快捷目录宫格拖动中的实时排序预览。
+    dir_drag_state: Option<DirDragState>,
+    /// 每个快捷目录（按 path）的补位动画。
+    dir_slide_anims: HashMap<String, QuickSlide>,
     anim_seq: u64,
     /// 快速启动宫格中由方向键选中的项（0 起）。
     quick_active: usize,
@@ -293,6 +362,9 @@ impl LauncherView {
         bytes += self.slide_anims.capacity()
             * (std::mem::size_of::<String>() + std::mem::size_of::<QuickSlide>());
         bytes += self.slide_anims.keys().map(|k| k.capacity()).sum::<usize>();
+        bytes += self.dir_slide_anims.capacity()
+            * (std::mem::size_of::<String>() + std::mem::size_of::<QuickSlide>());
+        bytes += self.dir_slide_anims.keys().map(|k| k.capacity()).sum::<usize>();
         bytes += self.active_tab.capacity()
             + self.notice.as_ref().map_or(0, |s| s.capacity())
             + self.pending_search.as_ref().map_or(0, |s| s.capacity());
@@ -344,6 +416,8 @@ impl LauncherView {
                 suppress_input: false,
                 drag_state: None,
                 slide_anims: HashMap::new(),
+                dir_drag_state: None,
+                dir_slide_anims: HashMap::new(),
                 anim_seq: 0,
                 quick_active: 0,
                 quick_cols: 1,
@@ -652,7 +726,11 @@ impl LauncherView {
         if let Some(drag) = self.drag_state.take() {
             self.settings.quick_items = drag.origin;
         }
+        if let Some(drag) = self.dir_drag_state.take() {
+            self.settings.quick_dirs = drag.origin;
+        }
         self.slide_anims.clear();
+        self.dir_slide_anims.clear();
         self.active_tab = "quick".into();
         self.notice = None;
         self.active = 0;
@@ -1231,43 +1309,130 @@ impl LauncherView {
         skip_target: Option<&str>,
     ) {
         let old_order = std::mem::replace(&mut self.settings.quick_items, new_items);
-        let now = Instant::now();
-        let old_slots: HashMap<&str, usize> = old_order
+        let old_keys: Vec<String> = old_order.into_iter().map(|q| q.target).collect();
+        let new_keys: Vec<String> = self
+            .settings
+            .quick_items
             .iter()
-            .enumerate()
-            .map(|(i, q)| (q.target.as_str(), i))
+            .map(|q| q.target.clone())
             .collect();
-        let mut updates: Vec<(String, QuickSlide)> = Vec::new();
-        for (new_ix, item) in self.settings.quick_items.iter().enumerate() {
-            if skip_target.is_some_and(|s| s == item.target) {
-                continue;
-            }
-            let Some(&old_ix) = old_slots.get(item.target.as_str()) else {
-                continue;
-            };
-            if old_ix == new_ix {
-                continue;
-            }
-            let (ox, oy) = quick_slot_xy(old_ix, cols);
-            let (nx, ny) = quick_slot_xy(new_ix, cols);
-            let (rx, ry) = self
-                .slide_anims
-                .get(&item.target)
-                .map(|a| a.remaining(now))
-                .unwrap_or((0.0, 0.0));
-            self.anim_seq = self.anim_seq.wrapping_add(1);
-            updates.push((
-                item.target.clone(),
-                QuickSlide {
-                    ticket: self.anim_seq,
-                    dx: ox - nx + rx,
-                    dy: oy - ny + ry,
-                    started: now,
-                },
-            ));
-        }
+        let now = Instant::now();
+        let updates = compute_reorder_slides(
+            &old_keys,
+            &new_keys,
+            cols,
+            skip_target,
+            &self.slide_anims,
+            &mut self.anim_seq,
+            now,
+        );
         for (target, slide) in updates {
             self.slide_anims.insert(target, slide);
+        }
+    }
+
+    /// 快捷目录宫格拖动过程中的指针移动：实时计算目标槽位并触发补位动画。
+    fn on_dir_drag_move(&mut self, event: &DragMoveEvent<QuickDirDrag>, cx: &mut Context<Self>) {
+        let pos = event.event.position;
+        if self.dir_drag_state.is_none() {
+            let from = event.drag(cx).from;
+            let Some(src) = self.settings.quick_dirs.get(from) else {
+                return;
+            };
+            let source_path = src.path.clone();
+            self.dir_slide_anims.clear();
+            self.dir_drag_state = Some(DirDragState {
+                source_path,
+                origin: self.settings.quick_dirs.clone(),
+                grid_bounds: event.bounds,
+                last_pos: pos,
+            });
+        }
+        let Some(state) = self.dir_drag_state.as_mut() else {
+            return;
+        };
+        state.grid_bounds = event.bounds;
+        state.last_pos = pos;
+        let width: f32 = event.bounds.size.width.into();
+        let cols = quick_columns(width);
+        let len = self.settings.quick_dirs.len();
+        let target = quick_slot_at(pos, event.bounds, cols, len);
+        let source_path = state.source_path.clone();
+        let Some(cur) = self
+            .settings
+            .quick_dirs
+            .iter()
+            .position(|d| d.path == source_path)
+        else {
+            return;
+        };
+        if cur == target {
+            return;
+        }
+        let mut new_items = self.settings.quick_dirs.clone();
+        let item = new_items.remove(cur);
+        new_items.insert(target, item);
+        self.animate_dir_reorder_to(new_items, cols, Some(&source_path));
+        cx.notify();
+    }
+
+    /// 结束快捷目录拖动：落在宫格内则提交预览顺序，落在宫格外则动画还原。
+    fn finish_dir_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(state) = self.dir_drag_state.take() else {
+            return;
+        };
+        if state.grid_bounds.contains(&pos) {
+            let changed = self.settings.quick_dirs.len() == state.origin.len()
+                && self
+                    .settings
+                    .quick_dirs
+                    .iter()
+                    .zip(state.origin.iter())
+                    .any(|(d, o)| !d.path.eq_ignore_ascii_case(&o.path));
+            if changed {
+                let order: Vec<String> = self
+                    .settings
+                    .quick_dirs
+                    .iter()
+                    .map(|d| d.path.clone())
+                    .collect();
+                let _ = self.tx.send(LauncherCommand::ReorderQuickDirs(order));
+            }
+        } else {
+            let width: f32 = state.grid_bounds.size.width.into();
+            let cols = quick_columns(width);
+            self.animate_dir_reorder_to(state.origin, cols, None);
+        }
+        cx.notify();
+    }
+
+    /// 把快捷目录切换到 `new_items` 顺序，并为发生位移的项登记补位动画。
+    fn animate_dir_reorder_to(
+        &mut self,
+        new_items: Vec<QuickDirItem>,
+        cols: usize,
+        skip_path: Option<&str>,
+    ) {
+        let old_order = std::mem::replace(&mut self.settings.quick_dirs, new_items);
+        let old_keys: Vec<String> = old_order.into_iter().map(|d| d.path).collect();
+        let new_keys: Vec<String> = self
+            .settings
+            .quick_dirs
+            .iter()
+            .map(|d| d.path.clone())
+            .collect();
+        let now = Instant::now();
+        let updates = compute_reorder_slides(
+            &old_keys,
+            &new_keys,
+            cols,
+            skip_path,
+            &self.dir_slide_anims,
+            &mut self.anim_seq,
+            now,
+        );
+        for (path, slide) in updates {
+            self.dir_slide_anims.insert(path, slide);
         }
     }
 
@@ -1420,10 +1585,21 @@ impl LauncherView {
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .track_scroll(&self.dir_scroll);
+            .track_scroll(&self.dir_scroll)
+            .on_drag_move::<QuickDirDrag>(cx.listener(
+                |this, event: &DragMoveEvent<QuickDirDrag>, _window, cx| {
+                    this.on_dir_drag_move(event, cx);
+                },
+            ));
+        let dragging_path = self
+            .dir_drag_state
+            .as_ref()
+            .map(|s| s.source_path.as_str());
         for (ix, d) in self.settings.quick_dirs.iter().enumerate() {
             let icon = icon_for_render(&d.path);
             let name: SharedString = d.name.clone().into();
+            let drag_label = d.name.clone();
+            let is_dragged = dragging_path == Some(d.path.as_str());
             let is_selected = ix == self.dir_active;
             let mut tile = div()
                 .id(SharedString::from(format!("dir-tile-{ix}")))
@@ -1443,6 +1619,13 @@ impl LauncherView {
                 })
                 .cursor_pointer()
                 .hover(move |s| s.border_color(rgb(p.accent)))
+                .on_drag(
+                    QuickDirDrag { from: ix },
+                    move |_drag, _offset, _window, cx| {
+                        let label = drag_label.clone();
+                        cx.new(move |_| QuickDragGhost { label, palette: p })
+                    },
+                )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                     this.launch_quick_dir(ix, cx);
                 }))
@@ -1483,7 +1666,29 @@ impl LauncherView {
                         .child(shortcut_number(ix + 1, p)),
                 );
             }
-            grid = grid.child(tile);
+            if is_dragged {
+                tile = tile.opacity(0.25);
+            }
+            let wrapper = if !is_dragged && let Some(&slide) = self.dir_slide_anims.get(&d.path) {
+                // 只对发生位移的格子做位移动画：仅改变绘制偏移，不参与布局重排。
+                let k = slide;
+                div()
+                    .relative()
+                    .child(tile)
+                    .with_animation(
+                        ElementId::from(("dir-slide", k.ticket)),
+                        Animation::new(Duration::from_millis(QUICK_SLIDE_MS))
+                            .with_easing(|t| 1.0 - (1.0 - t).powi(5)),
+                        move |el, delta| {
+                            let remain = 1.0 - delta;
+                            el.left(px(k.dx * remain)).top(px(k.dy * remain))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                div().relative().child(tile).into_any_element()
+            };
+            grid = grid.child(wrapper);
         }
         // 末尾「+」图标按钮：点击选择目录加入快捷目录。
         let plus_selected = self.dir_active >= self.settings.quick_dirs.len();
@@ -1624,12 +1829,14 @@ impl Render for LauncherView {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _window, cx| {
                     this.finish_quick_drag(event.position, cx);
+                    this.finish_dir_drag(event.position, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _window, cx| {
                     this.finish_quick_drag(event.position, cx);
+                    this.finish_dir_drag(event.position, cx);
                 }),
             )
             .relative()
@@ -1938,7 +2145,7 @@ impl Render for LauncherView {
                 )
             } else if tab_id == "dirs" {
                 (
-                    "Ctrl+1-9 启动  ·  方向键选择  ·  Enter 打开  ·  点击 + 添加目录  ·  Tab 切换",
+                    "Ctrl+1-9 启动  ·  方向键选择  ·  Enter 打开  ·  点击 + 添加目录  ·  拖动排序  ·  Tab 切换",
                     format!("{} 个快捷目录", self.settings.quick_dirs.len()),
                 )
             } else if tab_id == "history" {
@@ -2123,7 +2330,9 @@ fn format_history_time_at(launched_at: u64, now: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_history_time_at;
+    use super::{compute_reorder_slides, format_history_time_at, quick_slot_xy};
+    use std::collections::HashMap;
+    use std::time::Instant;
 
     #[test]
     fn formats_relative_history_time() {
@@ -2132,5 +2341,23 @@ mod tests {
         assert_eq!(format_history_time_at(1000, 1000 + 300), "5 分钟前");
         assert_eq!(format_history_time_at(1000, 1000 + 7200), "2 小时前");
         assert_eq!(format_history_time_at(1000, 1000 + 3 * 86_400), "3 天前");
+    }
+
+    #[test]
+    fn reorder_slides_only_animate_displaced_items() {
+        let keys = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let old = keys(&["a", "b", "c"]);
+        let new = keys(&["b", "a", "c"]);
+        let prev = HashMap::new();
+        let mut seq = 0;
+        let now = Instant::now();
+        let updates = compute_reorder_slides(&old, &new, 3, Some("b"), &prev, &mut seq, now);
+        // 被拖动项不加补位动画，未位移项不登记，仅位移的 a 从槽位 0 补位到槽位 1。
+        assert_eq!(updates.len(), 1);
+        let (key, slide) = &updates[0];
+        assert_eq!(key, "a");
+        let (ox, oy) = quick_slot_xy(0, 3);
+        let (nx, ny) = quick_slot_xy(1, 3);
+        assert_eq!((slide.dx, slide.dy), (ox - nx, oy - ny));
     }
 }

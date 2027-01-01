@@ -571,6 +571,9 @@ fn main() {
                                 LauncherCommand::ReorderQuick(order) => {
                                     host::reorder_quick_items(&win_loop, cx, order);
                                 }
+                                LauncherCommand::ReorderQuickDirs(order) => {
+                                    host::reorder_quick_dirs(&win_loop, cx, order);
+                                }
                                 LauncherCommand::AddQuick(item) => {
                                     host::add_quick_item(&win_loop, cx, item);
                                 }
