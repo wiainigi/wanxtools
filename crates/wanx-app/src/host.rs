@@ -511,6 +511,29 @@ pub fn toggle_keymap_defs_popup(windows: &HostWindows, cx: &mut App) {
     }
 }
 
+/// 「点击外部」事件分流：快捷键浮窗打开时销毁浮窗，否则隐藏快速启动器。
+pub fn handle_click_outside(windows: &HostWindows, cx: &mut App) {
+    let popup_open = windows
+        .settings_view
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .and_then(|handle| handle.read(cx).ok())
+        .map(|view| view.defs_popup_open())
+        .unwrap_or(false);
+    if popup_open {
+        if let Ok(guard) = windows.settings_view.lock() {
+            if let Some(handle) = guard.as_ref() {
+                let _ = handle.update(cx, |view: &mut SettingsView, _window, cx| {
+                    view.close_defs_popup_from_hook(cx);
+                });
+            }
+        }
+        return;
+    }
+    hide_launcher(windows);
+}
+
 /// 系统主题偏好变化时通知设置界面重新解析外观（仅「跟随系统」模式生效）。
 pub fn refresh_system_theme(windows: &HostWindows, cx: &mut App) {
     if let Ok(guard) = windows.settings_view.lock() {

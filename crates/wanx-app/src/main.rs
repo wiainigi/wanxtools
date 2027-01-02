@@ -599,7 +599,7 @@ fn main() {
                                     host::toggle_keymap_defs_popup(&win_loop, cx);
                                 }
                             }
-                            HostEvent::ClickOutside => host::hide_launcher(&win_loop),
+                            HostEvent::ClickOutside => host::handle_click_outside(&win_loop, cx),
                             HostEvent::Launcher(cmd) => match cmd {
                                 LauncherCommand::HideLauncher => host::hide_launcher(&win_loop),
                                 LauncherCommand::OpenSettings => {

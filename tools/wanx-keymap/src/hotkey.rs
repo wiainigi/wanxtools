@@ -315,22 +315,45 @@ pub fn display_keys(keys: &[String]) -> String {
 
 // ───────────────────────── 「显示快捷键」居中弹窗 ─────────────────────────
 
-/// 弹窗单行高度（逻辑像素）。
-pub const DEFS_POPUP_ROW_H: f32 = 34.0;
-/// 弹窗单列宽度（逻辑像素）。
-pub const DEFS_POPUP_COL_W: f32 = 272.0;
-/// 弹窗列间距 / 行间距（逻辑像素）。
-pub const DEFS_POPUP_GAP: f32 = 10.0;
-/// 弹窗内边距（逻辑像素）。
-pub const DEFS_POPUP_PAD: f32 = 16.0;
+/// 弹窗单行高度（逻辑像素）：键帽 24px + 上下各 2px 余量，紧凑排列。
+pub const DEFS_POPUP_ROW_H: f32 = 28.0;
+/// 弹窗单列宽度（逻辑像素）：容纳最长键帽 + 7 字描述单行显示。
+pub const DEFS_POPUP_COL_W: f32 = 240.0;
+/// 弹窗垂直元素间距：行与行之间、标题与内容之间（逻辑像素）。
+pub const DEFS_POPUP_ROW_GAP: f32 = 10.0;
+/// 弹窗水平元素间距：列与列之间（逻辑像素）。
+pub const DEFS_POPUP_COL_GAP: f32 = 10.0;
+/// 弹窗左 / 右内边距（逻辑像素）。
+pub const DEFS_POPUP_PAD_X: f32 = 25.0;
+/// 弹窗顶部内边距（逻辑像素）。
+pub const DEFS_POPUP_PAD_TOP: f32 = 20.0;
+/// 弹窗底部内边距（逻辑像素）。
+pub const DEFS_POPUP_PAD_BOTTOM: f32 = 20.0;
 /// 弹窗标题区高度（逻辑像素）。
 pub const DEFS_POPUP_HEADER_H: f32 = 30.0;
-/// 弹窗单列最大行数。
-pub const DEFS_POPUP_MAX_ROWS: usize = 12;
-/// 弹窗最大列数。
-pub const DEFS_POPUP_MAX_COLS: usize = 6;
+/// 弹窗内容区滚动条槽宽度（逻辑像素）：仅条目超出容量时显示纵向滚动条。
+pub const DEFS_POPUP_SCROLLBAR_W: f32 = 8.0;
+/// 弹窗边框宽度（逻辑像素，四边各 1px）：计入尺寸预算，避免内容挤出视口。
+pub const DEFS_POPUP_BORDER: f32 = 1.0;
+/// 弹窗最大列数（仅作退化保护，实际列数由条目数量与工作区尺寸推导）。
+pub const DEFS_POPUP_MAX_COLS: usize = 8;
 
-/// 「显示快捷键」居中弹窗的网格布局：按条目数量决定列数、行数与窗口尺寸。
+/// 弹窗最大宽度占工作区的比例（70%）：窗口宽度以此为硬上限。
+pub const DEFS_POPUP_MAX_W_RATIO: f32 = 0.70;
+/// 弹窗最大高度占工作区的比例（80%）：窗口高度以此为硬上限。
+pub const DEFS_POPUP_MAX_H_RATIO: f32 = 0.80;
+/// 极限最小列宽（逻辑像素）：常规基准列宽排不下时收窄列宽换取更多列，尽量避免滚动条。
+pub const DEFS_POPUP_COL_W_FLOOR: f32 = 160.0;
+/// 单元格尺寸伸缩上限（逻辑像素）：用满最大区域的同时避免行距过疏。
+pub const DEFS_POPUP_CELL_W_MAX: f32 = 276.0;
+/// 单元格高度伸缩上限（逻辑像素）：行数较少时不再把行高拉到 44px，
+/// 避免键帽之间垂直距离过大（垂直留白 = 行高 - 键帽 24px + 行间距）。
+pub const DEFS_POPUP_CELL_H_MAX: f32 = 32.0;
+/// 极限最小行高（逻辑像素）：键帽高 24px，行高不可低于此值。
+pub const DEFS_POPUP_ROW_H_FLOOR: f32 = 24.0;
+
+/// 「显示快捷键」居中弹窗的网格布局：按条目数量与屏幕工作区决定列数、行数、
+/// 窗口尺寸与单元格尺寸。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DefsPopupLayout {
     /// 列数（纵向填充，从左到右排列）。
@@ -341,31 +364,113 @@ pub struct DefsPopupLayout {
     pub width: f32,
     /// 建议窗口高度（逻辑像素）。
     pub height: f32,
+    /// 单元格宽度（逻辑像素）。
+    pub cell_w: f32,
+    /// 单元格高度（逻辑像素）。
+    pub cell_h: f32,
+    /// 条目是否超出最大窗口容量、需要纵向滚动（仅此时显示滚动条）。
+    pub scrollable: bool,
 }
 
-/// 按条目数量计算弹窗网格：行数取 `ceil(sqrt(n))` 并限幅，列数随之收敛；
-/// 多列纵向（列内自上而下、列间从左到右）布局。
-pub fn defs_popup_layout(count: usize) -> DefsPopupLayout {
+/// 按条目数量与工作区尺寸计算弹窗网格：
+/// - 窗口最大宽 = 工作区 × 70%，最大高 = 工作区 × 80%（硬上限）；
+/// - 竖向预算扣除上下内边距、标题高度、标题与内容的 10px 间距及上下边框，
+///   横向预算扣除左右内边距、滚动条槽与左右边框；
+/// - 列数按窗口可用宽度计算：以基准列宽 240px 能排下的列数为起点（不超过条目数）；
+///   若按该列数排出的行数在极限行高 24px 下仍超出 80% 高度，则继续增加列数
+///   （列宽可收窄到下限 160px）直到装下，以不出现滚动条为目的；
+/// - 仍放不下（条目数超过最大窗口容量）才允许纵向滚动，窗口尺寸仍按 70% / 80% 封顶；
+/// - 单元格在可行范围内向最大区域拉伸（列宽 ≤276、行高 ≤32，行间距 10px）；
+/// - 多列纵向（列内自上而下、列间从左到右）布局。
+pub fn defs_popup_layout(count: usize, work_w: f32, work_h: f32) -> DefsPopupLayout {
     let count = count.max(1);
-    let mut rows = (count as f64).sqrt().ceil() as usize;
-    rows = rows.clamp(1, DEFS_POPUP_MAX_ROWS);
-    let mut cols = count.div_ceil(rows);
-    if cols > DEFS_POPUP_MAX_COLS {
-        cols = DEFS_POPUP_MAX_COLS;
-        rows = count.div_ceil(cols).clamp(1, DEFS_POPUP_MAX_ROWS);
+    // 工作区非法或过小时回退默认 1080p 逻辑尺寸。
+    let work_w = if work_w.is_finite() && work_w >= 640.0 { work_w } else { 1920.0 };
+    let work_h = if work_h.is_finite() && work_h >= 480.0 { work_h } else { 1080.0 };
+    let max_w = work_w * DEFS_POPUP_MAX_W_RATIO;
+    let max_h = work_h * DEFS_POPUP_MAX_H_RATIO;
+    // 窗口固定占用（边框 / 内边距 / 滚动条槽 / 标题与标题下方间距）。
+    let fixed_w = DEFS_POPUP_PAD_X * 2.0
+        + DEFS_POPUP_SCROLLBAR_W
+        + DEFS_POPUP_BORDER * 2.0;
+    let fixed_h = DEFS_POPUP_PAD_TOP
+        + DEFS_POPUP_PAD_BOTTOM
+        + DEFS_POPUP_HEADER_H
+        // 根容器 gap：标题与内容区之间的垂直间距。
+        + DEFS_POPUP_ROW_GAP
+        + DEFS_POPUP_BORDER * 2.0;
+    let target_w = (max_w - fixed_w).max(DEFS_POPUP_COL_W_FLOOR);
+    let target_h = (max_h - fixed_h).max(DEFS_POPUP_ROW_H_FLOOR);
+
+    // 列数按窗口宽度计算：以基准列宽能排下的列数为起点（不超过条目数）。
+    let cols_pref = (((target_w + DEFS_POPUP_COL_GAP)
+        / (DEFS_POPUP_COL_W + DEFS_POPUP_COL_GAP))
+        .floor()
+        .max(1.0) as usize)
+        .min(DEFS_POPUP_MAX_COLS)
+        .min(count);
+    // 宽度极限列数：列宽收窄到下限时能排下的最大列数。
+    let cols_floor = (((target_w + DEFS_POPUP_COL_GAP)
+        / (DEFS_POPUP_COL_W_FLOOR + DEFS_POPUP_COL_GAP))
+        .floor()
+        .max(1.0) as usize)
+        .min(DEFS_POPUP_MAX_COLS);
+    // 某列数在极限行高下能否装进 80% 高度。
+    let fits_height = |cols: usize| -> bool {
+        let rows = count.div_ceil(cols);
+        rows as f32 * DEFS_POPUP_ROW_H_FLOOR
+            + (rows - 1) as f32 * DEFS_POPUP_ROW_GAP
+            <= target_h + 0.01
+    };
+    // 从宽度推导的列数起步；高度装不下时增加列数（收窄列宽换取行数下降）。
+    let mut cols = cols_pref;
+    let mut scrollable = false;
+    if !fits_height(cols) {
+        let mut found = None;
+        for c in (cols + 1)..=cols_floor {
+            if fits_height(c) {
+                found = Some(c);
+                break;
+            }
+        }
+        match found {
+            Some(c) => cols = c,
+            None => {
+                // 超过最大窗口容量：用宽度极限列数，内容区滚动展示。
+                scrollable = true;
+                cols = cols_floor.max(1);
+            }
+        }
     }
-    let width = (cols as f32) * DEFS_POPUP_COL_W
-        + ((cols - 1) as f32) * DEFS_POPUP_GAP
-        + DEFS_POPUP_PAD * 2.0;
-    let height = (rows as f32) * DEFS_POPUP_ROW_H
-        + ((rows - 1) as f32) * DEFS_POPUP_GAP
-        + DEFS_POPUP_PAD * 2.0
-        + DEFS_POPUP_HEADER_H;
+    let rows = count.div_ceil(cols);
+
+    // 单元格伸缩：把最大区域预算平摊到网格（限幅）；无滚动条布局的单元格
+    // 尺寸一定落在预算内，滚动布局固定常规行高（窗口高度封顶后自然溢出滚动）。
+    let cell_w = ((target_w - ((cols - 1) as f32) * DEFS_POPUP_COL_GAP) / cols as f32)
+        .clamp(DEFS_POPUP_COL_W_FLOOR, DEFS_POPUP_CELL_W_MAX);
+    let cell_h = if scrollable {
+        DEFS_POPUP_ROW_H
+    } else {
+        ((target_h - ((rows - 1) as f32) * DEFS_POPUP_ROW_GAP) / rows as f32)
+            .clamp(DEFS_POPUP_ROW_H_FLOOR, DEFS_POPUP_CELL_H_MAX)
+    };
+    // 窗口尺寸 = 网格内容 + 固定占用；宽高均不超过 70% / 80% 上限。
+    let width = ((cols as f32) * cell_w
+        + ((cols - 1) as f32) * DEFS_POPUP_COL_GAP
+        + fixed_w)
+        .min(max_w);
+    let height = ((rows as f32) * cell_h
+        + ((rows - 1) as f32) * DEFS_POPUP_ROW_GAP
+        + fixed_h)
+        .min(max_h);
     DefsPopupLayout {
         cols,
         rows,
         width,
         height,
+        cell_w,
+        cell_h,
+        scrollable,
     }
 }
 
@@ -537,21 +642,95 @@ mod tests {
 
     #[test]
     fn defs_popup_layout_scales_with_count() {
+        const W: f32 = 1920.0;
+        const H: f32 = 1080.0;
         // 空列表也给出最小可用布局。
-        let one = defs_popup_layout(0);
+        let one = defs_popup_layout(0, W, H);
         assert_eq!((one.cols, one.rows), (1, 1));
         assert!(one.width > 0.0 && one.height > 0.0);
-        // 4 条 → 2 列 × 2 行；尺寸随行 / 列线性增长。
-        let four = defs_popup_layout(4);
-        assert_eq!((four.cols, four.rows), (2, 2));
-        assert!(four.width > one.width && four.height > one.height);
-        // 列数不超过上限：55 条内置表 → 6 列、10 行。
-        let many = defs_popup_layout(55);
-        assert_eq!((many.cols, many.rows), (6, 10));
-        // 100 条也收敛到上限网格。
-        let huge = defs_popup_layout(100);
-        assert_eq!(huge.cols, DEFS_POPUP_MAX_COLS);
-        assert_eq!(huge.rows, DEFS_POPUP_MAX_ROWS);
+        // 4 条：列数由宽度推导为 4（不超过条目数），单行横向排开。
+        let four = defs_popup_layout(4, W, H);
+        assert_eq!((four.cols, four.rows), (4, 1));
+        assert!(four.width > one.width);
+        // 55 条：70% 宽度按基准列宽 240 排 5 列，行数由条目数推导，不滚动。
+        let many = defs_popup_layout(55, W, H);
+        assert_eq!((many.cols, many.rows), (5, 11));
+        assert!(!many.scrollable);
+        assert!((many.width - W * DEFS_POPUP_MAX_W_RATIO).abs() < 1.0);
+        assert!(many.height <= H * DEFS_POPUP_MAX_H_RATIO + 0.5);
+        // 57 条（内置系统快捷键表）：5 列 × 12 行。
+        let builtin = defs_popup_layout(57, W, H);
+        assert_eq!((builtin.cols, builtin.rows), (5, 12));
+        assert!(!builtin.scrollable);
+        // 100 条：5 列 × 20 行，行高收到 29.6 仍装进 80% 高度，不滚动。
+        let hundred = defs_popup_layout(100, W, H);
+        assert_eq!((hundred.cols, hundred.rows), (5, 20));
+        assert!(!hundred.scrollable);
+        assert!((hundred.width - W * DEFS_POPUP_MAX_W_RATIO).abs() < 1.0);
+        assert!((hundred.height - H * DEFS_POPUP_MAX_H_RATIO).abs() < 1.0);
+        // 行间距收紧后 5 列容量提升到 23 行：109 条 → 5 列 × 22 行，不滚动。
+        let relaxed = defs_popup_layout(109, W, H);
+        assert_eq!((relaxed.cols, relaxed.rows), (5, 22));
+        assert!(!relaxed.scrollable);
+        // 垂直节奏收紧回归：稀疏条目时行高被 32px 上限约束，行距 10px，
+        // 行与行之间（cell_h + gap）不超过 42px，避免键帽间垂直距离过大。
+        assert!(four.cell_h <= 32.0);
+        assert!(four.cell_h + DEFS_POPUP_ROW_GAP <= 42.0);
+        assert!(one.cell_h <= 32.0);
+        assert!(DEFS_POPUP_ROW_GAP <= 10.0);
+        // 超过最大窗口容量才滚动：窗口尺寸仍受 70% / 80% 封顶。
+        let huge = defs_popup_layout(400, W, H);
+        assert!(huge.scrollable);
+        assert!(huge.cols <= DEFS_POPUP_MAX_COLS);
+        assert!(huge.width <= W * DEFS_POPUP_MAX_W_RATIO + 0.5);
+        assert!(huge.height <= H * DEFS_POPUP_MAX_H_RATIO + 0.5);
+        // 回归：63 条（用户 chrome.exe 定义的真实规模）在 1920×1080 可容纳。
+        let chrome = defs_popup_layout(63, W, H);
+        assert_eq!((chrome.cols, chrome.rows), (5, 13));
+        assert!(!chrome.scrollable);
+        // 用户机器真实工作区 1536×828（1920×1080@125%）63 条：基准列宽排 4 列，
+        // 16 行在极限行高 24px + 行距 10px 下可装下 → 4 列 × 16 行不滚动，
+        // 铺满 70% 宽 × 80% 高（列宽 246.3、行高 26.9）。
+        let chrome_short = defs_popup_layout(63, 1536.0, 828.0);
+        assert_eq!((chrome_short.cols, chrome_short.rows), (4, 16));
+        assert!(!chrome_short.scrollable);
+        assert!(chrome_short.cell_w >= DEFS_POPUP_COL_W_FLOOR);
+        assert!(chrome_short.cell_h >= DEFS_POPUP_ROW_H_FLOOR);
+        assert!(chrome_short.width <= 1536.0 * DEFS_POPUP_MAX_W_RATIO + 0.5);
+        assert!(chrome_short.height <= 828.0 * DEFS_POPUP_MAX_H_RATIO + 0.5);
+        // 55 条在 1536×828：4 列 × 14 行用满 70% 宽；行高被 32px 上限约束，
+        // 高度 660px（≤80% 上限 662.4），不再为填满高度而拉大行距。
+        let builtin_short = defs_popup_layout(55, 1536.0, 828.0);
+        assert_eq!((builtin_short.cols, builtin_short.rows), (4, 14));
+        assert!(!builtin_short.scrollable);
+        assert!((builtin_short.width - 1536.0 * DEFS_POPUP_MAX_W_RATIO).abs() < 1.0);
+        assert!(builtin_short.cell_h <= 32.0);
+        assert!(builtin_short.height <= 828.0 * DEFS_POPUP_MAX_H_RATIO + 0.5);
+        // 元素间距固定：窗口尺寸 = 网格内容 + 间距 + 内边距 + 滚动条槽 + 边框。
+        let fixed_w = DEFS_POPUP_PAD_X * 2.0 + DEFS_POPUP_SCROLLBAR_W + DEFS_POPUP_BORDER * 2.0;
+        let fixed_h = DEFS_POPUP_PAD_TOP
+            + DEFS_POPUP_PAD_BOTTOM
+            + DEFS_POPUP_HEADER_H
+            + DEFS_POPUP_ROW_GAP
+            + DEFS_POPUP_BORDER * 2.0;
+        let expect_w = (many.cols as f32) * many.cell_w
+            + ((many.cols - 1) as f32) * DEFS_POPUP_COL_GAP
+            + fixed_w;
+        let expect_h = (many.rows as f32) * many.cell_h
+            + ((many.rows - 1) as f32) * DEFS_POPUP_ROW_GAP
+            + fixed_h;
+        assert!((many.width - expect_w).abs() < 1.0);
+        assert!((many.height - expect_h).abs() < 1.0);
+        // 无滚动条布局内容高度必须装得进内容视口（否则会触发滚动条）。
+        let content_h = (many.rows as f32) * many.cell_h
+            + ((many.rows - 1) as f32) * DEFS_POPUP_ROW_GAP;
+        assert!(content_h <= many.height - fixed_h + 0.01);
+        // 单元格在限幅区间内伸缩。
+        assert!(many.cell_w >= DEFS_POPUP_COL_W_FLOOR && many.cell_w <= DEFS_POPUP_CELL_W_MAX);
+        assert!(many.cell_h >= DEFS_POPUP_ROW_H_FLOOR && many.cell_h <= DEFS_POPUP_CELL_H_MAX);
+        // 非法工作区回退默认尺寸，不 panic。
+        let fallback = defs_popup_layout(10, 0.0, f32::NAN);
+        assert!(fallback.width > 0.0 && fallback.height > 0.0);
     }
 
     #[test]

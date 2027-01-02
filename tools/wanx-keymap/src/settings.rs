@@ -21,6 +21,11 @@ pub const KEY_ECHO_TRANSPARENCY_MIN: u32 = 0;
 pub const KEY_ECHO_TRANSPARENCY_MAX: u32 = 90;
 pub const KEY_ECHO_TRANSPARENCY_STEP: u32 = 10;
 pub const KEY_ECHO_TRANSPARENCY_DEFAULT: u32 = 20;
+/// 「显示快捷键」浮窗透明度百分比：0% 为完全不透明，90% 为最透明，步进 10%，默认 20%。
+pub const DEFS_POPUP_TRANSPARENCY_MIN: u32 = 0;
+pub const DEFS_POPUP_TRANSPARENCY_MAX: u32 = 90;
+pub const DEFS_POPUP_TRANSPARENCY_STEP: u32 = 10;
+pub const DEFS_POPUP_TRANSPARENCY_DEFAULT: u32 = 20;
 
 /// 按键回显「位置」元素中心的默认归一化坐标（0..1，相对模拟屏幕 / 实际工作区）。
 /// 默认值对应右上方区域。
@@ -135,6 +140,9 @@ fn default_key_echo_size() -> u32 {
 fn default_key_echo_transparency() -> u32 {
     KEY_ECHO_TRANSPARENCY_DEFAULT
 }
+fn default_defs_popup_transparency() -> u32 {
+    DEFS_POPUP_TRANSPARENCY_DEFAULT
+}
 fn default_theme_dark() -> bool {
     true
 }
@@ -216,6 +224,9 @@ pub struct KeymapSettings {
     /// 快捷键定义：按软件（exe 文件名）区分的快捷键作用集合，供按键回显查询。
     #[serde(default)]
     pub hotkey_defs: Vec<AppHotkeyDef>,
+    /// 「显示快捷键」浮窗透明度百分比（0–90，步进 10，默认 20；数值越大越透明）。
+    #[serde(default = "default_defs_popup_transparency")]
+    pub defs_popup_transparency: u32,
     /// 运行时主题信息（不写入配置）：按键回显深浅色。
     #[serde(skip, default = "default_theme_dark")]
     pub theme_dark: bool,
@@ -238,6 +249,7 @@ impl Default for KeymapSettings {
             key_echo_avoid_fullscreen: true,
             key_echo_show_defs: true,
             hotkey_defs: Vec::new(),
+            defs_popup_transparency: DEFS_POPUP_TRANSPARENCY_DEFAULT,
             theme_dark: default_theme_dark(),
             theme_accent: default_theme_accent(),
         }
@@ -336,6 +348,11 @@ impl KeymapSettings {
             / KEY_ECHO_TRANSPARENCY_STEP
             * KEY_ECHO_TRANSPARENCY_STEP)
             .min(KEY_ECHO_TRANSPARENCY_MAX);
+        let t = self.defs_popup_transparency.min(DEFS_POPUP_TRANSPARENCY_MAX);
+        self.defs_popup_transparency = ((t + DEFS_POPUP_TRANSPARENCY_STEP / 2)
+            / DEFS_POPUP_TRANSPARENCY_STEP
+            * DEFS_POPUP_TRANSPARENCY_STEP)
+            .min(DEFS_POPUP_TRANSPARENCY_MAX);
         crate::hotkey::sanitize_defs(&mut self.hotkey_defs);
     }
 }
@@ -707,6 +724,24 @@ mod tests {
         assert_eq!(s.key_echo_transparency, 30);
         let back = KeymapSettings::from_value(&s.to_value());
         assert_eq!(back.key_echo_transparency, 30);
+    }
+
+    #[test]
+    fn defs_popup_transparency_defaults_and_clamps_to_steps() {
+        let s = KeymapSettings::default();
+        assert_eq!(s.defs_popup_transparency, 20);
+        // 缺少字段的旧配置默认 20%。
+        let legacy = KeymapSettings::from_value(&serde_json::json!({}));
+        assert_eq!(legacy.defs_popup_transparency, DEFS_POPUP_TRANSPARENCY_DEFAULT);
+        let mut s = KeymapSettings::from_value(&serde_json::json!({
+            "defs_popup_transparency": 96
+        }));
+        assert_eq!(s.defs_popup_transparency, DEFS_POPUP_TRANSPARENCY_MAX);
+        s.defs_popup_transparency = 34;
+        s.sanitize();
+        assert_eq!(s.defs_popup_transparency, 30);
+        let back = KeymapSettings::from_value(&s.to_value());
+        assert_eq!(back.defs_popup_transparency, 30);
     }
 
     #[test]

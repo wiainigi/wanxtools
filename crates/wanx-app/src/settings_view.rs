@@ -8,7 +8,9 @@ use crate::host::{
     unmount_shot, unmount_stats, unmount_todo, unmount_window,
 };
 use crate::hotkey_def_editor::{EDITOR_HEIGHT, EDITOR_WIDTH, HotkeyDefEditorView};
-use crate::hotkey_defs_popup::HotkeyDefsPopupView;
+use crate::hotkey_defs_popup::{
+    DEFS_POPUP_FADE_MS, DEFS_POPUP_FADE_TICK_MS, HotkeyDefsPopupView, defs_popup_fade_curve,
+};
 use gpui::{
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, Context, Corners,
     DispatchPhase, Div, DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight,
@@ -21,7 +23,7 @@ use gpui::{
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use wanx_core::{
@@ -42,6 +44,28 @@ use wanx_stats::{
 use wanx_ui::{Palette, RADIUS, TextInput, win32};
 
 actions!(wanx_settings, [OpenLauncherAction]);
+
+/// 「显示快捷键」浮窗是否已认领钩子的「点击外部」监控（防止重复备份恢复）。
+static POPUP_WATCHING: AtomicBool = AtomicBool::new(false);
+/// 认领监控前钩子监控的原窗口句柄（通常为快速启动器），浮窗关闭时恢复。
+static POPUP_PREV_WATCHED: AtomicIsize = AtomicIsize::new(0);
+/// 浮窗打开流程进行中（open_window 未来尚未完成登记），期间忽略再次触发。
+static POPUP_OPENING: AtomicBool = AtomicBool::new(false);
+
+/// 浮窗显示后认领钩子「点击外部」监控：备份原监控目标并切换到浮窗。
+fn claim_popup_click_outside_watch(hwnd: isize) {
+    if !POPUP_WATCHING.swap(true, Ordering::SeqCst) {
+        POPUP_PREV_WATCHED.store(wanx_hotkey::watched_hwnd(), Ordering::SeqCst);
+    }
+    wanx_hotkey::set_watched_hwnd(hwnd);
+}
+
+/// 浮窗关闭后恢复钩子「点击外部」监控到原目标（通常为快速启动器）。
+fn release_popup_click_outside_watch() {
+    if POPUP_WATCHING.swap(false, Ordering::SeqCst) {
+        wanx_hotkey::set_watched_hwnd(POPUP_PREV_WATCHED.load(Ordering::SeqCst));
+    }
+}
 
 /// 启动器窗口透明度取值范围（0 为完全不透明，越大越透明）。
 const TRANSPARENCY_MIN: f32 = wanx_launcher::LAUNCHER_TRANSPARENCY_MIN;
@@ -663,6 +687,9 @@ pub struct SettingsView {
     /// 按键回显透明度滑块拖动状态与轨道几何。
     key_echo_trans_drag: bool,
     key_echo_trans_geom: Rc<Cell<(f32, f32)>>,
+    /// 「显示快捷键」浮窗透明度滑块拖动状态与轨道几何。
+    defs_popup_trans_drag: bool,
+    defs_popup_trans_geom: Rc<Cell<(f32, f32)>>,
     /// 按键回显「位置」元素拖动时的抓取偏移（相对元素中心，模拟屏幕坐标）。
     key_echo_pos_drag: Option<(f32, f32)>,
     /// 按键回显模拟屏幕在窗口中的原点（用于把鼠标窗口坐标换算成屏幕内坐标）。
@@ -697,6 +724,12 @@ pub struct SettingsView {
     /// 「显示快捷键」居中弹窗：已打开的窗口句柄与窗口 HWND。
     defs_popup_window: Arc<Mutex<Option<WindowHandle<HotkeyDefsPopupView>>>>,
     defs_popup_hwnd: Arc<Mutex<Option<isize>>>,
+    /// 弹窗当前目标不透明度（0..1，已按透明度设置换算）。
+    defs_popup_alpha: f32,
+    /// 弹窗淡出动画进行中（窗口已解除登记，动画结束后移除）。
+    defs_popup_closing: bool,
+    /// 弹窗会话代号：每次打开 / 关闭递增，使过期的淡入淡出任务自行中止。
+    defs_popup_gen: u64,
     error: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -853,6 +886,8 @@ impl SettingsView {
                 shot_mask_geom: Rc::new(Cell::new((0.0, 0.0))),
                 key_echo_trans_drag: false,
                 key_echo_trans_geom: Rc::new(Cell::new((0.0, 0.0))),
+                defs_popup_trans_drag: false,
+                defs_popup_trans_geom: Rc::new(Cell::new((0.0, 0.0))),
                 key_echo_pos_drag: None,
                 key_echo_screen_origin: Rc::new(Cell::new((-1.0, -1.0))),
                 quick_drag_state: None,
@@ -876,6 +911,9 @@ impl SettingsView {
                 hotkey_editor_hwnd: Arc::new(Mutex::new(None)),
                 defs_popup_window: Arc::new(Mutex::new(None)),
                 defs_popup_hwnd: Arc::new(Mutex::new(None)),
+                defs_popup_alpha: 1.0,
+                defs_popup_closing: false,
+                defs_popup_gen: 0,
                 error: None,
                 _subs: subs,
             };
@@ -1917,6 +1955,74 @@ impl SettingsView {
     ) {
         if self.key_echo_trans_drag {
             self.key_echo_trans_drag = false;
+            let ks = keymap_settings(&self.config);
+            self.commit_keymap(ks, cx);
+        }
+    }
+
+    // ── 「显示快捷键」浮窗透明度滑块 ──
+
+    fn defs_popup_trans_from_x(&self, x: f32) -> Option<u32> {
+        let (x0, w) = self.defs_popup_trans_geom.get();
+        if w <= 18.0 {
+            return None;
+        }
+        let ratio = ((x - x0 - 9.0) / (w - 18.0)).clamp(0.0, 1.0);
+        let step = wanx_keymap::DEFS_POPUP_TRANSPARENCY_STEP as f32;
+        let raw = ratio * wanx_keymap::DEFS_POPUP_TRANSPARENCY_MAX as f32;
+        Some(((raw / step).round() * step).clamp(
+            wanx_keymap::DEFS_POPUP_TRANSPARENCY_MIN as f32,
+            wanx_keymap::DEFS_POPUP_TRANSPARENCY_MAX as f32,
+        ) as u32)
+    }
+
+    fn set_defs_popup_trans_preview(&mut self, value: u32, cx: &mut Context<Self>) {
+        let mut ks = keymap_settings(&self.config);
+        if ks.defs_popup_transparency != value {
+            ks.defs_popup_transparency = value;
+            let mut tool = self.config.tool(wanx_keymap::TOOL_ID);
+            tool.settings = ks.to_value();
+            self.config.set_tool(wanx_keymap::TOOL_ID, tool);
+            cx.notify();
+        }
+    }
+
+    fn on_defs_popup_trans_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button == MouseButton::Left {
+            self.defs_popup_trans_drag = true;
+            if let Some(v) = self.defs_popup_trans_from_x(event.position.x.into()) {
+                self.set_defs_popup_trans_preview(v, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_defs_popup_trans_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.defs_popup_trans_drag {
+            if let Some(v) = self.defs_popup_trans_from_x(event.position.x.into()) {
+                self.set_defs_popup_trans_preview(v, cx);
+            }
+        }
+    }
+
+    fn on_defs_popup_trans_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.defs_popup_trans_drag {
+            self.defs_popup_trans_drag = false;
             let ks = keymap_settings(&self.config);
             self.commit_keymap(ks, cx);
         }
@@ -3825,16 +3931,30 @@ impl SettingsView {
 
     /// 切换「显示快捷键」居中弹窗：显示前台软件的快捷键列表，再次触发时关闭。
     pub(crate) fn toggle_defs_popup(&mut self, cx: &mut Context<Self>) {
-        // 已打开：关闭。
-        if let Some(handle) = self.defs_popup_window.lock().ok().and_then(|g| g.clone()) {
-            self.close_defs_popup();
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        // 已打开：淡出关闭。淡出动画进行中（窗口已解除登记）再次触发则视为重新打开。
+        if self
+            .defs_popup_window
+            .lock()
+            .ok()
+            .map_or(false, |g| g.is_some())
+        {
+            self.dismiss_defs_popup(cx);
             return;
         }
+        // 打开流程进行中（open_window 未来尚未完成登记）：忽略本次触发，
+        // 避免快捷键连击 / 自动重复造成双重打开。
+        if POPUP_OPENING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // 新会话：代号递增使旧的淡出收尾失效，并清除淡出标记。
+        self.defs_popup_gen = self.defs_popup_gen.wrapping_add(1);
+        let popup_session = self.defs_popup_gen;
+        self.defs_popup_closing = false;
         let ks = keymap_settings(&self.config);
         let app = wanx_keymap::foreground_app().unwrap_or_default();
         let entries = wanx_keymap::hotkey::display_entries(&ks.hotkey_defs, &app);
         if entries.is_empty() {
+            POPUP_OPENING.store(false, Ordering::SeqCst);
             return;
         }
         // 标题与来源提示：软件定义优先，回退内置表时注明。
@@ -3860,31 +3980,41 @@ impl SettingsView {
                 "Windows 系统快捷键".to_string(),
             ),
         };
-        let layout = wanx_keymap::hotkey::defs_popup_layout(entries.len());
-        let rows = layout.rows;
-        // 多列纵向填充：列内自上而下，列间从左到右。
+        // 居中到「当前操作的屏幕」（前台窗口所在显示器），并按工作区尺寸计算铺满布局。
+        let (ax, ay, aw, ah) = win32::active_work_area_logical();
+        let layout = wanx_keymap::hotkey::defs_popup_layout(entries.len(), aw, ah);
+        // 全部条目均分到各列（列内自上而下，列间从左到右）。条目超出容量时
+        // 不再截断：内容区改为纵向滚动展示，窗口内边距始终保持完整。
+        let rows_eff = entries.len().div_ceil(layout.cols).max(1);
         let mut columns: Vec<Vec<(String, String)>> = vec![Vec::new(); layout.cols];
         for (i, e) in entries.iter().enumerate() {
-            columns[i / rows].push(e.clone());
+            columns[(i / rows_eff).min(layout.cols - 1)].push(e.clone());
         }
         columns.retain(|c| !c.is_empty());
 
-        // 居中到「当前操作的屏幕」（前台窗口所在显示器）。
-        let (ax, ay, aw, ah) = win32::active_work_area_logical();
+        // 浮窗透明度：配置值为透明度百分比（越大越透明，0% 完全不透明）。
+        let popup_alpha =
+            1.0 - ks.defs_popup_transparency.clamp(0, 90) as f32 / 100.0;
+        self.defs_popup_alpha = popup_alpha;
+        // 窗口宽高已按工作区 70% / 80% 上限由布局函数封顶，单元格尺寸亦由布局
+        // 统一推导（含边框 / 标题间距 / 滚动条槽预算），直接采用即可保证内容
+        // 与窗口严格吻合；条目超出容量时由布局标记可滚动，视图才启用滚动条。
         let pw = layout.width.min((aw - 40.0).max(320.0));
         let ph = layout.height.min((ah - 40.0).max(240.0));
+        let cell_w = layout.cell_w;
+        let cell_h = layout.cell_h;
         let origin_x = ax + (aw - pw) / 2.0;
         let origin_y = ay + (ah - ph) / 2.0;
-
         let p = self.palette;
         let settings = cx.entity();
         let hwnd_slot = self.defs_popup_hwnd.clone();
+        // 锁定到「当前操作的屏幕」（前台窗口所在显示器），避免 GPUI 回退主屏。
+        let display_id = win32::active_monitor_display_id().map(gpui::DisplayId::new);
+        // show: false 隐藏创建：位置与尺寸不依赖 GPUI 的逻辑坐标换算
+        // （混合 DPI 多显示器下换算有偏差），由 place_hidden_active 按目标
+        // 显示器 DPI 直接写物理矩形（双写抗 WM_DPICHANGED），再不激活显示。
         let open = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(origin_x), px(origin_y)),
-                    size: size(px(pw), px(ph)),
-                })),
                 kind: gpui::WindowKind::PopUp,
                 titlebar: None,
                 focus: false,
@@ -3892,26 +4022,46 @@ impl SettingsView {
                 is_resizable: false,
                 is_movable: false,
                 window_background: gpui::WindowBackgroundAppearance::Transparent,
+                display_id,
                 ..Default::default()
             },
             move |window, cx| {
                 window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
                 let hwnd = win32::window_hwnd(window).unwrap_or(std::ptr::null_mut());
                 if !hwnd.is_null() {
-                    win32::make_borderless_popup(hwnd);
+                    // PopUp 类型本身已是无边框窗口（GPUI 已隐藏 DWM 边框），
+                    // 不再做样式改写以免偏移客户区；仅补充不激活与置顶。
                     win32::set_overlay_tool_window(hwnd, true);
                     win32::set_topmost(hwnd, true);
+                    // 初始全透明：显示后播放 250ms 淡入，避免首帧不透明闪现。
+                    win32::set_window_alpha(hwnd, 0.0);
                     if let Ok(mut g) = hwnd_slot.lock() {
                         *g = Some(hwnd as isize);
                     }
                 }
-                cx.new(|_cx| HotkeyDefsPopupView::new(settings, title, source, columns, p))
+                cx.new(|_cx| {
+                    HotkeyDefsPopupView::new(
+                        settings,
+                        title,
+                        source,
+                        columns,
+                        cell_w,
+                        cell_h,
+                        layout.scrollable,
+                        p,
+                    )
+                })
             },
         );
         let win_slot = self.defs_popup_window.clone();
         let hwnd_slot2 = self.defs_popup_hwnd.clone();
-        cx.spawn(async move |_this, cx| {
+        let spawn_x = origin_x;
+        let spawn_y = origin_y;
+        let spawn_w = pw;
+        let spawn_h = ph;
+        cx.spawn(async move |this, cx| {
             let Some(handle) = open.await.ok() else {
+                POPUP_OPENING.store(false, Ordering::SeqCst);
                 return;
             };
             // 登记窗口句柄并显示（置顶、不激活）；供下次快捷键触发时关闭。
@@ -3920,15 +4070,133 @@ impl SettingsView {
                     *g = Some(handle);
                 }
             });
-            if let Some(hwnd) = hwnd_slot2.lock().ok().and_then(|g| *g) {
-                win32::show_overlay_no_activate(hwnd as *mut core::ffi::c_void);
+            let Some(hwnd) = hwnd_slot2.lock().ok().and_then(|g| *g) else {
+                POPUP_OPENING.store(false, Ordering::SeqCst);
+                return;
+            };
+            let hwnd_ptr = hwnd as *mut core::ffi::c_void;
+            // 隐藏状态下按「当前操作屏幕」DPI 写入精确物理矩形（双写抗
+            // WM_DPICHANGED），再不激活显示——与启动器同一套成熟定位模式。
+            win32::place_hidden_active(hwnd_ptr, spawn_x, spawn_y, spawn_w, spawn_h);
+            win32::show_overlay_no_activate(hwnd_ptr);
+            // 「点击外部销毁」：把钩子层的点击外部监控切换到浮窗（备份原目标，
+            // 关闭时在 close_defs_popup 中恢复）。点击浮窗外由钩子投递
+            // ClickOutside 事件，主循环经 close_defs_popup_from_hook 关闭——
+            // 该关闭路径与「再次按快捷键关闭」完全一致，均在主循环线程执行。
+            claim_popup_click_outside_watch(hwnd);
+            POPUP_OPENING.store(false, Ordering::SeqCst);
+            // 淡入：从全透明渐变到配置透明度（250ms）；若期间被关闭 / 重新打开，
+            // 会话代号变化使任务自动中止。
+            let _ = this.update(cx, |sv, cx| {
+                sv.start_defs_popup_fade_in(hwnd, popup_alpha, popup_session, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 弹窗淡入：窗口整体透明度从 0 渐变到目标值（250ms，缓出三次）。
+    /// 期间会话代号变化（关闭 / 重开）则任务自动中止，不再写入透明度。
+    fn start_defs_popup_fade_in(
+        &mut self,
+        hwnd: isize,
+        target: f32,
+        session: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let hwnd_ptr = hwnd as *mut core::ffi::c_void;
+        let duration = Duration::from_millis(DEFS_POPUP_FADE_MS);
+        let tick = Duration::from_millis(DEFS_POPUP_FADE_TICK_MS);
+        cx.spawn(async move |this, cx| {
+            let start = Instant::now();
+            loop {
+                let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+                let alpha = target * defs_popup_fade_curve(t);
+                let alive = this
+                    .update(cx, |sv, _cx| {
+                        if sv.defs_popup_gen != session || sv.defs_popup_closing {
+                            false
+                        } else {
+                            win32::set_window_alpha(hwnd_ptr, alpha);
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !alive || t >= 1.0 {
+                    break;
+                }
+                cx.background_executor().timer(tick).await;
             }
         })
         .detach();
     }
 
+    /// 关闭「显示快捷键」弹窗：立即解除登记与「点击外部」监控，播放 250ms
+    /// 淡出动画后移除窗口。淡出期间再次打开会开启新会话，旧窗口由其任务收尾。
+    pub(crate) fn dismiss_defs_popup(&mut self, cx: &mut Context<Self>) {
+        // 淡出进行中：不重复启动（窗口由进行中的任务负责移除）。
+        if self.defs_popup_closing {
+            return;
+        }
+        let handle = self.defs_popup_window.lock().ok().and_then(|g| g.clone());
+        let hwnd = self.defs_popup_hwnd.lock().ok().and_then(|g| *g);
+        // 会话代号递增：使进行中的淡入任务立即失效，不再回写透明度。
+        self.defs_popup_gen = self.defs_popup_gen.wrapping_add(1);
+        let session = self.defs_popup_gen;
+        self.close_defs_popup();
+        let Some(handle) = handle else {
+            return;
+        };
+        let Some(hwnd) = hwnd else {
+            // 未取到窗口句柄：无法播放淡出，直接移除窗口。
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            return;
+        };
+        self.defs_popup_closing = true;
+        let from = self.defs_popup_alpha;
+        let hwnd_ptr = hwnd as *mut core::ffi::c_void;
+        let duration = Duration::from_millis(DEFS_POPUP_FADE_MS);
+        let tick = Duration::from_millis(DEFS_POPUP_FADE_TICK_MS);
+        cx.spawn(async move |this, cx| {
+            let start = Instant::now();
+            loop {
+                let t = (start.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+                win32::set_window_alpha(hwnd_ptr, from * (1.0 - defs_popup_fade_curve(t)));
+                if t >= 1.0 {
+                    break;
+                }
+                cx.background_executor().timer(tick).await;
+            }
+            // 淡出完成：移除窗口；仅当未被更新会话覆盖时清除淡出标记。
+            cx.update(|cx| {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                let _ = this.update(cx, |sv, _| {
+                    if sv.defs_popup_gen == session {
+                        sv.defs_popup_closing = false;
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 钩子「点击外部」事件触发浮窗淡出关闭（主循环线程调用）。
+    pub(crate) fn close_defs_popup_from_hook(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_defs_popup(cx);
+    }
+
+    /// 弹窗是否处于打开状态（含淡出动画期间，供主循环区分「点击外部」的目标）。
+    pub(crate) fn defs_popup_open(&self) -> bool {
+        self.defs_popup_closing
+            || self
+                .defs_popup_window
+                .lock()
+                .ok()
+                .map_or(false, |g| g.is_some())
+    }
+
     /// 弹窗关闭后清理句柄（由弹窗在移除窗口前调用）。
     pub(crate) fn close_defs_popup(&mut self) {
+        release_popup_click_outside_watch();
         if let Ok(mut g) = self.defs_popup_window.lock() {
             *g = None;
         }
@@ -7286,6 +7554,114 @@ impl SettingsView {
             )
     }
 
+    /// 「显示快捷键」浮窗透明度滑块：与按键回显透明度滑块同款样式（左右手柄拖动）。
+    fn render_defs_popup_transparency_slider(&self, val: u32, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let val = val.clamp(
+            wanx_keymap::DEFS_POPUP_TRANSPARENCY_MIN,
+            wanx_keymap::DEFS_POPUP_TRANSPARENCY_MAX,
+        );
+        let ratio = val as f32 / wanx_keymap::DEFS_POPUP_TRANSPARENCY_MAX as f32;
+        let geom = self.defs_popup_trans_geom.clone();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(p.text_dim))
+                            .child("浮窗透明度（左右拖动调节，0% 完全不透明）"),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(RADIUS))
+                            .bg(rgb(p.panel_2))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .text_size(px(11.))
+                            .text_color(rgb(p.accent))
+                            .child(format!("{val}%")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("defs-popup-trans-track")
+                    .relative()
+                    .w_full()
+                    .h(px(20.))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_defs_popup_trans_down))
+                    .on_mouse_move(cx.listener(Self::on_defs_popup_trans_move))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_defs_popup_trans_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_defs_popup_trans_up))
+                    .child(
+                        canvas(
+                            move |b, _w, _cx| {
+                                let x: f32 = b.origin.x.into();
+                                let w: f32 = b.size.width.into();
+                                geom.set((x, w));
+                            },
+                            move |b, _state: (), window, _cx| {
+                                let x: f32 = b.origin.x.into();
+                                let w: f32 = b.size.width.into();
+                                let h: f32 = b.size.height.into();
+                                if w <= 1.0 {
+                                    return;
+                                }
+                                let y: f32 = b.origin.y.into();
+                                let cy = y + h * 0.5;
+                                let bar = 6.0_f32;
+                                let track = Bounds::new(
+                                    gpui::point(b.origin.x, px(cy - bar * 0.5)),
+                                    gpui::size(px(w), px(bar)),
+                                );
+                                window.paint_quad(
+                                    fill(track, rgb(p.panel_3))
+                                        .corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let fill_w = 9.0 + ratio * (w - 18.0);
+                                let filled = Bounds::new(
+                                    gpui::point(b.origin.x, px(cy - bar * 0.5)),
+                                    gpui::size(px(fill_w), px(bar)),
+                                );
+                                window.paint_quad(
+                                    fill(filled, rgb(p.accent))
+                                        .corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let hx = x + ratio * (w - 18.0);
+                                let hy = cy - 9.0;
+                                let outer = Bounds::new(
+                                    gpui::point(px(hx), px(hy)),
+                                    gpui::size(px(18.), px(18.)),
+                                );
+                                window.paint_quad(
+                                    fill(outer, rgb(p.bg)).corner_radii(Corners::all(px(RADIUS))),
+                                );
+                                let inner = Bounds::new(
+                                    gpui::point(px(hx + 2.0), px(hy + 2.0)),
+                                    gpui::size(px(14.), px(14.)),
+                                );
+                                window.paint_quad(
+                                    fill(inner, rgb(p.accent))
+                                        .corner_radii(Corners::all(px((RADIUS - 2.0).max(2.0)))),
+                                );
+                            },
+                        )
+                        .w_full()
+                        .h_full(),
+                    ),
+            )
+    }
+
     fn render_mouse(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette;
         let ms = mouse_settings(&self.config);
@@ -8746,6 +9122,12 @@ impl SettingsView {
         );
         // 「显示快捷键」全局快捷键：按下后在当前屏幕居中弹出前台软件的快捷键列表。
         let show_defs_shortcut = self.config.tool("keymap_show_defs").shortcut.clone();
+        let defs_shortcut_desc = section_label_small(
+            "显示快捷键（按下后在当前操作的屏幕正中弹出前台软件的快捷键列表；浮窗固定居中、不可拖动，大小与列数随快捷键数量自动铺满屏幕；再次按下或点击浮窗任意位置关闭）",
+            &p,
+        );
+        let defs_popup_slider =
+            self.render_defs_popup_transparency_slider(ks.defs_popup_transparency, cx);
         let defs_shortcut_bar = div()
             .flex()
             .items_center()
@@ -8902,7 +9284,9 @@ impl SettingsView {
                 .flex_col()
                 .gap(px(12.))
                 .child(defs_toggle)
+                .child(defs_shortcut_desc)
                 .child(defs_shortcut_bar)
+                .child(defs_popup_slider)
                 .child(defs_buttons)
                 .child(defs_grid),
         );

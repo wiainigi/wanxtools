@@ -251,6 +251,26 @@ mod imp {
         set_window_alpha(hwnd, opacity.clamp(0.35, 1.0));
     }
 
+    /// 当前操作显示器（前台窗口所在，回退光标所在）的平台显示 ID（HMONITOR 值）。
+    /// 供 GPUI `WindowOptions.display_id` 使用，保证窗口落到正确的显示器上。
+    pub fn active_monitor_display_id() -> Option<u64> {
+        unsafe {
+            let fg = GetForegroundWindow();
+            let monitor = if !fg.is_null() {
+                MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+            } else {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            };
+            if monitor.is_null() {
+                None
+            } else {
+                Some(monitor as usize as u64)
+            }
+        }
+    }
+
     /// 光标所在显示器的整屏矩形、工作区矩形与有效 DPI（按显示器 DPI 感知）。
     fn cursor_monitor_metrics() -> MonitorMetrics {
         unsafe {
@@ -373,9 +393,9 @@ mod imp {
         )
     }
 
-    /// 前台窗口所在显示器的工作区逻辑矩形（前台不可用时回退光标所在显示器）：
-    /// 返回 `(x, y, width, height)`，用于把弹窗居中到「当前操作的屏幕」。
-    pub fn active_work_area_logical() -> (f32, f32, f32, f32) {
+    /// 「当前操作屏幕」（前台窗口所在显示器，前台不可用时回退光标所在显示器）
+    /// 的工作区物理矩形与有效 DPI。
+    fn active_monitor_metrics() -> Option<(RECT, u32)> {
         unsafe {
             let fg = GetForegroundWindow();
             let monitor = if !fg.is_null() {
@@ -387,16 +407,9 @@ mod imp {
             };
             let mut info: MONITORINFO = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            let work = if GetMonitorInfoW(monitor, &mut info) != 0 {
-                info.rcWork
-            } else {
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 1920,
-                    bottom: 1040,
-                }
-            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
             let mut dx: u32 = 0;
             let mut dy: u32 = 0;
             let dpi =
@@ -405,13 +418,76 @@ mod imp {
                 } else {
                     GetDpiForSystem().max(96)
                 };
-            let scale = (dpi as f32 / 96.0).max(1.0);
-            (
-                work.left as f32 / scale,
-                work.top as f32 / scale,
-                (work.right - work.left) as f32 / scale,
-                (work.bottom - work.top) as f32 / scale,
-            )
+            Some((info.rcWork, dpi))
+        }
+    }
+
+    /// 前台窗口所在显示器的工作区逻辑矩形（前台不可用时回退光标所在显示器）：
+    /// 返回 `(x, y, width, height)`，用于把弹窗居中到「当前操作的屏幕」。
+    pub fn active_work_area_logical() -> (f32, f32, f32, f32) {
+        let Some((work, dpi)) = active_monitor_metrics() else {
+            return (0.0, 0.0, 1920.0, 1040.0);
+        };
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        (
+            work.left as f32 / scale,
+            work.top as f32 / scale,
+            (work.right - work.left) as f32 / scale,
+            (work.bottom - work.top) as f32 / scale,
+        )
+    }
+
+    /// 将隐藏窗口按逻辑**客户区**矩形定位到「当前操作屏幕」（前台窗口所在
+    /// 显示器），逻辑坐标与 `active_work_area_logical` 同一坐标系。
+    ///
+    /// `(x, y, w, h)` 描述目标客户区（GPUI 布局与绘制区域）：PopUp 窗口带有
+    /// 系统不可见的缩放边框（阴影边距），直接按外框设置会让客户区小于请求尺寸、
+    /// 导致内容底部 / 右侧被裁切——因此按窗口实测非客户边框补偿外框。
+    /// 跨 DPI 移动会触发 `WM_DPICHANGED` 覆盖首次 `SetWindowPos`，因此写入两遍；
+    /// 仅在窗口不可见时调用，避免用户看到中间状态。
+    pub fn place_hidden_active(hwnd: HWND, x: f32, y: f32, w: f32, h: f32) {
+        if hwnd.is_null() {
+            return;
+        }
+        let Some((_work, dpi)) = active_monitor_metrics() else {
+            return;
+        };
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        let target_left = (x * scale).round() as i32;
+        let target_top = (y * scale).round() as i32;
+        let target_w = ((w * scale).round() as i32).max(1);
+        let target_h = ((h * scale).round() as i32).max(1);
+        unsafe {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            for _ in 0..2 {
+                let mut wr = RECT::default();
+                let mut cr = RECT::default();
+                let mut origin = POINT { x: 0, y: 0 };
+                if GetWindowRect(hwnd, &mut wr) == 0
+                    || GetClientRect(hwnd, &mut cr) == 0
+                    || ClientToScreen(hwnd, &mut origin) == 0
+                {
+                    return;
+                }
+                // 客户区相对窗口外框的偏移，以及外框比客户区多出的总尺寸。
+                let inset_l = origin.x - wr.left;
+                let inset_t = origin.y - wr.top;
+                let frame_w = (wr.right - wr.left) - cr.right;
+                let frame_h = (wr.bottom - wr.top) - cr.bottom;
+                let outer_x = target_left - inset_l;
+                let outer_y = target_top - inset_t;
+                let outer_w = target_w + frame_w;
+                let outer_h = target_h + frame_h;
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    outer_x,
+                    outer_y,
+                    outer_w,
+                    outer_h,
+                    flags,
+                );
+            }
         }
     }
 
@@ -2044,13 +2120,14 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    acquire_single_instance_lock, active_work_area_logical, app_icon_cached, app_icon_cached_png,
-    app_icon_handle, app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
-    clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
-    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_elevated,
-    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
-    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
-    pick_file_with_filter, pick_folder, pick_folder_with_title, place_hidden,
+    acquire_single_instance_lock, active_monitor_display_id, active_work_area_logical,
+    app_icon_cached, app_icon_cached_png, app_icon_handle, app_icon_png, apply_flat_overlay,
+    apply_round_borderless, apps_folder_entries, clear_app_icon_memo, cursor_in_window,
+    cursor_logical, foreground_hwnd, foreground_is, foreground_is_self_process,
+    fullscreen_foreground_active, hide, is_visible, launch_elevated, launch_target,
+    launcher_logical_size, launcher_target_rect, left_button_down, make_borderless_popup,
+    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_file_with_filter,
+    pick_folder, pick_folder_with_title, place_hidden, place_hidden_active,
     place_hidden_centered, position_overlay_window, primary_layout_metrics,
     primary_work_area_logical, release_single_instance_lock, request_repaint,
     request_repaint_async, save_file, set_high_res_timer, set_overlay_tool_window, set_topmost,
@@ -2071,6 +2148,10 @@ mod stub {
 
     pub fn launch_elevated(_target: &str) -> Result<(), String> {
         Err("仅 Windows 支持以管理员身份启动".into())
+    }
+
+    pub fn active_monitor_display_id() -> Option<u64> {
+        None
     }
 
     pub fn window_hwnd(_window: &Window) -> Option<*mut core::ffi::c_void> {
@@ -2102,6 +2183,7 @@ mod stub {
         (960.0, 648.0)
     }
     pub fn place_hidden(_hwnd: *mut core::ffi::c_void, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    pub fn place_hidden_active(_hwnd: *mut core::ffi::c_void, _x: f32, _y: f32, _w: f32, _h: f32) {}
     pub fn place_hidden_centered(_hwnd: *mut core::ffi::c_void, _w: f32, _h: f32) {}
     pub fn show_ready(_hwnd: *mut core::ffi::c_void, _topmost: bool) {}
     pub fn system_uses_light_theme() -> bool {
@@ -2217,17 +2299,18 @@ mod stub {
 
 #[cfg(not(target_os = "windows"))]
 pub use stub::{
-    acquire_single_instance_lock, active_work_area_logical, app_icon_cached, app_icon_cached_png,
-    app_icon_handle, app_icon_png, apply_flat_overlay, apply_round_borderless, apps_folder_entries,
-    clear_app_icon_memo, cursor_in_window, cursor_logical, foreground_hwnd, foreground_is,
-    foreground_is_self_process, fullscreen_foreground_active, hide, is_visible, launch_elevated,
-    launch_target, launcher_logical_size, launcher_target_rect, left_button_down,
-    make_borderless_popup, nudge_overlay, open_containing_folder, pick_color, pick_file,
-    pick_folder, pick_folder_with_title, place_hidden, place_hidden_centered,
-    position_overlay_window, primary_layout_metrics, primary_work_area_logical,
-    release_single_instance_lock, request_repaint, request_repaint_async, set_high_res_timer,
-    set_overlay_tool_window, set_window_alpha, set_window_icon, set_window_opacity,
-    set_window_region, set_window_regions, show_centered, show_overlay_no_activate, show_ready,
+    acquire_single_instance_lock, active_monitor_display_id, active_work_area_logical,
+    app_icon_cached, app_icon_cached_png, app_icon_handle, app_icon_png, apply_flat_overlay,
+    apply_round_borderless, apps_folder_entries, clear_app_icon_memo, cursor_in_window,
+    cursor_logical, foreground_hwnd, foreground_is, foreground_is_self_process,
+    fullscreen_foreground_active, hide, is_visible, launch_elevated, launch_target,
+    launcher_logical_size, launcher_target_rect, left_button_down, make_borderless_popup,
+    nudge_overlay, open_containing_folder, pick_color, pick_file, pick_folder,
+    pick_folder_with_title, place_hidden, place_hidden_active, place_hidden_centered,
+    position_overlay_window, primary_layout_metrics, primary_work_area_logical, release_single_instance_lock,
+    request_repaint, request_repaint_async, set_high_res_timer, set_overlay_tool_window,
+    set_window_alpha, set_window_icon, set_window_opacity, set_window_region,
+    set_window_regions, show_centered, show_overlay_no_activate, show_ready,
     system_uses_light_theme, window_client_rect_logical, window_hwnd, window_origin_logical,
     window_rect_logical,
 };

@@ -22,6 +22,18 @@ pub fn set_watched_hwnd(hwnd: isize) {
     let _ = hwnd;
 }
 
+/// 读取当前「点击外部」监控窗口句柄（0 表示未监控）。
+pub fn watched_hwnd() -> isize {
+    #[cfg(target_os = "windows")]
+    {
+        windows::watched_hwnd()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        0
+    }
+}
+
 /// 显示面板后短时间内忽略「点击外部」事件，避免触发显示的同一次鼠标点击
 /// 因低层鼠标钩子投递延迟而被误判为面板外点击。
 pub fn suppress_click_outside(ms: u64) {
@@ -267,6 +279,10 @@ mod windows {
 
     pub fn set_watched_hwnd(hwnd: isize) {
         WATCHED_HWND.store(hwnd, Ordering::Relaxed);
+    }
+
+    pub fn watched_hwnd() -> isize {
+        WATCHED_HWND.load(Ordering::Relaxed)
     }
 
     pub fn post_quit() {
