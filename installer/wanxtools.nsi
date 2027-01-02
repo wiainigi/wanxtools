@@ -1,7 +1,7 @@
 ﻿; WanXTools NSIS 安装脚本（按用户安装，无需管理员权限）
 ;
 ; 用法（在工作区根目录执行，脚本路径需为绝对路径，否则图标等相对资源会按脚本目录二次拼接）：
-;   makensis /DVERSION=0.2.1 /DSOURCE_EXE=<WanxTools.exe 绝对路径> /DOUTPUT_DIR=<输出目录绝对路径> <安装脚本绝对路径>
+;   makensis /DVERSION=0.2.2 /DSOURCE_EXE=<WanxTools.exe 绝对路径> /DOUTPUT_DIR=<输出目录绝对路径> <安装脚本绝对路径>
 ; 产物：<输出目录>\WanXTools_<VERSION>_x64-setup.exe
 ;
 ; 运行数据（<安装目录>\data、<安装目录>\cache）与配置（%APPDATA%\WanxTools）位于用户目录，

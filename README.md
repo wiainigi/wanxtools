@@ -117,14 +117,14 @@ WanXTools 是一个面向 Windows 11 的桌面效率工具集，使用 Rust 与 
 
 ## 查词工具
 
-内置汉英双向轻量词典，支持划词查询与英文朗读。默认快捷键 `Alt + A`。
+内置汉英双向轻量词典，支持划词查询与中英文朗读。默认快捷键 `Alt + A`。
 
 - **内置词典**：由 CC-CEDICT 与英文 IPA 词表生成的压缩词典（`WXDT3` 格式，含主表、逐词音标表与「英文词 → 中文释义」反向索引），随可执行文件内嵌，约 12 万词条、压缩后约 4.1 MB，运行时一次解压常驻。
 - **汉译英**：标题行显示中文词语，并在其后显示中文拼音（保留间隔）与复制 / 朗读按钮；下方显示多译文网格（一行最多 3 项，自动换行），每项含英文译文、音标与复制 / 朗读按钮；英文音标支持朗读。
 - **英译汉**：按英文词合并中文词条；标题行在英文单词后显示音标（保留间隔），复制 / 朗读按钮紧随其后；每个中文释义显示对应中文拼音，支持逐项复制与朗读；近似单词以卡片展示，可点击查询。
 - **输入与交互**：输入停止 500 ms 后自动查询（防抖）；输入框高度随行数自适应（1–3 行，超出滚动）；支持 Esc 关闭面板、剪贴板粘贴、滚动条拖动；多屏下在当前工作激活屏幕（前台窗口所在显示器，回退光标所在显示器）居中打开，上次位置在其它屏幕时改到活动屏居中，显示器布局变化后约束回所在屏幕工作区。
 - **离线翻译回退**：词典未收录时回退到本地离线翻译模型（Firefox Translations / Bergamot int8，支持 en→zh 与 zh→en），翻译完成的全文末尾（中英文结果均适用）带复制与朗读按钮；模型按需下载到 `<缓存根目录>/wanx-shot/models/{en-zh,zh-en}`（下载经大小与 SHA-256 校验，多镜像源回退），推理复用 Windows 11 系统自带的 `onnxruntime.dll`，无需打包运行库。
-- **朗读**：英文使用内嵌的 Chotu-TTS v0.3 神经语音（ONNX int8 全量化权重约 1 MB，随 exe / 发布包内嵌，无需下载；文本经内嵌 `uccharan` 转为 Kokoro 风格音素后流式合成 24 kHz 波形，推理复用 Windows 11 系统自带的 `onnxruntime.dll`），中文使用 Windows 自带 SAPI5 语音；离线、异步、不阻塞界面，输出跟随系统默认播放设备，连续点击时打断上一句只朗读最新内容，英文合成失败时自动回退 SAPI5。
+- **朗读**：英文使用内嵌的 Chotu-TTS v0.3 神经语音（ONNX int8 全量化权重约 1 MB，随 exe / 发布包内嵌，无需下载；文本经内嵌 `uccharan` 转为 Kokoro 风格音素后流式合成 24 kHz 波形，推理复用 Windows 11 系统自带的 `onnxruntime.dll`）；中文使用内嵌的 lvdou-tts 神经语音（89 KB 模型，纯 Rust 离线推理，权重与 G2P 字典约 137 KB），先经内嵌 ZG2W 字典把汉字转为带声调拼音（含数字读法、一/不变调与上声连读），再合成 24 kHz 波形；离线、异步、不阻塞界面，输出跟随系统默认播放设备，连续点击时打断上一句只朗读最新内容，中英文合成失败时自动回退 SAPI5。
 
 ## 构建与运行
 
@@ -150,7 +150,7 @@ Chotu-TTS 英文语音权重（`tools/wanx-shot/assets/chotu/`：`chotu_tts_v0_3
 发布由 GitHub Actions 自动完成（`.github/workflows/release.yml`），采用标签驱动，发布产物为 64 位安装包 `WanXTools_X.Y.Z_x64-setup.exe`（NSIS 按用户安装到 `%LOCALAPPDATA%\Programs\WanXTools`，无需管理员权限，卸载时可选是否清除配置与数据）：
 
 1. 将 `Cargo.toml` 中 `[workspace.package].version` 更新为目标版本并提交；
-2. 创建与版本号一致的标签（如 `v0.2.1`）并推送到远端：`git tag v0.2.1 && git push origin v0.2.1`；
+2. 创建与版本号一致的标签（如 `v0.2.2`）并推送到远端：`git tag v0.2.2 && git push origin v0.2.2`；
 3. 工作流在 `windows-latest` 上校验标签与版本号一致后执行 `cargo build --release --locked`，并用 `installer/wanxtools.nsi` 编译安装包，生成 `WanXTools_X.Y.Z_x64-setup.exe` 与 `SHA256SUMS.txt`，发布 GitHub Release。
 
 本地构建安装包（需安装 NSIS 3）：
@@ -158,7 +158,7 @@ Chotu-TTS 英文语音权重（`tools/wanx-shot/assets/chotu/`：`chotu_tts_v0_3
 ```powershell
 cargo build --release
 New-Item -ItemType Directory -Force dist | Out-Null
-makensis /DVERSION=0.2.1 /DSOURCE_EXE="$PWD\target\release\WanxTools.exe" /DOUTPUT_DIR="$PWD\dist" "$PWD\installer\wanxtools.nsi"
+makensis /DVERSION=0.2.2 /DSOURCE_EXE="$PWD\target\release\WanxTools.exe" /DOUTPUT_DIR="$PWD\dist" "$PWD\installer\wanxtools.nsi"
 ```
 
 ## 配置与数据目录
@@ -205,3 +205,39 @@ installer/
 ## 许可证
 
 Apache License 2.0，详见 `LICENSE`。
+
+## 致谢
+
+感谢开源社区。
+
+以下列出本项目直接使用的开源项目（间接依赖见 `Cargo.lock`），每行一项：
+
+- gpui — https://github.com/zed-industries/gpui
+- gpui_platform — https://github.com/zed-industries/gpui
+- serde — https://github.com/serde-rs/serde
+- serde_json — https://github.com/serde-rs/json
+- pinyin — https://github.com/mozillazg/rust-pinyin
+- unicode-segmentation — https://github.com/unicode-rs/unicode-segmentation
+- unicode-normalization — https://github.com/unicode-rs/unicode-normalization
+- raw-window-handle — https://github.com/rust-windowing/raw-window-handle
+- image — https://github.com/image-rs/image
+- png — https://github.com/image-rs/image-png
+- gif — https://github.com/image-rs/image-gif
+- image-webp — https://github.com/image-rs/image-webp
+- jpeg-encoder — https://github.com/vstroebel/jpeg-encoder
+- color_quant — https://github.com/image-rs/color_quant
+- flate2 — https://github.com/rust-lang/flate2-rs
+- rqrr — https://github.com/WanzenBug/rqrr
+- uccharan — https://github.com/cB-Sigma/uccharan
+- windows-rs（windows / windows-sys / windows-numerics）— https://github.com/microsoft/windows-rs
+- embed-resource — https://github.com/nabijaczleweli/rust-embed-resource
+- CC-CEDICT（内置汉英词典数据）— https://www.mdbg.net/chinese/dictionary?page=cc-cedict
+- Chinese-English-dictionary-resources（英文 IPA 词表）— https://github.com/THU-SPMI/Chinese-English-dictionary-resources
+- Firefox Translations / Bergamot 离线翻译模型 — https://huggingface.co/marcosremar2/firefox-translations-ucast-onnx
+- Bergamot 项目（离线翻译上游）— https://github.com/browsermt/bergamot-translator
+- Chotu-TTS v0.3（英文神经语音权重）— https://huggingface.co/KingNish/Chotu-TTS-v0.3
+- lvdou-tts（中文神经语音模型）— https://github.com/di404/lvdou-tts
+- zhima-tts（中文 G2P 字典模型）— https://github.com/di404/zhima-tts
+- CMU Pronouncing Dictionary（uccharan 英文发音词典来源）— https://github.com/cmusphinx/cmudict
+- FFmpeg（视频录制编码）— https://github.com/FFmpeg/FFmpeg
+- NSIS（安装包构建）— https://nsis.sourceforge.io/

@@ -1,0 +1,16 @@
+lvdou-tts 中文语音模型与 G2P 字典模型（随 WanxTools 内嵌）
+============================================================
+
+Files:
+  lvdou-89kb.lvd   (89,163 bytes) 中文神经网络语音模型（绿豆 TTS）
+  g2p-dict.zg2u    (50,204 bytes) 汉字转拼音字典模型（芝麻 TTS / 绿豆 TTS 网页端）
+
+Source : https://github.com/di404/lvdou-tts
+         https://github.com/di404/zhima-tts
+Author : di404
+
+License:
+  源码与推理实现采用 MIT 许可证；模型权重不属于 MIT 授权范围。
+  语音模型与拼音模型基于标贝 BZNSYP（CSMSC）语料训练，按语料条款
+  仅限非商业用途，可修改及再分发但须保留本说明与来源声明。
+  商业用途需另行确认相关权利与授权。详见上游 MODEL_LICENSE.md。

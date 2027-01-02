@@ -45,6 +45,8 @@ const MIN_H: i32 = 300;
 const TITLE_H: i32 = 42;
 const TABS_Y: i32 = 48;
 const TABS_H: i32 = 32;
+/// 相邻选项卡之间的水平间距。
+const TABS_GAP: i32 = 6;
 const INPUT_Y: i32 = 86;
 /// 输入框上下内边距（Edit 控件与圆角背景框之间的留白）。
 const INPUT_PAD_Y: i32 = 10;
@@ -122,6 +124,18 @@ fn missing_model_text(lang: Lang) -> String {
     };
     format!(
         "内置词典未覆盖该内容。\n请前往「设置 → 查词工具」中下载 {name} 离线翻译模型（约 {} MB）。",
+        translate::model_size_mb(lang)
+    )
+}
+
+/// 「译中 / 译英」直接模型翻译缺少对应方向模型时的提示文案。
+fn missing_model_direct_text(lang: Lang) -> String {
+    let name = match lang {
+        Lang::ZhEn => "zh-en",
+        Lang::EnZh => "en-zh",
+    };
+    format!(
+        "未下载 {name} 离线翻译模型，无法直接翻译。\n请前往「设置 → 查词工具」中下载 {name} 离线翻译模型（约 {} MB）。",
         translate::model_size_mb(lang)
     )
 }
@@ -436,6 +450,10 @@ pub(crate) enum Hit {
     Auto,
     ZhEn,
     EnZh,
+    /// 「译中」按钮：英译中，跳过内置词典直接调用离线模型。
+    ToZh,
+    /// 「译英」按钮：中译英，跳过内置词典直接调用离线模型。
+    ToEn,
     /// 结果条目的喇叭图标（索引对应 `speak_hits`）。
     Speak(usize),
     /// 结果单词后的复制图标（索引对应 `copy_hits`）。
@@ -466,6 +484,10 @@ pub(crate) struct PanelLayout {
     pub auto_tab: Rect,
     pub zh_en_tab: Rect,
     pub en_zh_tab: Rect,
+    /// 「译中」：跳过词典，直接用模型做英译中。
+    pub to_zh_tab: Rect,
+    /// 「译英」：跳过词典，直接用模型做中译英。
+    pub to_en_tab: Rect,
     pub input: Rect,
     pub result: Rect,
     pub grip: Rect,
@@ -502,6 +524,8 @@ pub(crate) struct TranslatePanel {
     pub geom: Rect,
     pub auto_dir: bool,
     pub dir: Lang,
+    /// 译中 / 译英：固定方向并跳过内置词典，输入内容直接交给离线模型翻译。
+    pub model_direct: bool,
     pub result: ResultState,
     pub scroll: i32,
     pub hover: Option<Hit>,
@@ -627,6 +651,7 @@ impl TranslatePanel {
             geom,
             auto_dir: true,
             dir: Lang::ZhEn,
+            model_direct: false,
             result: ResultState::Empty,
             scroll: 0,
             hover: None,
@@ -684,9 +709,33 @@ impl TranslatePanel {
 
     fn layout(&self, w: i32, h: i32) -> PanelLayout {
         let close = Rect::new(w - 38, 6, 32, 30);
-        let auto_tab = Rect::new(12, TABS_Y, 78, TABS_H);
-        let zh_en_tab = Rect::new(96, TABS_Y, 96, TABS_H);
-        let en_zh_tab = Rect::new(198, TABS_Y, 96, TABS_H);
+        // 五个选项卡：自动 / 中 → 英 / 英 → 中 / 译中 / 译英。
+        // 窗口较窄时按可用宽度等比收缩，保证最小宽度下仍全部位于面板内可点击。
+        let pref = [78, 96, 96, 70, 70];
+        let mut widths = pref;
+        let avail = (w - 24).max(0);
+        let budget = (avail - TABS_GAP * (pref.len() as i32 - 1)).max(0);
+        let total: i32 = pref.iter().sum();
+        if budget < total {
+            let scale = budget as f32 / total as f32;
+            let mut used = 0;
+            for i in 0..pref.len() - 1 {
+                widths[i] = ((pref[i] as f32 * scale).round() as i32).max(24);
+                used += widths[i];
+            }
+            widths[pref.len() - 1] = (budget - used).max(24);
+        }
+        let mut tx = 12;
+        let mut tab = |wd: i32| {
+            let r = Rect::new(tx, TABS_Y, wd, TABS_H);
+            tx += wd + TABS_GAP;
+            r
+        };
+        let auto_tab = tab(widths[0]);
+        let zh_en_tab = tab(widths[1]);
+        let en_zh_tab = tab(widths[2]);
+        let to_zh_tab = tab(widths[3]);
+        let to_en_tab = tab(widths[4]);
         let input = Rect::new(12, INPUT_Y, w - 24, self.input_h);
         let result = Rect::new(
             12,
@@ -700,6 +749,8 @@ impl TranslatePanel {
             auto_tab,
             zh_en_tab,
             en_zh_tab,
+            to_zh_tab,
+            to_en_tab,
             input,
             result,
             grip,
@@ -882,6 +933,12 @@ impl TranslatePanel {
         if l.en_zh_tab.contains(x, y) {
             return Some(Hit::EnZh);
         }
+        if l.to_zh_tab.contains(x, y) {
+            return Some(Hit::ToZh);
+        }
+        if l.to_en_tab.contains(x, y) {
+            return Some(Hit::ToEn);
+        }
         if l.result.contains(x, y)
             && x >= l.result.right() - SB_GUTTER
             && self.result_max_scroll > 0
@@ -973,18 +1030,21 @@ impl TranslatePanel {
         }
         let dir = self.effective_dir(&trimmed);
         self.dir = dir;
-        let d = dict();
-        let entries = match dir {
-            Lang::ZhEn => d.lookup_zh(&trimmed),
-            Lang::EnZh => d.lookup_en(&trimmed),
-        };
-        if dict_covers(&trimmed, dir, entries.as_deref()) {
-            let entries = entries.unwrap_or_default();
-            self.similar = self.compute_similar(&trimmed, dir, &entries);
-            self.result = ResultState::Dict { lang: dir, entries };
-            self.scroll = 0;
-            unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
-            return;
+        // 译中 / 译英：跳过内置词典，直接把整段输入交给离线模型翻译。
+        if !self.model_direct {
+            let d = dict();
+            let entries = match dir {
+                Lang::ZhEn => d.lookup_zh(&trimmed),
+                Lang::EnZh => d.lookup_en(&trimmed),
+            };
+            if dict_covers(&trimmed, dir, entries.as_deref()) {
+                let entries = entries.unwrap_or_default();
+                self.similar = self.compute_similar(&trimmed, dir, &entries);
+                self.result = ResultState::Dict { lang: dir, entries };
+                self.scroll = 0;
+                unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+                return;
+            }
         }
         if translate::installed_for(dir) {
             self.result = ResultState::Busy { lang: dir };
@@ -1155,6 +1215,8 @@ impl TranslatePanel {
         self.chip(hdc, l.auto_tab, "自动", Hit::Auto, TAB_FONT, 500);
         self.chip(hdc, l.zh_en_tab, "中 → 英", Hit::ZhEn, TAB_FONT, 500);
         self.chip(hdc, l.en_zh_tab, "英 → 中", Hit::EnZh, TAB_FONT, 500);
+        self.chip(hdc, l.to_zh_tab, "译中", Hit::ToZh, TAB_FONT, 500);
+        self.chip(hdc, l.to_en_tab, "译英", Hit::ToEn, TAB_FONT, 500);
         gdi::round_rect(hdc, l.input, 8, Some(p.edit_bg), Some((p.border, 1)));
         gdi::round_rect(hdc, l.result, 8, Some(p.card()), Some((p.border, 1)));
         self.paint_result(hdc, l.result, w, h);
@@ -1171,23 +1233,42 @@ impl TranslatePanel {
             self.accent,
         );
         let sy = h - STATUS_H;
+        let direct = self.model_direct;
         let status = match &self.result {
             ResultState::Empty => {
-                "输入中文查英译或英文查汉译（单词显示音标、中文释义显示拼音 + 喇叭朗读）；未收录自动回退离线模型"
+                "查词优先内置词典，未收录回退离线模型；译中 / 译英跳过词典直接用模型翻译"
                     .to_string()
             }
-            ResultState::Pending { lang } => match lang {
-                Lang::ZhEn => "等待输入完成，约 500ms 后查询 zh-en…".to_string(),
-                Lang::EnZh => "等待输入完成，约 500ms 后查询 en-zh…".to_string(),
-            },
+            ResultState::Pending { lang } => {
+                let name = match lang {
+                    Lang::ZhEn => "zh-en",
+                    Lang::EnZh => "en-zh",
+                };
+                if direct {
+                    format!("等待输入完成，约 500ms 后直接用本地模型翻译 {name}…")
+                } else {
+                    format!("等待输入完成，约 500ms 后查询 {name}…")
+                }
+            }
             ResultState::Dict { .. } => "内置词典命中 · 点喇叭朗读，点复制图标复制单词".to_string(),
-            ResultState::Busy { lang } => match lang {
-                Lang::ZhEn => "内置词典未覆盖，正在本地模型推理 zh-en…".to_string(),
-                Lang::EnZh => "内置词典未覆盖，正在本地模型推理 en-zh…".to_string(),
-            },
+            ResultState::Busy { lang } => {
+                let name = match lang {
+                    Lang::ZhEn => "zh-en",
+                    Lang::EnZh => "en-zh",
+                };
+                if direct {
+                    format!("正在本地模型直接翻译 {name}…")
+                } else {
+                    format!("内置词典未覆盖，正在本地模型推理 {name}…")
+                }
+            }
             ResultState::Fallback { lang, .. } => {
                 let _ = lang;
-                "本地离线模型结果（数据不出本机）".to_string()
+                if direct {
+                    "本地离线模型直接翻译结果（数据不出本机）".to_string()
+                } else {
+                    "本地离线模型结果（数据不出本机）".to_string()
+                }
             }
             ResultState::MissingModel { lang } => match lang {
                 Lang::ZhEn => format!(
@@ -1222,10 +1303,12 @@ impl TranslatePanel {
     fn chip(&self, hdc: HDC, r: Rect, label: &str, hit: Hit, size: i32, weight: i32) {
         let p = self.palette;
         let hov = self.hover == Some(hit);
-        let selected = match (hit, self.auto_dir, self.dir) {
-            (Hit::Auto, true, _) => true,
-            (Hit::ZhEn, false, Lang::ZhEn) => true,
-            (Hit::EnZh, false, Lang::EnZh) => true,
+        let selected = match hit {
+            Hit::Auto => self.auto_dir,
+            Hit::ZhEn => !self.auto_dir && !self.model_direct && self.dir == Lang::ZhEn,
+            Hit::EnZh => !self.auto_dir && !self.model_direct && self.dir == Lang::EnZh,
+            Hit::ToZh => self.model_direct && self.dir == Lang::EnZh,
+            Hit::ToEn => self.model_direct && self.dir == Lang::ZhEn,
             _ => false,
         };
         let fill = if selected {
@@ -1774,6 +1857,15 @@ impl TranslatePanel {
                     p.text_dim,
                     400,
                 );
+                gdi::text_at(
+                    hdc,
+                    x,
+                    y + 90,
+                    "译中 / 译英：跳过词典，直接用本地模型翻译整段内容",
+                    14,
+                    p.text_dim,
+                    400,
+                );
             }
             ResultState::Pending { .. } => {
                 gdi::text_at(hdc, x, y + 8, "正在查询…", 15, p.text_dim, 400);
@@ -1896,7 +1988,11 @@ impl TranslatePanel {
                 );
             }
             ResultState::MissingModel { lang } => {
-                let s = missing_model_text(*lang);
+                let s = if self.model_direct {
+                    missing_model_direct_text(*lang)
+                } else {
+                    missing_model_text(*lang)
+                };
                 gdi::text_block(hdc, Rect::new(x, y + 8, max_w, 80), &s, 15, p.text_dim, 400);
                 let st = translate::model_status_for(*lang);
                 if let translate::ModelStatus::Downloading { done, total } = &st {
@@ -1955,17 +2051,36 @@ impl TranslatePanel {
             }
             Hit::Auto => {
                 self.auto_dir = true;
+                self.model_direct = false;
                 self.on_input_change(hwnd);
             }
             Hit::ZhEn => {
                 self.auto_dir = false;
+                self.model_direct = false;
                 self.dir = Lang::ZhEn;
                 self.on_input_change(hwnd);
             }
             Hit::EnZh => {
                 self.auto_dir = false;
+                self.model_direct = false;
                 self.dir = Lang::EnZh;
                 self.on_input_change(hwnd);
+            }
+            Hit::ToZh => {
+                // 译中：英译中，跳过内置词典直接调用离线模型；点击后立即翻译当前输入。
+                self.auto_dir = false;
+                self.model_direct = true;
+                self.dir = Lang::EnZh;
+                self.on_input_change(hwnd);
+                self.run_query(hwnd);
+            }
+            Hit::ToEn => {
+                // 译英：中译英，跳过内置词典直接调用离线模型；点击后立即翻译当前输入。
+                self.auto_dir = false;
+                self.model_direct = true;
+                self.dir = Lang::ZhEn;
+                self.on_input_change(hwnd);
+                self.run_query(hwnd);
             }
             Hit::Speak(idx) => {
                 if let Some((_, text)) = self.speak_hits.get(idx) {
@@ -2080,6 +2195,8 @@ impl TranslatePanel {
                     | Hit::Auto
                     | Hit::ZhEn
                     | Hit::EnZh
+                    | Hit::ToZh
+                    | Hit::ToEn
                     | Hit::Speak(_)
                     | Hit::Copy(_)
                     | Hit::Similar(_)
@@ -4037,6 +4154,157 @@ mod tests {
         );
         assert_eq!(sr.x, cr.right() + 4, "朗读按钮仍紧随复制按钮");
         assert_eq!(sr.y, cr.y, "复制与朗读按钮仍在同一行");
+        unsafe { DestroyWindow(panel.hwnd) };
+    }
+
+    /// 译中 / 译英 按钮：位于「英 → 中」之后，跳过内置词典直接调用模型，结果沿用复制 / 朗读按钮。
+    #[test]
+    fn direct_model_tabs_skip_dictionary_and_keep_copy_speak() {
+        super::super::register_class(TRANSLATE_PANEL_CLASS, test_proc, 0);
+        let shared = test_shared();
+        let mut panel =
+            TranslatePanel::create(1usize as *mut c_void, &shared).expect("panel create");
+        let (pw, ph) = (panel.geom.w, panel.geom.h);
+        // 按钮顺序：自动 / 中 → 英 / 英 → 中 / 译中 / 译英；默认宽度与最小宽度下均不出界且不重叠。
+        let l = panel.layout(pw, ph);
+        assert!(l.to_zh_tab.x > l.en_zh_tab.right(), "译中应位于英→中之后");
+        assert!(l.to_en_tab.x > l.to_zh_tab.right(), "译英应位于译中之后");
+        assert!(l.to_en_tab.right() <= pw, "默认宽度下译英按钮应在面板内");
+        assert_eq!(
+            panel.hit(
+                l.to_zh_tab.x + l.to_zh_tab.w / 2,
+                l.to_zh_tab.y + l.to_zh_tab.h / 2
+            ),
+            Some(Hit::ToZh)
+        );
+        assert_eq!(
+            panel.hit(
+                l.to_en_tab.x + l.to_en_tab.w / 2,
+                l.to_en_tab.y + l.to_en_tab.h / 2
+            ),
+            Some(Hit::ToEn)
+        );
+        let lmin = panel.layout(MIN_W, 420);
+        let tabs = [
+            lmin.auto_tab,
+            lmin.zh_en_tab,
+            lmin.en_zh_tab,
+            lmin.to_zh_tab,
+            lmin.to_en_tab,
+        ];
+        for w in tabs.windows(2) {
+            assert!(
+                w[1].x > w[0].right(),
+                "最小宽度下选项卡不应重叠：{:?} / {:?}",
+                w[0],
+                w[1]
+            );
+        }
+        assert!(
+            tabs.iter().all(|r| r.w >= 24) && tabs.last().unwrap().right() <= MIN_W,
+            "最小宽度下五个选项卡应全部位于面板内：{tabs:?}"
+        );
+
+        // 译中：输入词典可命中的 hello，点击后跳过词典直接进入模型翻译。
+        set_input(&panel, "hello");
+        query(&mut panel);
+        assert!(matches!(panel.result, ResultState::Dict { .. }));
+        panel.on_click(
+            panel.hwnd,
+            l.to_zh_tab.x + l.to_zh_tab.w / 2,
+            l.to_zh_tab.y + l.to_zh_tab.h / 2,
+        );
+        assert!(panel.model_direct, "译中应进入直接模型模式");
+        assert!(!panel.auto_dir);
+        assert_eq!(panel.dir, Lang::EnZh);
+        match &panel.result {
+            ResultState::Dict { .. } => panic!("译中应跳过内置词典"),
+            ResultState::MissingModel { lang } | ResultState::Busy { lang } => {
+                assert_eq!(*lang, Lang::EnZh)
+            }
+            ResultState::Fallback { lang, .. } => assert_eq!(*lang, Lang::EnZh),
+            other => panic!("译中点击后应立即发起模型翻译，实际 {other:?}"),
+        }
+        // 模型直接翻译结果（Fallback）仍带复制 / 朗读按钮，操作整段译文。
+        let zh = "你好，世界。这是跳过词典直接由本地模型翻译得到的中文结果。";
+        panel.result = ResultState::Fallback {
+            lang: Lang::EnZh,
+            text: zh.into(),
+        };
+        let db = Dib::new(pw, ph).expect("dib");
+        panel.paint(db.hdc, pw, ph);
+        assert_eq!(panel.speak_hits.len(), 1, "直接翻译结果应显示朗读按钮");
+        assert_eq!(panel.copy_hits.len(), 1, "直接翻译结果应显示复制按钮");
+        assert_eq!(panel.speak_hits[0].1, zh, "朗读整段译文");
+        assert_eq!(panel.copy_hits[0].1, zh, "复制整段译文");
+        let (sr, _) = panel.speak_hits[0].clone();
+        let (cr, _) = panel.copy_hits[0].clone();
+        assert_eq!(
+            panel.hit(sr.x + sr.w / 2, sr.y + sr.h / 2),
+            Some(Hit::Speak(0))
+        );
+        assert_eq!(
+            panel.hit(cr.x + cr.w / 2, cr.y + cr.h / 2),
+            Some(Hit::Copy(0))
+        );
+
+        // 译英：先切回自动模式，中文词典可命中词同样跳过词典，方向为中→英。
+        panel.on_click(
+            panel.hwnd,
+            l.auto_tab.x + l.auto_tab.w / 2,
+            l.auto_tab.y + l.auto_tab.h / 2,
+        );
+        assert!(panel.auto_dir && !panel.model_direct);
+        set_input(&panel, "你好");
+        query(&mut panel);
+        assert!(matches!(panel.result, ResultState::Dict { .. }));
+        panel.on_click(
+            panel.hwnd,
+            l.to_en_tab.x + l.to_en_tab.w / 2,
+            l.to_en_tab.y + l.to_en_tab.h / 2,
+        );
+        assert!(panel.model_direct);
+        assert!(!panel.auto_dir);
+        assert_eq!(panel.dir, Lang::ZhEn);
+        match &panel.result {
+            ResultState::Dict { .. } => panic!("译英应跳过内置词典"),
+            ResultState::MissingModel { lang } | ResultState::Busy { lang } => {
+                assert_eq!(*lang, Lang::ZhEn)
+            }
+            ResultState::Fallback { lang, .. } => assert_eq!(*lang, Lang::ZhEn),
+            other => panic!("译英点击后应立即发起模型翻译，实际 {other:?}"),
+        }
+        let hint = missing_model_direct_text(Lang::ZhEn);
+        assert!(
+            hint.contains("设置")
+                && hint.contains("查词工具")
+                && hint.contains("zh-en")
+                && !hint.contains("内置词典未覆盖"),
+            "直接翻译缺少模型时提示下载对应模型：{hint}"
+        );
+
+        // 切回原有方向按钮：「中 → 英」恢复词典优先并退出直接模型模式。
+        panel.on_click(
+            panel.hwnd,
+            l.zh_en_tab.x + l.zh_en_tab.w / 2,
+            l.zh_en_tab.y + l.zh_en_tab.h / 2,
+        );
+        assert!(!panel.model_direct);
+        assert!(!panel.auto_dir);
+        assert_eq!(panel.dir, Lang::ZhEn);
+        assert!(matches!(panel.result, ResultState::Pending { .. }));
+        panel.on_click(
+            panel.hwnd,
+            l.to_zh_tab.x + l.to_zh_tab.w / 2,
+            l.to_zh_tab.y + l.to_zh_tab.h / 2,
+        );
+        assert!(panel.model_direct);
+        panel.on_click(
+            panel.hwnd,
+            l.auto_tab.x + l.auto_tab.w / 2,
+            l.auto_tab.y + l.auto_tab.h / 2,
+        );
+        assert!(panel.auto_dir && !panel.model_direct, "自动模式应退出直接模型模式");
         unsafe { DestroyWindow(panel.hwnd) };
     }
 

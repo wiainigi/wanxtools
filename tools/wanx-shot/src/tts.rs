@@ -1,14 +1,17 @@
 //! 朗读后端：
 //! - 英文：Chotu-TTS v0.3 神经语音（权重内嵌、离线、异步、不阻塞 UI）；
-//! - 中文：Windows 自带 SAPI5 语音（离线、异步、不阻塞界面）；
-//! - Chotu-TTS 初始化或合成失败时自动回退到 SAPI5。
+//! - 中文：lvdou-tts（89 KB 内嵌权重，G2P 字典转拼音后合成，离线、异步）；
+//! - 兜底：Chotu-TTS / lvdou 初始化或合成失败时自动回退到 Windows SAPI5 语音。
 //!
 //! 实现要点：
-//! 1. 两套后端各自在常驻工作线程中运行：SAPI 语音对象在独立 STA 线程中创建并长期持有，
-//!    Chotu-TTS 模型在独立英文朗读线程中按需加载并常驻；
-//! 2. 英文朗读线程生成 24 kHz 16 位单声道 WAV，通过 `PlaySoundW(SND_MEMORY | SND_ASYNC)`
-//!    播放，输出跟随系统默认播放设备；新朗读 / 停止时立即打断上一段；
-//! 3. 提交朗读只投递消息，立即返回，不阻塞界面。
+//! 1. 三套后端各自在常驻工作线程中运行：SAPI 语音对象在独立 STA 线程中创建并长期持有，
+//!    Chotu-TTS 与 lvdou-tts 引擎在各自朗读线程中按需加载并常驻；
+//! 2. 英文 / 中文朗读线程生成 24 kHz 16 位单声道 WAV，通过
+//!    `PlaySoundW(SND_MEMORY | SND_ASYNC)` 播放，输出跟随系统默认播放设备；
+//!    新朗读 / 停止时立即打断上一段；
+//! 3. 中文文本先由内嵌 ZG2W 字典模型转成带声调拼音（含数字读法、一/不变调、
+//!    上声连读），再交给 lvdou 合成；标点转为停顿 / 问叹语气；
+//! 4. 提交朗读只投递消息，立即返回，不阻塞界面。
 
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
@@ -50,6 +53,12 @@ enum VoiceCmd {
 
 #[cfg(target_os = "windows")]
 enum ChotuCmd {
+    Speak(String),
+    Stop,
+}
+
+#[cfg(target_os = "windows")]
+enum LvdouCmd {
     Speak(String),
     Stop,
 }
@@ -272,6 +281,82 @@ fn chotu_sender() -> Result<&'static Sender<ChotuCmd>, String> {
     }
 }
 
+/// 常驻中文朗读工作线程：持有 lvdou-tts 与 G2P 字典模型，拼音合成并播放中文语音；
+/// 失败时回退 SAPI5。
+#[cfg(target_os = "windows")]
+fn lvdou_worker(rx: Receiver<LvdouCmd>) {
+    let mut engine: Option<(crate::lvdou::LvdouTts, crate::g2p::G2p)> = None;
+    let mut current_wav: Option<Vec<u16>> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            LvdouCmd::Stop => stop_playback(&mut current_wav),
+            LvdouCmd::Speak(text) => {
+                stop_playback(&mut current_wav);
+                if engine.is_none() {
+                    match (crate::lvdou::LvdouTts::new(), crate::g2p::G2p::new()) {
+                        (Ok(t), Ok(g)) => engine = Some((t, g)),
+                        (t, g) => {
+                            let e = t.err().or(g.err()).unwrap_or_default();
+                            eprintln!("[WanxTools] lvdou 语音引擎初始化失败，回退系统语音：{e}");
+                            let _ = sapi_submit(&text);
+                            continue;
+                        }
+                    }
+                }
+                let (tts, g2p) = engine.as_ref().expect("lvdou 引擎已初始化");
+                let pinyin = g2p.convert(&text);
+                let result = if pinyin.is_empty() {
+                    Err("拼音转换结果为空".to_string())
+                } else {
+                    tts.synthesize(&pinyin, 1.0)
+                };
+                match result {
+                    Ok(samples) if !samples.is_empty() => {
+                        let wav = pcm16_wav(&samples, crate::lvdou::SAMPLE_RATE);
+                        let ok = unsafe {
+                            PlaySoundW(
+                                wav.as_ptr(),
+                                std::ptr::null_mut(),
+                                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+                            )
+                        };
+                        if ok != 0 {
+                            current_wav = Some(wav);
+                        } else {
+                            eprintln!("[WanxTools] lvdou 音频播放失败，回退系统语音");
+                            let _ = sapi_submit(&text);
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = sapi_submit(&text);
+                    }
+                    Err(e) => {
+                        eprintln!("[WanxTools] lvdou 合成失败，回退系统语音：{e}");
+                        let _ = sapi_submit(&text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 获取（首次调用时启动）中文 lvdou 朗读线程的命令通道。
+#[cfg(target_os = "windows")]
+fn lvdou_sender() -> Result<&'static Sender<LvdouCmd>, String> {
+    static TX: OnceLock<Result<Sender<LvdouCmd>, String>> = OnceLock::new();
+    match TX.get_or_init(|| {
+        let (tx, rx) = channel();
+        std::thread::Builder::new()
+            .name("wanx-tts-lvdou".into())
+            .spawn(move || lvdou_worker(rx))
+            .map(|_| tx)
+            .map_err(|e| format!("无法启动中文朗读线程：{e}"))
+    }) {
+        Ok(tx) => Ok(tx),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 /// 把 24 kHz 单声道 float32 波形打包成 16 位 PCM WAV（以小端 u16 序列返回，便于直接交给 PlaySoundW）。
 #[cfg(target_os = "windows")]
 fn pcm16_wav(samples: &[f32], sample_rate: u32) -> Vec<u16> {
@@ -313,6 +398,13 @@ fn chotu_submit(text: &str) -> Result<(), String> {
         .map_err(|_| "英文朗读线程不可用".to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn lvdou_submit(text: &str) -> Result<(), String> {
+    let tx = lvdou_sender()?;
+    tx.send(LvdouCmd::Speak(text.to_string()))
+        .map_err(|_| "中文朗读线程不可用".to_string())
+}
+
 /// 文本中是否包含可朗读字符（英文字母或中日韩汉字）。
 fn has_speakable_char(c: char) -> bool {
     c.is_ascii_alphabetic() || is_cjk_char(c)
@@ -329,14 +421,17 @@ pub fn speak_english(text: &str) -> Result<(), String> {
     if text.is_empty() || !text.chars().any(|c| c.is_ascii_alphabetic()) {
         return Err("没有可朗读的英文内容".into());
     }
-    // 打断可能正在播放的中文语音，保证只朗读最新内容。
+    // 打断可能正在播放的中文语音（lvdou 或 SAPI 兜底），保证只朗读最新内容。
     if let Ok(tx) = voice_sender() {
         let _ = tx.send(VoiceCmd::Stop);
+    }
+    if let Ok(tx) = lvdou_sender() {
+        let _ = tx.send(LvdouCmd::Stop);
     }
     chotu_submit(text)
 }
 
-/// 异步朗读英文或中文文本（英文走 Chotu-TTS，中文走系统 SAPI5）；立即返回，不阻塞调用线程。
+/// 异步朗读英文或中文文本（英文走 Chotu-TTS，中文走 lvdou-tts，失败回退 SAPI5）；立即返回，不阻塞调用线程。
 #[cfg(target_os = "windows")]
 pub fn speak_text(text: &str) -> Result<(), String> {
     let text = text.trim();
@@ -347,10 +442,16 @@ pub fn speak_text(text: &str) -> Result<(), String> {
         if let Ok(tx) = chotu_sender() {
             let _ = tx.send(ChotuCmd::Stop);
         }
-        sapi_submit(text)
+        if let Ok(tx) = voice_sender() {
+            let _ = tx.send(VoiceCmd::Stop);
+        }
+        lvdou_submit(text)
     } else if text.chars().any(|c| c.is_ascii_alphabetic()) {
         if let Ok(tx) = voice_sender() {
             let _ = tx.send(VoiceCmd::Stop);
+        }
+        if let Ok(tx) = lvdou_sender() {
+            let _ = tx.send(LvdouCmd::Stop);
         }
         chotu_submit(text)
     } else {
@@ -366,6 +467,9 @@ pub fn stop_speaking() {
     }
     if let Ok(tx) = chotu_sender() {
         let _ = tx.send(ChotuCmd::Stop);
+    }
+    if let Ok(tx) = lvdou_sender() {
+        let _ = tx.send(LvdouCmd::Stop);
     }
 }
 
@@ -399,12 +503,25 @@ mod tests {
         assert!(!has_speakable_char('.'));
     }
 
-    /// 英文走 Chotu-TTS，中文走系统语音；两者都只是投递任务。
+    /// 英文走 Chotu-TTS，中文走 lvdou-tts；两者都只是投递任务。
     #[test]
     fn speak_text_accepts_chinese_and_english() {
         assert!(speak_text("你好").is_ok(), "中文译文应可提交朗读");
         assert!(speak_text("hello").is_ok(), "英文译文应可提交朗读");
         stop_speaking();
+    }
+
+    /// 中文朗读管线：G2P 拼音 + lvdou 合成应产出 24 kHz 有效波形。
+    #[test]
+    fn chinese_tts_pipeline_produces_audio() {
+        let g = crate::g2p::G2p::new().expect("G2P 模型加载");
+        let t = crate::lvdou::LvdouTts::new().expect("lvdou 模型加载");
+        let py = g.convert("你好，世界。");
+        assert!(!py.is_empty());
+        let wav = t.synthesize(&py, 1.0).expect("合成中文语音");
+        assert!(wav.len() > crate::lvdou::SAMPLE_RATE as usize / 4, "样本数 {}", wav.len());
+        let peak = wav.iter().fold(0f32, |a, &b| a.max(b.abs()));
+        assert!(peak > 0.05 && peak <= 1.0, "峰值 {peak}");
     }
 
     /// 提交朗读应立即返回（模型加载 / 合成 / 播放在后台线程完成），不得阻塞界面。
